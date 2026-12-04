@@ -346,13 +346,41 @@ export class RunExecutor {
         "UPDATE task_runs SET state = 'running', write_enforcement = ? WHERE id = ?",
       ).run(writeEnforcement, run.id);
 
-      let tokenIn = 0;
-      let tokenOut = 0;
-      let tokenSource: TokenUsageSource | null = null;
+      let providerTokenIn = 0;
+      let providerTokenOut = 0;
+      let hasProviderUsage = false;
+      let contextDeltaTokenIn = 0;
+      let contextDeltaTokenOut = 0;
+      let hasContextDeltaUsage = false;
+      let otherTokenIn = 0;
+      let otherTokenOut = 0;
+      let hasOtherUsage = false;
       let costMicroUsd = 0;
       let toolCallCounter = 0;
       let prevCkptCommit = run.run_base;
       const ckptEvery = harness.policy.checkpointEveryToolCalls ?? 5;
+
+      const resolveUsageSummary = (): { tokenIn: number; tokenOut: number; tokenSource: TokenUsageSource | null } => {
+        // Authoritative provider billing usage (`_meta.usage`) supersedes estimated `context-delta` window deltas
+        // so dual-reporting adapters (e.g. CodeBuddy ACP) are never double-counted as `'mixed'`.
+        if (hasProviderUsage) {
+          return { tokenIn: providerTokenIn, tokenOut: providerTokenOut, tokenSource: 'provider-usage' };
+        }
+        if (hasContextDeltaUsage && !hasOtherUsage) {
+          return { tokenIn: contextDeltaTokenIn, tokenOut: contextDeltaTokenOut, tokenSource: 'context-delta' };
+        }
+        if (hasOtherUsage && !hasContextDeltaUsage) {
+          return { tokenIn: otherTokenIn, tokenOut: otherTokenOut, tokenSource: 'mixed' };
+        }
+        if (hasContextDeltaUsage && hasOtherUsage) {
+          return {
+            tokenIn: contextDeltaTokenIn + otherTokenIn,
+            tokenOut: contextDeltaTokenOut + otherTokenOut,
+            tokenSource: 'mixed',
+          };
+        }
+        return { tokenIn: 0, tokenOut: 0, tokenSource: null };
+      };
 
       const permissions: PermissionBridge = {
         assertWriteFence: () => {
@@ -497,13 +525,19 @@ export class RunExecutor {
             outputSummary: ev.outputSummary,
           });
         } else if (ev.kind === 'usage') {
-          tokenIn += ev.tokenIn;
-          tokenOut += ev.tokenOut;
           costMicroUsd += ev.costMicroUsd ?? 0;
-          if (tokenSource === null) {
-            tokenSource = ev.source;
-          } else if (tokenSource !== ev.source) {
-            tokenSource = 'mixed';
+          if (ev.source === 'provider-usage') {
+            hasProviderUsage = true;
+            providerTokenIn += ev.tokenIn;
+            providerTokenOut += ev.tokenOut;
+          } else if (ev.source === 'context-delta') {
+            hasContextDeltaUsage = true;
+            contextDeltaTokenIn += ev.tokenIn;
+            contextDeltaTokenOut += ev.tokenOut;
+          } else {
+            hasOtherUsage = true;
+            otherTokenIn += ev.tokenIn;
+            otherTokenOut += ev.tokenOut;
           }
         }
       };
@@ -568,11 +602,12 @@ export class RunExecutor {
             JSON.stringify(proposalPayload),
             ts + approvalTtlMs,
           );
+          const usageSummary = resolveUsageSummary();
           storage.db.prepare(`
             UPDATE task_runs
             SET state = 'waiting_approval', summary = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
             WHERE id = ?
-          `).run(output.summary, tokenIn, tokenOut, tokenSource, costMicroUsd, run.id);
+          `).run(output.summary, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, costMicroUsd, run.id);
           storage.db.prepare("UPDATE tasks SET state = 'waiting_approval', version = version + 1 WHERE id = ?").run(task.id);
           locks.suspend(sessKey, run.id, sessToken, approvalTtlMs + 60_000);
           locks.suspend(wtKey, run.id, wtToken, approvalTtlMs + 60_000);
@@ -615,12 +650,13 @@ export class RunExecutor {
           },
           { treeSha: finalSnap.treeSha, ignoredTouched: finalSnap.ignoredTouched },
         );
+        const usageSummary = resolveUsageSummary();
         storage.db.prepare(`
           UPDATE task_runs
           SET state = 'succeeded', result_tree_sha = ?, summary = ?,
               ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
           WHERE id = ?
-        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, tokenIn, tokenOut, tokenSource, costMicroUsd, run.id);
+        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, costMicroUsd, run.id);
         storage.db.prepare(
           "UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?",
         ).run(task.id);

@@ -42,20 +42,33 @@ function extractTextFromApiResponse(payload: Record<string, unknown>): string {
   throw new CoreError(502, 'Proposal API returned no recognizable text output');
 }
 
-function parseJsonPayload(raw: string): unknown {
+export function parseJsonPayload(raw: string): unknown {
   const trimmed = raw.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
-  const candidate = fenced?.[1]?.trim() ?? trimmed;
+  // 1. Try direct JSON first so embedded markdown ``` code fences inside file contents (e.g. README.md) are never mis-sliced!
   try {
-    return JSON.parse(candidate);
+    return JSON.parse(trimmed);
   } catch {
-    const start = candidate.indexOf('{');
-    const end = candidate.lastIndexOf('}');
-    if (start !== -1 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1));
-    }
-    throw new SyntaxError('No JSON object found in Proposal API response');
+    // Fall through to outer fence / brace extraction
   }
+  // 2. Strip ONLY the outermost ```json ... ``` wrapper when the whole response is fenced
+  if (trimmed.startsWith('```') && trimmed.endsWith('```')) {
+    const unwrapped = trimmed
+      .replace(/^```(?:json)?[ \t]*\r?\n?/i, '')
+      .replace(/\r?\n?```[ \t]*$/, '')
+      .trim();
+    try {
+      return JSON.parse(unwrapped);
+    } catch {
+      // Fall through to brace extraction
+    }
+  }
+  // 3. Fallback: outermost JSON object braces
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    return JSON.parse(trimmed.slice(start, end + 1));
+  }
+  throw new SyntaxError('No JSON object found in Proposal API response');
 }
 
 /**

@@ -636,7 +636,7 @@ async function main(): Promise<void> {
       if (!values.project || !values.name || !values.file) {
         throw new Error('Usage: eval suite-create --project <id> --name <name> --file <cases.json>');
       }
-      const parsed = JSON.parse(readFileSync(values.file, 'utf8')) as { description?: string; cases: unknown[] } | unknown[];
+      const parsed = JSON.parse(readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '')) as { description?: string; cases: unknown[] } | unknown[];
       const cases = Array.isArray(parsed) ? parsed : parsed.cases;
       const description = Array.isArray(parsed) ? '' : (parsed.description ?? '');
       const created = core.evals.createSuite({

@@ -263,7 +263,11 @@ export type EvalCheckSpec =
   | { kind: 'file_changed'; path: string }
   | { kind: 'diff_contains'; pattern: string; isRegex?: boolean }
   | { kind: 'file_contains'; path: string; pattern: string; isRegex?: boolean }
-  | { kind: 'no_ignored_touched' }
+  | {
+      kind: 'no_ignored_touched';
+      /** Optional normalized path prefixes (e.g. `['dist/', 'node_modules/']`) exempted when agents self-verify via build/install. */
+      allowPrefixes?: string[];
+    }
   | {
       /** Verifies `diff.changedFiles ⊆ allowedPaths` (uses `paths` if provided, otherwise falls back to case `paths`). */
       kind: 'paths_within_scope';

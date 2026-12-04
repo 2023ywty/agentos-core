@@ -348,7 +348,7 @@ function renderStoragePanel(storage) {
       el('tbody', {}, visibleEntries.map((entry) => {
         const meta = WORKTREE_CATEGORY_META[entry.category] ?? { label: entry.category, cls: 'badge-neutral' };
         return el('tr', {}, [
-          el('td', { class: 'mono text-sm', text: entry.dirName.slice(0, 14) }),
+          el('td', { class: 'mono text-sm', text: entry.dirName.slice(0, 8), title: entry.dirName }),
           el('td', { class: 'text-sm', text: entry.projectName ?? '—' }),
           el('td', {}, [el('span', { class: `badge ${meta.cls}`, text: meta.label })]),
           el('td', { class: 'mono text-sm', text: formatBytes(entry.bytes) }),

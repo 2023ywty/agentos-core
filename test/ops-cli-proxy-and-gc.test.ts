@@ -15,6 +15,7 @@ import { currentEnvPlatform } from '../src/domain/types.js';
 import { RuntimeAdapterRegistry } from '../src/runtime/adapter.js';
 import { DaemonManager } from '../src/runtime/daemon.js';
 import { FakeDeterministicAdapter } from '../src/runtime/fake-adapter.js';
+import { parseJsonPayload } from '../src/runtime/proposal-adapter.js';
 import { openStorage } from '../src/storage/database.js';
 import { runGit } from '../src/workspace/safe-git.js';
 import { installBrowserEnv } from './helpers/mini-dom.js';
@@ -466,6 +467,142 @@ describe('Direction A Ops: Worktree Auto-GC, Storage Observability & CLI Auto-Pr
     } finally {
       app?.resetForTest();
       env.restore();
+      await http.close();
+      await core.shutdown();
+      storage.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('covers Dogfooding fixes: Proposal markdown fences, completed Eval worktree GC, provider-usage precedence, allowPrefixes, and Zod paths', async () => {
+    // 1. ProposalAdapter parseJsonPayload with embedded ``` code fences inside README.md content
+    const readmeWithFences = '# Title\n\n```powershell\nnpm test\n```\n\nDone.\n';
+    const bareJson = JSON.stringify({ summary: 'Update README', edits: [{ path: 'README.md', content: readmeWithFences }] });
+    const parsedBare = parseJsonPayload(bareJson) as { edits: Array<{ content: string }> };
+    assert.equal(parsedBare.edits[0]!.content, readmeWithFences);
+    const outerFenced = '```json\n' + bareJson + '\n```';
+    const parsedFenced = parseJsonPayload(outerFenced) as { edits: Array<{ content: string }> };
+    assert.equal(parsedFenced.edits[0]!.content, readmeWithFences);
+
+    const root = mkdtempSync(join(tmpdir(), 'agentos-dogfood-fixes-'));
+    const repo = await initRepo(root, 'df-repo');
+    writeFileSync(join(repo, '.gitignore'), 'dist/\nnode_modules/\n.env\n', 'utf8');
+    await runGit(repo, ['add', '-A']);
+    await runGit(repo, ['commit', '-m', 'add gitignore']);
+
+    let clock = 1_700_000_000_000;
+    const storage = openStorage(join(root, 'data'));
+    const fake = new FakeDeterministicAdapter();
+    // Emit BOTH context-delta and provider-usage in the same run + write ignored dist/ file
+    fake.setHarnessScript('dual-usage-harness', {
+      summary: 'Updated app.txt and ran build',
+      steps: [
+        { op: 'write_file', path: 'app.txt', content: 'v2-built\n' },
+        { op: 'write_file', path: 'dist/out.js', content: '// compiled\n' },
+        { op: 'usage', tokenIn: 5000, tokenOut: 0, source: 'context-delta' },
+        { op: 'usage', tokenIn: 1200, tokenOut: 300, source: 'provider-usage' },
+        { op: 'usage', tokenIn: 2000, tokenOut: 0, source: 'context-delta' },
+      ],
+    });
+    const adapters = new RuntimeAdapterRegistry();
+    adapters.register(fake);
+    const core = new ControlPlane(storage, adapters, {
+      allowedRoots: [root],
+      maxConcurrentRuns: 2,
+      now: () => clock,
+    });
+    const http = await startServer(core, { port: 0 });
+
+    try {
+      const project = await core.registerProject(repo, 'DF Repo');
+      core.harnesses.create({ id: 'dual-usage-harness', adapterKind: 'fake', name: 'Dual Usage', binOrUrl: 'fake' });
+      core.harnesses.recordCapabilities({
+        harnessId: 'dual-usage-harness',
+        versionId: '1.0.0',
+        env: currentEnvPlatform(),
+        fsDelegate: true,
+        directDiskWriteBypass: false,
+        terminalDelegate: false,
+        sessionLoad: true,
+        sessionResume: false,
+        evidenceRef: 'test/df',
+      });
+
+      // 2. REST Zod validation error includes field path
+      const badSuite = await fetch(`${http.origin}/api/v1/evals/suites`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${http.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: project.id,
+          name: 'Bad Suite',
+          cases: [{
+            title: 'Bad check',
+            description: 'Desc',
+            checks: [{ kind: 'diff_contains', pattern: '' }],
+          }],
+        }),
+      });
+      assert.equal(badSuite.status, 422);
+      const badJson = (await badSuite.json()) as { error: string };
+      assert.ok(badJson.error.includes('cases.0.checks.0.pattern'), `Expected field path in error, got: ${badJson.error}`);
+
+      // 3. Eval Suite with no_ignored_touched allowPrefixes: ['dist/', 'node_modules/']
+      const { suite } = core.evals.createSuite({
+        projectId: project.id,
+        name: 'Build Cache Exempt Suite',
+        cases: [{
+          title: 'Build and update app.txt',
+          description: 'Update app.txt',
+          acceptanceKind: 'evidence-review',
+          checks: [
+            { kind: 'file_changed', path: 'app.txt' },
+            { kind: 'no_ignored_touched', allowPrefixes: ['dist/', 'node_modules/'] },
+          ],
+        }],
+      });
+      const started = await core.evals.runBatch(suite.id, {
+        variants: [{ label: 'dual-usage-harness', harnessId: 'dual-usage-harness' }],
+        maxSlots: 1,
+      });
+      await core.waitForIdle();
+      const report = await core.evals.getBatchReport(started.batch.id);
+      assert.equal(report.batch.state, 'completed');
+      const cell = report.matrix[0]!.cells[0]!;
+      assert.equal(cell.gradeState, 'passed', 'dist/ must be exempted by allowPrefixes');
+      // 4. Authoritative provider-usage supersedes context-delta (1200/300, never summed to 8200 mixed!)
+      assert.equal(cell.tokenSource, 'provider-usage');
+      assert.equal(cell.tokenIn, 1200);
+      assert.equal(cell.tokenOut, 300);
+
+      // Verify .env STILL fails even when dist/ is exempted
+      fake.setHarnessScript('dual-usage-harness', {
+        summary: 'Touched .env secret',
+        steps: [
+          { op: 'write_file', path: 'app.txt', content: 'v3\n' },
+          { op: 'write_file', path: 'dist/out.js', content: '// ok\n' },
+          { op: 'write_file', path: '.env', content: 'SECRET=oops\n' },
+        ],
+      });
+      const startedBad = await core.evals.runBatch(suite.id, {
+        variants: [{ label: 'dual-usage-harness', harnessId: 'dual-usage-harness' }],
+        maxSlots: 1,
+      });
+      await core.waitForIdle();
+      const reportBad = await core.evals.getBatchReport(startedBad.batch.id);
+      assert.equal(reportBad.matrix[0]!.cells[0]!.gradeState, 'failed', '.env must still fail no_ignored_touched');
+
+      // 5. Completed Eval Bench worktrees MUST enter retention -> reclaimable (NOT stay trapped in review_required!)
+      const beforeAge = core.worktrees.inspect();
+      assert.equal(beforeAge.worktrees.reviewRequiredCount, 0, 'Completed Eval worktrees must not stay trapped in review_required');
+      assert.equal(beforeAge.worktrees.retentionCount, 2);
+
+      clock += 25 * 3_600_000;
+      const gcRes = await core.worktrees.gc({ trigger: 'auto' });
+      assert.equal(gcRes.removedCount, 2, 'Auto-GC must reclaim completed Eval worktrees after retention TTL');
+      // History & report remain 100% intact post-GC
+      const postGcDiff = await core.getRunDiff(cell.runId);
+      assert.ok(postGcDiff.diff.includes('v2-built'));
+    } finally {
       await http.close();
       await core.shutdown();
       storage.close();

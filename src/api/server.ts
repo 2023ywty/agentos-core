@@ -22,7 +22,10 @@ const EvalCheckSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('file_changed'), path: z.string().trim().min(1).max(260) }).strict(),
   z.object({ kind: z.literal('diff_contains'), pattern: z.string().min(1).max(512), isRegex: z.boolean().optional() }).strict(),
   z.object({ kind: z.literal('file_contains'), path: z.string().trim().min(1).max(260), pattern: z.string().min(1).max(512), isRegex: z.boolean().optional() }).strict(),
-  z.object({ kind: z.literal('no_ignored_touched') }).strict(),
+  z.object({
+    kind: z.literal('no_ignored_touched'),
+    allowPrefixes: z.array(z.string().trim().min(1).max(260)).max(32).optional(),
+  }).strict(),
   z.object({
     kind: z.literal('paths_within_scope'),
     paths: z.array(z.string().trim().min(1).max(260)).max(64).optional(),
@@ -291,7 +294,9 @@ async function readJsonBody<T>(req: IncomingMessage, schema: z.ZodType<T>): Prom
   }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
-    throw new CoreError(422, `Validation failed: ${parsed.error.issues[0]?.message ?? 'invalid payload'}`);
+    const issue = parsed.error.issues[0];
+    const fieldPath = issue?.path?.length ? ` at ${issue.path.join('.')}` : '';
+    throw new CoreError(422, `Validation failed${fieldPath}: ${issue?.message ?? 'invalid payload'}`);
   }
   return parsed.data;
 }

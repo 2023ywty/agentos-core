@@ -319,22 +319,26 @@ export class WorktreeGcService {
       sessionById.set(s.id, s);
     }
 
-    // Aggregate run/task status per session in two lightweight queries
+    // Aggregate run/task status per session (including Eval Bench batch state so completed/cancelled replays don't stay trapped in review_required)
     const runRows = this.deps.storage.db.prepare(`
       SELECT
         r.session_id,
         r.state AS run_state,
         r.created_at AS run_created_at,
         r.ended_at AS run_ended_at,
-        t.state AS task_state
+        t.state AS task_state,
+        eb.state AS eval_batch_state
       FROM task_runs r
       JOIN tasks t ON t.id = r.task_id
+      LEFT JOIN eval_batch_items ebi ON ebi.run_id = r.id
+      LEFT JOIN eval_batches eb ON eb.id = ebi.batch_id
     `).all() as Array<{
       session_id: string;
       run_state: string;
       run_created_at: number;
       run_ended_at: number | null;
       task_state: string;
+      eval_batch_state: string | null;
     }>;
 
     const runsBySession = new Map<string, typeof runRows>();
@@ -344,14 +348,21 @@ export class WorktreeGcService {
       runsBySession.set(row.session_id, list);
     }
 
-    // Also capture tasks pointing directly at a session via tasks.session_id
-    const directTaskStates = this.deps.storage.db
-      .prepare('SELECT session_id, state FROM tasks WHERE session_id IS NOT NULL')
-      .all() as Array<{ session_id: string; state: string }>;
-    const directTaskBySession = new Map<string, string[]>();
+    // Capture non-eval tasks pointing directly at a session via tasks.session_id
+    const directTaskStates = this.deps.storage.db.prepare(`
+      SELECT
+        t.session_id,
+        t.state,
+        eb.state AS eval_batch_state
+      FROM tasks t
+      LEFT JOIN eval_batch_items ebi ON ebi.task_id = t.id
+      LEFT JOIN eval_batches eb ON eb.id = ebi.batch_id
+      WHERE t.session_id IS NOT NULL
+    `).all() as Array<{ session_id: string; state: string; eval_batch_state: string | null }>;
+    const directTaskBySession = new Map<string, Array<{ state: string; eval_batch_state: string | null }>>();
     for (const row of directTaskStates) {
       const list = directTaskBySession.get(row.session_id) ?? [];
-      list.push(row.state);
+      list.push({ state: row.state, eval_batch_state: row.eval_batch_state });
       directTaskBySession.set(row.session_id, list);
     }
 
@@ -427,13 +438,23 @@ export class WorktreeGcService {
         || (wtLock && wtLock.state !== 'free' && wtLock.lease_until > ts),
       );
 
+      const isFinishedEvalBatch = (batchState: string | null): boolean =>
+        batchState === 'completed' || batchState === 'cancelled';
+
       const hasActiveRun = sessionRuns.some((r) =>
         r.run_state === 'queued' || r.run_state === 'running' || r.run_state === 'waiting_approval',
       );
-      const hasReviewRequiredTask = sessionRuns.some((r) => r.task_state === 'review_required')
-        || directStates.includes('review_required');
+      const hasReviewRequiredTask = sessionRuns.some(
+        (r) => r.task_state === 'review_required' && !isFinishedEvalBatch(r.eval_batch_state),
+      ) || directStates.some(
+        (d) => d.state === 'review_required' && !isFinishedEvalBatch(d.eval_batch_state),
+      );
       const hasResumableInterruptedRun = sessionRuns.some(
-        (r) => r.run_state === 'interrupted' && r.task_state !== 'completed' && r.task_state !== 'cancelled',
+        (r) =>
+          r.run_state === 'interrupted'
+          && r.task_state !== 'completed'
+          && r.task_state !== 'cancelled'
+          && !isFinishedEvalBatch(r.eval_batch_state),
       );
 
       const lastActivityAt = sessionRuns.reduce(

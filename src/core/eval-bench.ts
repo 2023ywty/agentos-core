@@ -759,11 +759,26 @@ export class EvalBenchService {
                 evidenceSource: 'client-executed',
               });
             } else if (check.kind === 'no_ignored_touched') {
-              const passed = diff.ignoredTouched.length === 0;
+              const allowPrefixes = (check.allowPrefixes ?? [])
+                .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim())
+                .filter(Boolean);
+              const violations = diff.ignoredTouched.filter((entry) => {
+                const norm = entry.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+                return !allowPrefixes.some((pref) => {
+                  const base = pref.replace(/\/+$/, '');
+                  return norm === pref || norm === base || norm.startsWith(`${base}/`);
+                });
+              });
+              const passed = violations.length === 0;
+              const exempted = diff.ignoredTouched.length - violations.length;
               results.push({
                 kind: 'no_ignored_touched',
                 passed,
-                detail: passed ? 'Zero .gitignore files touched' : `Ignored files touched: ${diff.ignoredTouched.join(', ')}`,
+                detail: passed
+                  ? (exempted > 0
+                    ? `Zero disallowed .gitignore files touched (${exempted} build/cache path(s) exempted)`
+                    : 'Zero .gitignore files touched')
+                  : `Ignored files touched: ${violations.join(', ')}`,
                 evidenceSource: 'client-executed',
               });
             } else if (check.kind === 'paths_within_scope') {
