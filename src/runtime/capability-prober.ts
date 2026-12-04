@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -265,7 +266,8 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
   } finally {
     rl.close();
     await killProcessTree(child, 500);
-    rmSync(workDir, { recursive: true, force: true });
+    // Retrying best-effort cleanup: Windows child processes can hold a transient EPERM/EBUSY lock on workDir briefly after exit
+    await rm(workDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => {});
   }
 
   const ok = initOk && promptOk;
@@ -379,7 +381,7 @@ export async function probeHarnessRevision(
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      rmSync(workDir, { recursive: true, force: true });
+      await rm(workDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => {});
     }
 
     const sqlInsert = buildCapabilitySqlInsert({

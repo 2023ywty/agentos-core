@@ -137,6 +137,19 @@ export async function killProcessTree(child: ChildProcess, graceMs = 1500): Prom
         // Already exited
       }
     }
+    // Wait for Node's child 'close' event so the Windows kernel finishes releasing CWD/file handles before callers unlink workDir
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, Math.min(graceMs, 1500));
+      timer.unref();
+      child.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
     return;
   }
 
