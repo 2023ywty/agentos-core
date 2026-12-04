@@ -18,6 +18,23 @@ const ScheduleRuleSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('cron'), expression: z.string().min(1).max(120), timezone: z.string().min(1).max(64).default('Asia/Shanghai') }).strict(),
 ]);
 
+const EvalCheckSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('file_changed'), path: z.string().trim().min(1).max(260) }).strict(),
+  z.object({ kind: z.literal('diff_contains'), pattern: z.string().min(1).max(512), isRegex: z.boolean().optional() }).strict(),
+  z.object({ kind: z.literal('file_contains'), path: z.string().trim().min(1).max(260), pattern: z.string().min(1).max(512), isRegex: z.boolean().optional() }).strict(),
+  z.object({ kind: z.literal('no_ignored_touched') }).strict(),
+  z.object({ kind: z.literal('command'), command: z.string().trim().min(1).max(260), args: z.array(z.string().max(512)).max(32).optional(), timeoutMs: z.number().int().min(1000).max(60_000).optional() }).strict(),
+]);
+
+const EvalCaseInputSchema = z.object({
+  title: z.string().trim().min(1).max(160),
+  description: z.string().trim().min(1).max(16_000),
+  acceptance: z.string().max(8_000).optional(),
+  acceptanceKind: z.enum(ACCEPTANCE_KINDS).optional(),
+  paths: z.array(z.string().trim().min(1).max(260)).max(64).optional(),
+  checks: z.array(EvalCheckSchema).max(20).optional(),
+}).strict();
+
 const SkillSchema = z.object({
   name: z.string().min(1).max(64),
   source: z.string().min(1).max(64),
@@ -164,6 +181,29 @@ const Schemas = {
   }).strict(),
   probeHarness: z.object({
     timeoutMs: z.number().int().min(5_000).max(120_000).optional(),
+  }).strict(),
+  evalSuiteCreate: z.object({
+    projectId: z.string().uuid(),
+    name: z.string().trim().min(1).max(120),
+    description: z.string().max(2000).optional(),
+    cases: z.array(EvalCaseInputSchema).min(1).max(50),
+  }).strict(),
+  evalCaseAdd: z.union([
+    z.object({
+      fromTaskId: z.string().uuid(),
+      checks: z.array(EvalCheckSchema).max(20).optional(),
+    }).strict(),
+    EvalCaseInputSchema,
+  ]),
+  evalBatchRun: z.object({
+    createdBy: z.string().trim().min(1).max(120).optional(),
+    maxSlots: z.number().int().min(1).max(2).default(1),
+    variants: z.array(z.object({
+      label: z.string().trim().min(1).max(120),
+      harnessId: z.string().min(1).max(64),
+      agentId: z.string().uuid().optional(),
+      agentVersion: z.number().int().positive().optional(),
+    }).strict()).min(1).max(8),
   }).strict(),
 };
 
@@ -398,6 +438,7 @@ export async function startServer(
           tasks: core.listTasks(),
           pendingTodos: core.listPendingTodos(),
           schedules: core.scheduler.list(),
+          evalSuites: core.evals.listSuites(),
           cursor: core.events.bounds().latest,
         }, requestId);
         return;
@@ -643,6 +684,49 @@ export async function startServer(
         const key = requireIdempotencyKey(req);
         const input = await readJsonBody(req, Schemas.scheduleAction);
         sendJson(res, 200, core.scheduler.action(match[1]!, input.action, key), requestId);
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/evals/suites') {
+        const projectId = url.searchParams.get('project') ?? undefined;
+        sendJson(res, 200, { suites: core.evals.listSuites(projectId) }, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/evals/suites') {
+        const input = await readJsonBody(req, Schemas.evalSuiteCreate);
+        const created = core.evals.createSuite(input);
+        sendJson(res, 201, created, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/evals\/suites\/([^/]+)\/cases$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.evalCaseAdd);
+        const evalCase = 'fromTaskId' in input
+          ? core.evals.importCaseFromTask(match[1]!, input.fromTaskId, input.checks)
+          : core.evals.addCase(match[1]!, input);
+        sendJson(res, 201, { evalCase }, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/evals\/suites\/([^/]+)\/run$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.evalBatchRun);
+        const started = await core.evals.runBatch(match[1]!, input);
+        sendJson(res, 202, started, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/evals\/suites\/([^/]+)$/.exec(path);
+      if (method === 'GET' && match) {
+        sendJson(res, 200, core.evals.getSuiteDetail(match[1]!), requestId);
+        return;
+      }
+      match = /^\/api\/v1\/evals\/batches\/([^/]+)\/grade$/.exec(path);
+      if (method === 'POST' && match) {
+        sendJson(res, 200, await core.evals.gradeBatch(match[1]!), requestId);
+        return;
+      }
+      match = /^\/api\/v1\/evals\/batches\/([^/]+)$/.exec(path);
+      if (method === 'GET' && match) {
+        sendJson(res, 200, await core.evals.getBatchReport(match[1]!), requestId);
         return;
       }
 

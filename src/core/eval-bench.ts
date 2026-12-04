@@ -1,0 +1,695 @@
+import { randomUUID } from 'node:crypto';
+import type { ControlPlane } from './control-plane.js';
+import { evaluateTokenComparison, inferAcceptanceKind } from './control-plane.js';
+import { CoreError } from '../domain/errors.js';
+import type {
+  AcceptanceKind,
+  EvalBatchItemRow,
+  EvalBatchRow,
+  EvalCaseRow,
+  EvalCheckSpec,
+  EvalGradeState,
+  EvalSuiteRow,
+  EvalVariantSpec,
+  TaskRunRow,
+  TokenUsageSource,
+  WriteEnforcementMode,
+} from '../domain/types.js';
+import { buildChildEnv, killProcessTree, spawnSupervised } from '../runtime/process-supervisor.js';
+import { validateScopedPaths } from '../workspace/scope-guard.js';
+
+export interface EvalCaseInput {
+  title: string;
+  description: string;
+  acceptance?: string;
+  acceptanceKind?: AcceptanceKind;
+  paths?: string[];
+  checks?: EvalCheckSpec[];
+}
+
+export interface EvalSuiteCreateInput {
+  projectId: string;
+  name: string;
+  description?: string;
+  cases: EvalCaseInput[];
+}
+
+export interface EvalCheckResult {
+  kind: EvalCheckSpec['kind'];
+  passed: boolean;
+  detail: string;
+  evidenceSource: 'client-executed';
+}
+
+export interface EvalVariantScoreboardRow {
+  variantIndex: number;
+  label: string;
+  harnessId: string;
+  agentId: string | null;
+  agentVersion: number | null;
+  totalCases: number;
+  passedCases: number;
+  failedCases: number;
+  errorCases: number;
+  pendingCases: number;
+  passRate: number | null;
+  avgDurationMs: number | null;
+  p50DurationMs: number | null;
+  totalTokenIn: number | null;
+  totalTokenOut: number | null;
+  tokenSource: TokenUsageSource | null;
+  bypassCount: number;
+  ignoredTouchedCount: number;
+  feedbackTags: Record<string, number>;
+}
+
+function normalizeRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+}
+
+function matchPattern(text: string, pattern: string, isRegex?: boolean): boolean {
+  if (!isRegex) return text.includes(pattern);
+  try {
+    return new RegExp(pattern, 'm').test(text);
+  } catch {
+    throw new CoreError(422, `Invalid regex pattern in eval check: ${pattern}`);
+  }
+}
+
+async function runIsolatedGraderCommand(
+  cwd: string,
+  command: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<{ exitCode: number; output: string }> {
+  const child = spawnSupervised(command, args, {
+    cwd,
+    env: buildChildEnv([]), // Never leak secrets into grader commands
+  });
+  let out = '';
+  const append = (chunk: Buffer) => {
+    if (out.length < 4000) out += chunk.toString('utf8');
+  };
+  child.stdout?.on('data', append);
+  child.stderr?.on('data', append);
+
+  return new Promise<{ exitCode: number; output: string }>((resolve) => {
+    let settled = false;
+    const finish = (exitCode: number, suffix = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode, output: (out + suffix).trim().slice(0, 1000) });
+    };
+    const timer = setTimeout(() => {
+      void killProcessTree(child, 500);
+      finish(124, `\n[timed out after ${timeoutMs}ms]`);
+    }, Math.min(60_000, Math.max(1000, timeoutMs)));
+    timer.unref();
+
+    child.on('error', (err) => finish(127, `\n${err.message}`));
+    child.on('close', (code) => finish(code ?? 1));
+  });
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]!
+    : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+}
+
+export class EvalBenchService {
+  constructor(
+    private readonly core: ControlPlane,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  createSuite(input: EvalSuiteCreateInput): { suite: EvalSuiteRow; cases: EvalCaseRow[] } {
+    if (!input.cases || input.cases.length === 0 || input.cases.length > 50) {
+      throw new CoreError(422, 'Eval suite requires between 1 and 50 cases');
+    }
+    const project = this.core.projects.get(input.projectId);
+    const ts = this.now();
+    const suiteId = randomUUID();
+
+    return this.core.storage.transaction(() => {
+      try {
+        this.core.storage.db.prepare(`
+          INSERT INTO eval_suites (id, project_id, name, description, version, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 1, ?, ?)
+        `).run(suiteId, project.id, input.name.trim(), (input.description ?? '').trim(), ts, ts);
+      } catch (err) {
+        if (String(err).includes('UNIQUE')) {
+          throw new CoreError(409, `Eval suite already exists with name: ${input.name}`);
+        }
+        throw err;
+      }
+
+      const cases: EvalCaseRow[] = [];
+      for (let i = 0; i < input.cases.length; i += 1) {
+        cases.push(this.insertCaseTx(suiteId, i, input.cases[i]!, ts));
+      }
+
+      const suite = this.getSuite(suiteId);
+      this.core.events.emit({
+        type: 'eval.suite_created',
+        projectId: project.id,
+        payload: { suiteId, name: suite.name, caseCount: cases.length },
+      });
+      return { suite, cases };
+    });
+  }
+
+  addCase(suiteId: string, input: EvalCaseInput): EvalCaseRow {
+    const suite = this.getSuite(suiteId);
+    const ts = this.now();
+    return this.core.storage.transaction(() => {
+      const row = this.core.storage.db
+        .prepare('SELECT COALESCE(MAX(ordinal), -1) AS m FROM eval_cases WHERE suite_id = ?')
+        .get(suite.id) as { m: number };
+      const created = this.insertCaseTx(suite.id, Number(row.m) + 1, input, ts);
+      this.core.storage.db
+        .prepare('UPDATE eval_suites SET version = version + 1, updated_at = ? WHERE id = ?')
+        .run(ts, suite.id);
+      return created;
+    });
+  }
+
+  /**
+   * Turns any historical task (e.g. one tagged with `feedback_tag: 'missing-test'`) into a permanent regression eval case.
+   */
+  importCaseFromTask(suiteId: string, taskId: string, checks: EvalCheckSpec[] = [{ kind: 'no_ignored_touched' }]): EvalCaseRow {
+    const suite = this.getSuite(suiteId);
+    const detail = this.core.getTaskDetail(taskId);
+    if (detail.task.project_id !== suite.project_id) {
+      throw new CoreError(422, 'Task belongs to a different project than the eval suite', 'project_scope');
+    }
+    return this.addCase(suiteId, {
+      title: detail.task.title,
+      description: detail.task.description,
+      acceptance: detail.task.acceptance,
+      acceptanceKind: detail.task.acceptance_kind,
+      paths: detail.scopePaths,
+      checks,
+    });
+  }
+
+  private insertCaseTx(suiteId: string, ordinal: number, input: EvalCaseInput, ts: number): EvalCaseRow {
+    const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
+    const scopedPaths = validateScopedPaths(input.paths ?? [], acceptanceKind === 'evidence-review');
+    const checks = input.checks ?? [];
+    for (const c of checks) {
+      if ((c.kind === 'diff_contains' || c.kind === 'file_contains') && c.isRegex) {
+        // Validate regex syntax eagerly
+        new RegExp(c.pattern, 'm');
+      }
+    }
+    const id = randomUUID();
+    this.core.storage.db.prepare(`
+      INSERT INTO eval_cases (
+        id, suite_id, ordinal, title, description, acceptance, acceptance_kind, paths_json, checks_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      suiteId,
+      ordinal,
+      input.title.trim(),
+      input.description.trim(),
+      (input.acceptance ?? '').trim(),
+      acceptanceKind,
+      JSON.stringify(scopedPaths),
+      JSON.stringify(checks),
+      ts,
+    );
+    return this.core.storage.db.prepare('SELECT * FROM eval_cases WHERE id = ?').get(id) as unknown as EvalCaseRow;
+  }
+
+  getSuite(suiteId: string): EvalSuiteRow {
+    const row = this.core.storage.db.prepare('SELECT * FROM eval_suites WHERE id = ?').get(suiteId) as EvalSuiteRow | undefined;
+    if (!row) throw new CoreError(404, `Eval suite not found: ${suiteId}`);
+    return row;
+  }
+
+  listSuites(projectId?: string) {
+    return this.core.storage.db.prepare(`
+      SELECT s.*, p.name AS project_name,
+             (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id) AS case_count,
+             (SELECT COUNT(*) FROM eval_batches b WHERE b.suite_id = s.id) AS batch_count,
+             (SELECT id FROM eval_batches b WHERE b.suite_id = s.id ORDER BY b.created_at DESC LIMIT 1) AS latest_batch_id
+      FROM eval_suites s
+      JOIN projects p ON p.id = s.project_id
+      WHERE (? IS NULL OR s.project_id = ?)
+      ORDER BY s.updated_at DESC, s.id DESC
+      LIMIT 100
+    `).all(projectId ?? null, projectId ?? null);
+  }
+
+  getSuiteDetail(suiteId: string) {
+    const suite = this.getSuite(suiteId);
+    const project = this.core.projects.get(suite.project_id);
+    const cases = this.core.storage.db
+      .prepare('SELECT * FROM eval_cases WHERE suite_id = ? ORDER BY ordinal ASC')
+      .all(suite.id) as unknown as EvalCaseRow[];
+    const batches = this.core.storage.db
+      .prepare('SELECT * FROM eval_batches WHERE suite_id = ? ORDER BY created_at DESC LIMIT 30')
+      .all(suite.id) as unknown as EvalBatchRow[];
+    return {
+      suite,
+      project,
+      cases: cases.map((c) => ({
+        ...c,
+        paths: JSON.parse(c.paths_json) as string[],
+        checks: JSON.parse(c.checks_json) as EvalCheckSpec[],
+      })),
+      batches: batches.map((b) => ({
+        ...b,
+        variants: JSON.parse(b.variants_json) as EvalVariantSpec[],
+      })),
+    };
+  }
+
+  /**
+   * Launches a multi-variant batch replay on a single frozen `base_sha`.
+   * Every variant run passes through the real `SchedulingPolicy`, locks, and `evaluateCapabilityGate`.
+   */
+  async runBatch(
+    suiteId: string,
+    input: {
+      variants: EvalVariantSpec[];
+      maxSlots?: number;
+      createdBy?: string;
+    },
+  ): Promise<{ batch: EvalBatchRow; itemCount: number; runIds: string[] }> {
+    if (!input.variants || input.variants.length < 1 || input.variants.length > 8) {
+      throw new CoreError(422, 'Eval batch requires between 1 and 8 variants');
+    }
+    const detail = this.getSuiteDetail(suiteId);
+    if (detail.cases.length === 0) {
+      throw new CoreError(422, 'Eval suite has no cases to run');
+    }
+
+    const project = detail.project;
+    const baseSha = await this.core.ledger.headSha(project.workspace_root);
+    const maxSlots = Math.max(1, Math.min(2, input.maxSlots ?? 1));
+    const createdBy = input.createdBy?.trim() || 'owner';
+    const normalizedVariants: EvalVariantSpec[] = input.variants.map((v, idx) => ({
+      label: v.label?.trim() || `${v.harnessId}#${idx + 1}`,
+      harnessId: v.harnessId,
+      agentId: v.agentId,
+      agentVersion: v.agentVersion,
+    }));
+
+    // Validate all harnesses and agents before creating batch
+    for (const v of normalizedVariants) {
+      const harness = this.core.harnesses.current(v.harnessId);
+      if (!harness.enabled) throw new CoreError(409, `Harness disabled: ${v.harnessId}`, 'harness_scope');
+      this.core.adapters.get(harness.adapterKind);
+      if (v.agentId) {
+        const agent = v.agentVersion !== undefined
+          ? this.core.agents.select(v.agentId, v.agentVersion, project.id)
+          : this.core.agents.current(v.agentId);
+        if (agent.projectId !== project.id) throw new CoreError(422, 'Agent belongs to another project', 'agent_scope');
+        if (!agent.enabled) throw new CoreError(409, 'Agent is disabled', 'agent_scope');
+      }
+    }
+
+    const batchId = randomUUID();
+    const ts = this.now();
+    const allRunIds: string[] = [];
+
+    this.core.storage.transaction(() => {
+      this.core.storage.db.prepare(`
+        INSERT INTO eval_batches (
+          id, suite_id, project_id, base_sha, variants_json, max_slots, state, created_by, created_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL)
+      `).run(
+        batchId,
+        detail.suite.id,
+        project.id,
+        baseSha,
+        JSON.stringify(normalizedVariants),
+        maxSlots,
+        createdBy,
+        ts,
+      );
+
+      for (const evalCase of detail.cases) {
+        const enqueued = this.core.enqueueEvalCaseRunsTx({
+          projectId: project.id,
+          baseSha,
+          title: `[Eval:${detail.suite.name}] ${evalCase.title}`,
+          description: evalCase.description,
+          acceptance: evalCase.acceptance,
+          acceptanceKind: evalCase.acceptance_kind,
+          paths: evalCase.paths,
+          variants: normalizedVariants,
+          maxSlots,
+          createdBy,
+        });
+
+        for (let vi = 0; vi < normalizedVariants.length; vi += 1) {
+          const runId = enqueued.runIds[vi]!;
+          allRunIds.push(runId);
+          this.core.storage.db.prepare(`
+            INSERT INTO eval_batch_items (
+              id, batch_id, case_id, variant_index, variant_label, task_id, experiment_group_id,
+              run_id, grade_state, passed_checks, total_checks, grade_json, graded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL)
+          `).run(
+            randomUUID(),
+            batchId,
+            evalCase.id,
+            vi,
+            normalizedVariants[vi]!.label,
+            enqueued.taskId,
+            enqueued.experimentGroupId,
+            runId,
+            evalCase.checks.length,
+          );
+        }
+      }
+
+      this.core.events.emit({
+        type: 'eval.batch_started',
+        projectId: project.id,
+        payload: {
+          batchId,
+          suiteId: detail.suite.id,
+          caseCount: detail.cases.length,
+          variantCount: normalizedVariants.length,
+          runCount: allRunIds.length,
+        },
+      });
+    });
+
+    this.core.kick();
+    const batch = this.getBatch(batchId);
+    return { batch, itemCount: allRunIds.length, runIds: allRunIds };
+  }
+
+  getBatch(batchId: string): EvalBatchRow {
+    const row = this.core.storage.db.prepare('SELECT * FROM eval_batches WHERE id = ?').get(batchId) as EvalBatchRow | undefined;
+    if (!row) throw new CoreError(404, `Eval batch not found: ${batchId}`);
+    return row;
+  }
+
+  /**
+   * Deterministically grades any newly finished runs in `batchId` using host-executed checks only
+   * (`client-executed`), never trusting LLM self-reports.
+   */
+  async gradeBatch(batchId: string): Promise<{ gradedNow: number; pendingRemaining: number }> {
+    const batch = this.getBatch(batchId);
+    const project = this.core.projects.get(batch.project_id);
+    const pendingItems = this.core.storage.db.prepare(`
+      SELECT * FROM eval_batch_items
+      WHERE batch_id = ? AND grade_state = 'pending'
+      ORDER BY case_id ASC, variant_index ASC
+    `).all(batch.id) as unknown as EvalBatchItemRow[];
+
+    let gradedNow = 0;
+    for (const item of pendingItems) {
+      const run = this.core.getRun(item.run_id);
+      if (['queued', 'starting', 'running', 'waiting_approval'].includes(run.state)) {
+        continue;
+      }
+
+      const evalCase = this.core.storage.db
+        .prepare('SELECT * FROM eval_cases WHERE id = ?')
+        .get(item.case_id) as unknown as EvalCaseRow;
+      const checks = JSON.parse(evalCase.checks_json) as EvalCheckSpec[];
+
+      if (run.state !== 'succeeded' || !run.result_tree_sha) {
+        const ts = this.now();
+        this.core.storage.db.prepare(`
+          UPDATE eval_batch_items
+          SET grade_state = 'error', passed_checks = 0, total_checks = ?, grade_json = ?, graded_at = ?
+          WHERE id = ?
+        `).run(
+          checks.length,
+          JSON.stringify({
+            error: run.error ?? `Run ended in state '${run.state}' without a tree snapshot`,
+            checks: [],
+          }),
+          ts,
+          item.id,
+        );
+        gradedNow += 1;
+        continue;
+      }
+
+      const diff = await this.core.getRunDiff(run.id);
+      const changedSet = new Set(diff.changedFiles.map(normalizeRelPath));
+      const results: EvalCheckResult[] = [];
+
+      for (const check of checks) {
+        if (check.kind === 'file_changed') {
+          const target = normalizeRelPath(check.path);
+          const passed = changedSet.has(target);
+          results.push({
+            kind: 'file_changed',
+            passed,
+            detail: passed ? `Changed: ${target}` : `Expected changed file missing: ${target}`,
+            evidenceSource: 'client-executed',
+          });
+        } else if (check.kind === 'diff_contains') {
+          const passed = matchPattern(diff.diff, check.pattern, check.isRegex);
+          results.push({
+            kind: 'diff_contains',
+            passed,
+            detail: passed ? `Diff matched ${check.pattern}` : `Diff did not match ${check.pattern}`,
+            evidenceSource: 'client-executed',
+          });
+        } else if (check.kind === 'file_contains') {
+          const target = normalizeRelPath(check.path);
+          const content = await this.core.ledger.readFileFromTree(project.workspace_root, run.result_tree_sha, target);
+          const passed = content !== null && matchPattern(content, check.pattern, check.isRegex);
+          results.push({
+            kind: 'file_contains',
+            passed,
+            detail: content === null
+              ? `File missing in snapshot: ${target}`
+              : passed
+                ? `${target} matched ${check.pattern}`
+                : `${target} did not match ${check.pattern}`,
+            evidenceSource: 'client-executed',
+          });
+        } else if (check.kind === 'no_ignored_touched') {
+          const passed = diff.ignoredTouched.length === 0;
+          results.push({
+            kind: 'no_ignored_touched',
+            passed,
+            detail: passed ? 'Zero .gitignore files touched' : `Ignored files touched: ${diff.ignoredTouched.join(', ')}`,
+            evidenceSource: 'client-executed',
+          });
+        } else if (check.kind === 'command') {
+          const cmdRes = await this.core.ledger.withEphemeralTreeCheckout(
+            project.workspace_root,
+            run.run_base,
+            run.result_tree_sha,
+            (dir) => runIsolatedGraderCommand(dir, check.command, check.args ?? [], check.timeoutMs ?? 30_000),
+          );
+          const passed = cmdRes.exitCode === 0;
+          results.push({
+            kind: 'command',
+            passed,
+            detail: `exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 240)}` : ''}`,
+            evidenceSource: 'client-executed',
+          });
+        }
+      }
+
+      const passedChecks = results.filter((r) => r.passed).length;
+      const gradeState: EvalGradeState = passedChecks === checks.length ? 'passed' : 'failed';
+      const ts = this.now();
+      this.core.storage.db.prepare(`
+        UPDATE eval_batch_items
+        SET grade_state = ?, passed_checks = ?, total_checks = ?, grade_json = ?, graded_at = ?
+        WHERE id = ?
+      `).run(gradeState, passedChecks, checks.length, JSON.stringify({ checks: results }), ts, item.id);
+      gradedNow += 1;
+    }
+
+    const rem = this.core.storage.db
+      .prepare("SELECT COUNT(*) AS c FROM eval_batch_items WHERE batch_id = ? AND grade_state = 'pending'")
+      .get(batch.id) as { c: number };
+    const pendingRemaining = Number(rem.c);
+
+    if (pendingRemaining === 0 && batch.state === 'running') {
+      const ts = this.now();
+      this.core.storage.db
+        .prepare("UPDATE eval_batches SET state = 'completed', completed_at = ? WHERE id = ?")
+        .run(ts, batch.id);
+      this.core.events.emit({
+        type: 'eval.batch_completed',
+        projectId: batch.project_id,
+        payload: { batchId: batch.id, suiteId: batch.suite_id },
+      });
+    }
+
+    return { gradedNow, pendingRemaining };
+  }
+
+  /**
+   * Auto-grades finished runs and builds the honest cross-variant Scoreboard + Case×Variant Matrix.
+   * Respects `evaluateTokenComparison` so cross-source token totals are NEVER falsely compared!
+   */
+  async getBatchReport(batchId: string) {
+    await this.gradeBatch(batchId);
+    const batch = this.getBatch(batchId);
+    const suite = this.getSuite(batch.suite_id);
+    const project = this.core.projects.get(batch.project_id);
+    const variants = JSON.parse(batch.variants_json) as EvalVariantSpec[];
+    const cases = this.core.storage.db
+      .prepare('SELECT * FROM eval_cases WHERE suite_id = ? ORDER BY ordinal ASC')
+      .all(suite.id) as unknown as EvalCaseRow[];
+
+    const items = this.core.storage.db.prepare(`
+      SELECT i.*,
+             r.state AS run_state, r.harness_id, r.harness_version, r.harness_bin_version,
+             r.duration_ms, r.token_in, r.token_out, r.token_source, r.write_enforcement,
+             r.result_tree_sha, r.error AS run_error
+      FROM eval_batch_items i
+      JOIN task_runs r ON r.id = i.run_id
+      WHERE i.batch_id = ?
+      ORDER BY i.case_id ASC, i.variant_index ASC
+    `).all(batch.id) as unknown as Array<
+      EvalBatchItemRow & {
+        run_state: TaskRunRow['state'];
+        harness_id: string;
+        harness_version: number;
+        harness_bin_version: string;
+        duration_ms: number | null;
+        token_in: number | null;
+        token_out: number | null;
+        token_source: TokenUsageSource | null;
+        write_enforcement: WriteEnforcementMode | null;
+        result_tree_sha: string | null;
+        run_error: string | null;
+      }
+    >;
+
+    // Gather ignoredTouched counts and feedback_tags per run
+    const runIds = items.map((it) => it.run_id);
+    const ignoredByRun = new Map<string, number>();
+    const tagsByRun = new Map<string, string[]>();
+    if (runIds.length > 0) {
+      const placeholders = runIds.map(() => '?').join(',');
+      const ignRows = this.core.storage.db.prepare(`
+        SELECT run_id, ignored_touched_json FROM task_run_events
+        WHERE run_id IN (${placeholders}) AND ignored_touched_json IS NOT NULL
+      `).all(...runIds) as Array<{ run_id: string; ignored_touched_json: string }>;
+      for (const r of ignRows) {
+        const list = JSON.parse(r.ignored_touched_json) as string[];
+        if (list.length > 0) ignoredByRun.set(r.run_id, (ignoredByRun.get(r.run_id) ?? 0) + list.length);
+      }
+
+      const tagRows = this.core.storage.db.prepare(`
+        SELECT run_id, feedback_tag FROM approvals
+        WHERE run_id IN (${placeholders}) AND feedback_tag IS NOT NULL
+      `).all(...runIds) as Array<{ run_id: string; feedback_tag: string }>;
+      for (const t of tagRows) {
+        const arr = tagsByRun.get(t.run_id) ?? [];
+        arr.push(t.feedback_tag);
+        tagsByRun.set(t.run_id, arr);
+      }
+    }
+
+    const tokenComparison = evaluateTokenComparison(items.map((it) => ({ token_source: it.token_source })));
+
+    const scoreboard: EvalVariantScoreboardRow[] = variants.map((v, idx) => {
+      const vItems = items.filter((it) => it.variant_index === idx);
+      const passedCases = vItems.filter((it) => it.grade_state === 'passed').length;
+      const failedCases = vItems.filter((it) => it.grade_state === 'failed').length;
+      const errorCases = vItems.filter((it) => it.grade_state === 'error').length;
+      const pendingCases = vItems.filter((it) => it.grade_state === 'pending').length;
+      const gradedTotal = passedCases + failedCases + errorCases;
+      const durations = vItems.map((it) => it.duration_ms).filter((d): d is number => typeof d === 'number');
+      const avgDurationMs = durations.length > 0
+        ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
+        : null;
+
+      const vTokCmp = evaluateTokenComparison(vItems.map((it) => ({ token_source: it.token_source })));
+      let totalTokenIn: number | null = null;
+      let totalTokenOut: number | null = null;
+      if (vTokCmp.comparable) {
+        totalTokenIn = vItems.reduce((acc, it) => acc + (it.token_in ?? 0), 0);
+        totalTokenOut = vItems.reduce((acc, it) => acc + (it.token_out ?? 0), 0);
+      }
+
+      const feedbackTags: Record<string, number> = {};
+      let bypassCount = 0;
+      let ignoredTouchedCount = 0;
+      for (const it of vItems) {
+        if (it.write_enforcement === 'worktree-only-unverified') bypassCount += 1;
+        if ((ignoredByRun.get(it.run_id) ?? 0) > 0) ignoredTouchedCount += 1;
+        for (const tag of tagsByRun.get(it.run_id) ?? []) {
+          feedbackTags[tag] = (feedbackTags[tag] ?? 0) + 1;
+        }
+      }
+
+      return {
+        variantIndex: idx,
+        label: v.label,
+        harnessId: v.harnessId,
+        agentId: v.agentId ?? null,
+        agentVersion: v.agentVersion ?? null,
+        totalCases: vItems.length,
+        passedCases,
+        failedCases,
+        errorCases,
+        pendingCases,
+        passRate: gradedTotal > 0 ? Number((passedCases / gradedTotal).toFixed(4)) : null,
+        avgDurationMs,
+        p50DurationMs: median(durations),
+        totalTokenIn,
+        totalTokenOut,
+        tokenSource: vTokCmp.source ?? (vTokCmp.sources.length > 1 ? 'mixed' : null),
+        bypassCount,
+        ignoredTouchedCount,
+        feedbackTags,
+      };
+    });
+
+    const matrix = cases.map((c) => ({
+      caseId: c.id,
+      ordinal: c.ordinal,
+      title: c.title,
+      acceptanceKind: c.acceptance_kind,
+      checksCount: (JSON.parse(c.checks_json) as EvalCheckSpec[]).length,
+      cells: variants.map((_v, idx) => {
+        const it = items.find((x) => x.case_id === c.id && x.variant_index === idx);
+        if (!it) return null;
+        return {
+          itemId: it.id,
+          variantIndex: idx,
+          variantLabel: it.variant_label,
+          taskId: it.task_id,
+          runId: it.run_id,
+          runState: it.run_state,
+          gradeState: it.grade_state,
+          passedChecks: it.passed_checks,
+          totalChecks: it.total_checks,
+          durationMs: it.duration_ms,
+          tokenIn: it.token_in,
+          tokenOut: it.token_out,
+          tokenSource: it.token_source,
+          writeEnforcement: it.write_enforcement,
+          treeSha: it.result_tree_sha,
+          grade: it.grade_json ? JSON.parse(it.grade_json) : null,
+        };
+      }),
+    }));
+
+    return {
+      batch: { ...batch, variants },
+      suite,
+      project,
+      tokenComparison,
+      scoreboard,
+      matrix,
+    };
+  }
+}

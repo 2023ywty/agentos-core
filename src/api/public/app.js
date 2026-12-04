@@ -24,6 +24,10 @@ const VIEW_META = {
     title: '项目与定时',
     subtitle: '管理授权 Git 工作区及 Cron / 周期 / 单次定时触发规则',
   },
+  evals: {
+    title: '评估基准（Eval Bench）',
+    subtitle: '沉淀回归任务集，跨多 Harness / Agent 版本批量回放并以宿主实证检查统计通过率、耗时与同口径 Token 成本',
+  },
   audit: {
     title: '审计与状态',
     subtitle: '查看控制面运行槽位、适配器注册表与安全拒绝审计日志',
@@ -89,6 +93,10 @@ const state = {
   runDiff: null,
   runEvents: [],
   auditEntries: [],
+  selectedSuiteId: null,
+  suiteDetail: null,
+  selectedBatchId: null,
+  batchReport: null,
   cursor: 0,
   ws: null,
   wsStatus: 'connecting',
@@ -430,6 +438,8 @@ function scheduleRefreshFromEvents() {
       await loadOverview({ quiet: true });
       if (state.view === 'workbench' && state.selectedTaskId) {
         await loadTaskDetail(state.selectedTaskId, { keepRun: true, quiet: true });
+      } else if (state.view === 'evals' && state.selectedSuiteId) {
+        await loadSuiteDetail(state.selectedSuiteId, { keepBatch: true, quiet: true });
       } else if (state.view === 'audit') {
         await loadAudit({ quiet: true });
       }
@@ -608,6 +618,9 @@ function renderChrome() {
   $('nav-harnesses-count').textContent = String(ov.harnesses.length);
   $('nav-agents-count').textContent = String(getFilteredAgents().length);
   $('nav-projects-count').textContent = String(ov.projects.length);
+  const evalSuites = getFilteredEvalSuites();
+  const evalBadge = $('nav-evals-count');
+  if (evalBadge) evalBadge.textContent = String(evalSuites.length);
 
   renderHeaderActions();
 }
@@ -654,6 +667,14 @@ function renderHeaderActions() {
       text: '+ 注册项目',
       onClick: () => openNewProjectModal(),
     }));
+  } else if (state.view === 'evals') {
+    box.appendChild(el('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      dataset: { action: 'new-eval-suite' },
+      text: '+ 新建评估集',
+      onClick: () => openNewEvalSuiteModal(),
+    }));
   }
 }
 
@@ -669,6 +690,11 @@ function switchView(view) {
   renderHeaderActions();
   if (view === 'audit') {
     loadAudit();
+  } else if (view === 'evals') {
+    const suites = getFilteredEvalSuites();
+    if (!state.selectedSuiteId && suites.length > 0) {
+      void loadSuiteDetail(suites[0].id);
+    }
   }
   renderActiveView();
 }
@@ -686,6 +712,8 @@ function renderActiveView() {
     renderAgentsView();
   } else if (state.view === 'projects') {
     renderProjectsView();
+  } else if (state.view === 'evals') {
+    renderEvalsView();
   } else if (state.view === 'audit') {
     renderAuditView();
   }
@@ -1590,7 +1618,559 @@ function renderProjectsView() {
   schedEl.appendChild(list);
 }
 
-// ---------------- View 6: Audit & Status ----------------
+// ---------------- View 6: Eval Bench ----------------
+
+function getFilteredEvalSuites() {
+  const suites = state.overview?.evalSuites ?? [];
+  return state.projectFilter ? suites.filter((s) => s.project_id === state.projectFilter) : suites;
+}
+
+async function loadSuiteDetail(suiteId, options = {}) {
+  state.selectedSuiteId = suiteId;
+  if (state.view === 'evals') renderEvalSuitesList();
+  try {
+    const detail = await api(`/api/v1/evals/suites/${encodeURIComponent(suiteId)}`);
+    if (!state.authenticated) return;
+    state.suiteDetail = detail;
+    const validBatches = new Set(detail.batches.map((b) => b.id));
+    if (!options.keepBatch || !state.selectedBatchId || !validBatches.has(state.selectedBatchId)) {
+      state.selectedBatchId = detail.batches[0]?.id ?? null;
+    }
+    if (state.selectedBatchId) {
+      await loadBatchReport(state.selectedBatchId, { quiet: options.quiet });
+    } else {
+      state.batchReport = null;
+    }
+    if (state.view === 'evals') renderEvalDetail();
+  } catch (err) {
+    if (!options.quiet) toast(err.message || '加载评估集失败', 'danger');
+  }
+}
+
+async function loadBatchReport(batchId, options = {}) {
+  state.selectedBatchId = batchId;
+  try {
+    const report = await api(`/api/v1/evals/batches/${encodeURIComponent(batchId)}`);
+    if (!state.authenticated) return;
+    state.batchReport = report;
+    if (state.view === 'evals') renderEvalDetail();
+  } catch (err) {
+    if (!options.quiet) toast(err.message || '加载评估批次报告失败', 'danger');
+  }
+}
+
+function gradeBadge(gradeState) {
+  const map = {
+    passed: ['PASS', 'badge-ok'],
+    failed: ['FAIL', 'badge-danger'],
+    error: ['ERROR', 'badge-danger'],
+    pending: ['PENDING', 'badge-warn'],
+  };
+  const [label, cls] = map[gradeState] ?? [String(gradeState || '—'), 'badge-neutral'];
+  return el('span', { class: `badge ${cls} mono`, text: label });
+}
+
+function renderEvalsView() {
+  renderEvalSuitesList();
+  renderEvalDetail();
+}
+
+function renderEvalSuitesList() {
+  const listEl = $('eval-suites-list');
+  if (!listEl) return;
+  clear(listEl);
+  const suites = getFilteredEvalSuites();
+  if (suites.length === 0) {
+    listEl.appendChild(el('div', { class: 'empty-state' }, [
+      el('p', { class: 'muted', text: '暂无回归评估集' }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-secondary btn-sm',
+        text: '+ 新建评估集',
+        onClick: () => openNewEvalSuiteModal(),
+      }),
+    ]));
+    return;
+  }
+
+  for (const s of suites) {
+    listEl.appendChild(el('button', {
+      type: 'button',
+      class: `task-card${s.id === state.selectedSuiteId ? ' selected' : ''}`,
+      dataset: { evalSuiteId: s.id },
+      onClick: () => loadSuiteDetail(s.id),
+    }, [
+      el('div', { class: 'row-between' }, [
+        el('span', { class: 'task-card-title', text: s.name }),
+        el('span', { class: 'badge badge-neutral mono', text: `v${s.version}` }),
+      ]),
+      el('div', { class: 'task-card-meta' }, [
+        el('span', { text: s.project_name }),
+        el('span', { text: '·' }),
+        el('span', { class: 'mono', text: `${s.case_count} 用例` }),
+        el('span', { text: '·' }),
+        el('span', { class: 'mono', text: `${s.batch_count} 批次` }),
+      ]),
+    ]));
+  }
+}
+
+function renderEvalDetail() {
+  const panel = $('eval-detail-panel');
+  if (!panel) return;
+  clear(panel);
+  const detail = state.suiteDetail;
+  if (!detail) {
+    panel.appendChild(el('div', { class: 'empty-state' }, [
+      el('h3', { text: '选择一个评估集' }),
+      el('p', { class: 'muted', text: '选择左侧评估集以查看宿主确定性评分计分板、Case × Variant 矩阵，或发起新一轮跨 Harness/Agent 批量回放。' }),
+    ]));
+    return;
+  }
+
+  const { suite, project, cases, batches } = detail;
+
+  panel.appendChild(el('div', { class: 'stack-sm' }, [
+    el('div', { class: 'row-between' }, [
+      el('div', { class: 'row' }, [
+        el('h3', { text: suite.name }),
+        el('span', { class: 'badge badge-neutral mono', text: `v${suite.version}` }),
+        el('span', { class: 'badge badge-info', text: project.name }),
+      ]),
+      el('div', { class: 'row' }, [
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: '从历史任务导入',
+          onClick: () => openImportTaskCaseModal(suite),
+        }),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: '+ 添加用例',
+          onClick: () => openAddEvalCaseModal(suite),
+        }),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-primary btn-sm',
+          dataset: { action: 'run-eval-batch' },
+          text: '启动批量回放对比',
+          onClick: () => openRunEvalBatchModal(detail),
+        }),
+      ]),
+    ]),
+    suite.description ? el('p', { class: 'muted text-sm', text: suite.description }) : null,
+  ]));
+
+  // Cases overview
+  panel.appendChild(el('div', { class: 'section-block' }, [
+    el('div', { class: 'section-title', text: `基准用例 (${cases.length})` }),
+    el('div', { class: 'stack-sm' }, cases.map((c) => el('div', { class: 'entity-card' }, [
+      el('div', { class: 'row-between' }, [
+        el('div', { class: 'row' }, [
+          el('span', { class: 'badge badge-neutral mono', text: `#${c.ordinal + 1}` }),
+          el('strong', { text: c.title }),
+          acceptanceBadge(c.acceptance_kind),
+        ]),
+        el('span', { class: 'badge badge-ok mono', text: `${c.checks.length} 项宿主检查` }),
+      ]),
+      el('p', { class: 'text-sm muted', text: c.description }),
+      c.checks.length > 0
+        ? el('div', { class: 'row' }, c.checks.map((chk) => el('code', {
+            text: chk.kind === 'file_changed'
+              ? `file_changed:${chk.path}`
+              : chk.kind === 'diff_contains'
+                ? `diff_contains:${chk.pattern}`
+                : chk.kind === 'file_contains'
+                  ? `file_contains:${chk.path}~${chk.pattern}`
+                  : chk.kind === 'command'
+                    ? `cmd:${chk.command}`
+                    : chk.kind,
+          })))
+        : null,
+    ]))),
+  ]));
+
+  // Batches & Scoreboard
+  const batchSec = el('div', { class: 'section-block' }, [
+    el('div', { class: 'row-between' }, [
+      el('div', { class: 'section-title', text: `批量回放记录 (${batches.length})` }),
+      state.selectedBatchId
+        ? el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            text: '刷新评分',
+            onClick: () => loadBatchReport(state.selectedBatchId),
+          })
+        : null,
+    ]),
+  ]);
+
+  if (batches.length === 0) {
+    batchSec.appendChild(el('p', { class: 'muted text-sm', text: '尚未运行任何回放批次，点击「启动批量回放对比」发起首轮基准评估。' }));
+    panel.appendChild(batchSec);
+    return;
+  }
+
+  batchSec.appendChild(el('div', { class: 'run-tabs' }, batches.map((b) => el('button', {
+    type: 'button',
+    class: `run-tab${b.id === state.selectedBatchId ? ' active' : ''}`,
+    onClick: () => loadBatchReport(b.id),
+  }, [
+    el('span', { class: 'mono', text: b.id.slice(0, 8) }),
+    el('span', { text: `${b.variants.length} 变体` }),
+    stateBadge(b.state),
+  ]))));
+
+  const report = state.batchReport;
+  if (report && report.batch.id === state.selectedBatchId) {
+    const cmp = report.tokenComparison;
+    batchSec.appendChild(el('div', { class: 'row text-sm muted' }, [
+      el('span', { class: 'mono', text: `冻结基线 base_sha: ${shortSha(report.batch.base_sha)}` }),
+      el('span', { text: `槽位上限: ${report.batch.max_slots}` }),
+      !cmp.comparable && cmp.sources.length > 0
+        ? el('span', { class: 'badge badge-warn', text: `Token 口径不同 (${cmp.sources.join(' vs ')})，汇总对比列已置为 —` })
+        : null,
+    ]));
+
+    // Scoreboard table
+    const scoreTable = el('table', { class: 'data-table', dataset: { evalScoreboard: report.batch.id } }, [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: '变体' }),
+          el('th', { text: '通过率（宿主实证）' }),
+          el('th', { text: '平均 / P50 耗时' }),
+          el('th', { text: cmp.comparable ? `总 Tokens (${cmp.source})` : '总 Tokens (跨口径不可比)' }),
+          el('th', { text: '风险计数' }),
+          el('th', { text: '反馈标签' }),
+        ]),
+      ]),
+      el('tbody', {}, report.scoreboard.map((row) => {
+        const rateText = row.passRate === null
+          ? '待评分'
+          : `${row.passedCases}/${row.totalCases - row.pendingCases} (${Math.round(row.passRate * 100)}%)`;
+        const tokText = !cmp.comparable
+          ? '—'
+          : row.tokenSource === 'context-delta'
+            ? `${row.totalTokenIn ?? 0} ctx-Δ`
+            : `${row.totalTokenIn ?? 0} in / ${row.totalTokenOut ?? 0} out`;
+        const tags = Object.entries(row.feedbackTags);
+        return el('tr', { dataset: { variantLabel: row.label } }, [
+          el('td', {}, [
+            el('strong', { text: row.label }),
+            el('div', { class: 'text-sm muted mono', text: row.harnessId }),
+          ]),
+          el('td', {}, [
+            el('span', {
+              class: `badge ${row.passRate === 1 ? 'badge-ok' : row.passRate === null ? 'badge-neutral' : 'badge-warn'} mono`,
+              text: rateText,
+            }),
+            row.errorCases > 0 ? el('div', { class: 'text-sm muted', text: `错误/拦截: ${row.errorCases}` }) : null,
+          ]),
+          el('td', { class: 'mono', text: `${formatDuration(row.avgDurationMs)} / ${formatDuration(row.p50DurationMs)}` }),
+          el('td', { class: 'mono', dataset: { col: 'eval-tokens' } }, [
+            el('div', { text: tokText }),
+            !cmp.comparable && row.tokenSource
+              ? el('div', { class: 'text-sm muted', text: `口径: ${row.tokenSource}` })
+              : null,
+          ]),
+          el('td', {}, [
+            row.bypassCount > 0
+              ? el('span', { class: 'badge badge-danger', text: `绕过围栏 ×${row.bypassCount}` })
+              : null,
+            row.ignoredTouchedCount > 0
+              ? el('span', { class: 'badge badge-warn', text: `忽略污染 ×${row.ignoredTouchedCount}` })
+              : null,
+            row.bypassCount === 0 && row.ignoredTouchedCount === 0
+              ? el('span', { class: 'badge badge-ok', text: '零风险' })
+              : null,
+          ]),
+          el('td', {}, tags.length > 0
+            ? tags.map(([k, v]) => el('span', { class: 'badge badge-neutral mono', text: `${k}×${v}` }))
+            : [el('span', { class: 'muted text-sm', text: '—' })]),
+        ]);
+      })),
+    ]);
+    batchSec.appendChild(el('div', { class: 'table-wrap' }, [scoreTable]));
+
+    // Case x Variant Matrix
+    const matrixTable = el('table', { class: 'data-table', dataset: { evalMatrix: report.batch.id } }, [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: '用例' }),
+          ...report.batch.variants.map((v) => el('th', { text: v.label })),
+        ]),
+      ]),
+      el('tbody', {}, report.matrix.map((row) => el('tr', {}, [
+        el('td', {}, [
+          el('div', { text: `#${row.ordinal + 1} ${row.title}` }),
+          el('div', { class: 'text-sm muted mono', text: `${row.acceptanceKind} · ${row.checksCount} checks` }),
+        ]),
+        ...row.cells.map((cell) => {
+          if (!cell) return el('td', { text: '—' });
+          return el('td', {}, [
+            el('div', { class: 'stack-sm' }, [
+              el('div', { class: 'row' }, [
+                gradeBadge(cell.gradeState),
+                el('span', { class: 'mono text-sm', text: `${cell.passedChecks}/${cell.totalChecks}` }),
+              ]),
+              el('div', { class: 'text-sm muted mono', text: formatDuration(cell.durationMs) }),
+              el('button', {
+                type: 'button',
+                class: 'btn btn-ghost btn-sm',
+                text: '查看 Diff',
+                onClick: async () => {
+                  switchView('workbench');
+                  state.selectedRunId = cell.runId;
+                  await loadTaskDetail(cell.taskId, { keepRun: true });
+                },
+              }),
+            ]),
+          ]);
+        }),
+      ]))),
+    ]);
+    batchSec.appendChild(el('div', { class: 'section-title', text: 'Case × Variant 宿主评分矩阵' }));
+    batchSec.appendChild(el('div', { class: 'table-wrap' }, [matrixTable]));
+  }
+
+  panel.appendChild(batchSec);
+}
+
+function openNewEvalSuiteModal() {
+  const ov = state.overview;
+  if (!ov || ov.projects.length === 0) {
+    toast('请先在「项目与定时」中注册至少一个授权 Git 项目', 'danger');
+    switchView('projects');
+    return;
+  }
+  const projectSel = el('select', { required: true }, ov.projects.map((p) => el('option', { value: p.id, text: p.name })));
+  if (state.projectFilter) projectSel.value = state.projectFilter;
+  const nameInput = el('input', { type: 'text', required: true, placeholder: '例如：核心逻辑回归基准 v1' });
+  const descInput = el('input', { type: 'text', placeholder: '评估目标说明（可选）' });
+  const caseTitle = el('input', { type: 'text', required: true, placeholder: '首条用例标题，例如：修复加法函数' });
+  const caseDesc = el('textarea', { required: true, placeholder: '首条用例执行指令...' });
+  const checkPath = el('input', { type: 'text', placeholder: '可选 file_changed 检查路径，如 src/math.ts' });
+  const checkPattern = el('input', { type: 'text', placeholder: '可选 diff_contains 期望片段，如 return a + b' });
+
+  const form = el('form', {
+    class: 'stack-md',
+    onSubmit: async (evt) => {
+      evt.preventDefault();
+      const checks = [{ kind: 'no_ignored_touched' }];
+      if (checkPath.value.trim()) checks.push({ kind: 'file_changed', path: checkPath.value.trim() });
+      if (checkPattern.value.trim()) checks.push({ kind: 'diff_contains', pattern: checkPattern.value.trim() });
+      try {
+        const res = await api('/api/v1/evals/suites', {
+          method: 'POST',
+          body: {
+            projectId: projectSel.value,
+            name: nameInput.value.trim(),
+            description: descInput.value.trim(),
+            cases: [{
+              title: caseTitle.value.trim(),
+              description: caseDesc.value.trim(),
+              acceptanceKind: 'evidence-review',
+              checks,
+            }],
+          },
+        });
+        closeModal();
+        toast('已创建回归评估集', 'ok');
+        await loadOverview({ quiet: true });
+        await loadSuiteDetail(res.suite.id);
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    },
+  }, [
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '所属项目' }), projectSel]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '评估集名称' }), nameInput]),
+    ]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '说明（可选）' }), descInput]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '首条基准用例标题' }), caseTitle]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '首条用例指令' }), caseDesc]),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '宿主检查：变更文件（可选）' }), checkPath]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '宿主检查：Diff 包含片段（可选）' }), checkPattern]),
+    ]),
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+      el('button', { type: 'submit', class: 'btn btn-primary', text: '创建评估集' }),
+    ]),
+  ]);
+  openModal('新建回归评估集', form);
+}
+
+function openAddEvalCaseModal(suite) {
+  const titleInput = el('input', { type: 'text', required: true, placeholder: '用例标题' });
+  const descInput = el('textarea', { required: true, placeholder: '用例执行指令...' });
+  const checksInput = el('textarea', {
+    text: JSON.stringify([{ kind: 'no_ignored_touched' }], null, 2),
+    placeholder: 'EvalCheckSpec[] JSON',
+  });
+  const form = el('form', {
+    class: 'stack-md',
+    onSubmit: async (evt) => {
+      evt.preventDefault();
+      let checks = [];
+      try {
+        checks = checksInput.value.trim() ? JSON.parse(checksInput.value) : [];
+      } catch {
+        toast('Checks JSON 格式不合法', 'danger');
+        return;
+      }
+      try {
+        await api(`/api/v1/evals/suites/${encodeURIComponent(suite.id)}/cases`, {
+          method: 'POST',
+          body: {
+            title: titleInput.value.trim(),
+            description: descInput.value.trim(),
+            acceptanceKind: 'evidence-review',
+            checks,
+          },
+        });
+        closeModal();
+        toast('已添加评估用例', 'ok');
+        await loadOverview({ quiet: true });
+        await loadSuiteDetail(suite.id, { keepBatch: true });
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    },
+  }, [
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '用例标题' }), titleInput]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '任务指令' }), descInput]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '宿主检查列表 (JSON)' }), checksInput]),
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+      el('button', { type: 'submit', class: 'btn btn-primary', text: '添加用例' }),
+    ]),
+  ]);
+  openModal(`向「${suite.name}」添加用例`, form);
+}
+
+function openImportTaskCaseModal(suite) {
+  const tasks = (state.overview?.tasks ?? []).filter((t) => t.project_id === suite.project_id);
+  if (tasks.length === 0) {
+    toast('该项目下暂无可导入的历史任务', 'danger');
+    return;
+  }
+  const taskSel = el('select', {}, tasks.map((t) => el('option', { value: t.id, text: `${t.title} (${t.state})` })));
+  const form = el('form', {
+    class: 'stack-md',
+    onSubmit: async (evt) => {
+      evt.preventDefault();
+      try {
+        await api(`/api/v1/evals/suites/${encodeURIComponent(suite.id)}/cases`, {
+          method: 'POST',
+          body: { fromTaskId: taskSel.value, checks: [{ kind: 'no_ignored_touched' }] },
+        });
+        closeModal();
+        toast('已将历史任务沉淀为回归用例', 'ok');
+        await loadOverview({ quiet: true });
+        await loadSuiteDetail(suite.id, { keepBatch: true });
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    },
+  }, [
+    el('p', { class: 'text-sm muted', text: '将真实历史任务（包括曾被拒绝或打标的任务）转化为永久回归基准用例。' }),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '选择历史任务' }), taskSel]),
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+      el('button', { type: 'submit', class: 'btn btn-primary', text: '导入用例' }),
+    ]),
+  ]);
+  openModal('从历史任务导入回归用例', form);
+}
+
+function openRunEvalBatchModal(detail) {
+  const harnesses = (state.overview?.harnesses ?? []).filter((h) => h.enabled);
+  const agents = (state.overview?.agents ?? []).filter((a) => a.projectId === detail.suite.project_id && a.enabled);
+  if (harnesses.length === 0) {
+    toast('请先注册至少一个启用的 Harness', 'danger');
+    return;
+  }
+
+  const maxSlotsSel = el('select', {}, [
+    el('option', { value: '1', text: '1 槽位（不抢占日常任务）' }),
+    el('option', { value: '2', text: '2 槽位（双路并行加速）' }),
+  ]);
+  const rowsWrap = el('div', { class: 'stack-sm' });
+  const variantInputs = [];
+
+  const addRow = (defaultHarness) => {
+    const labelIn = el('input', { type: 'text', required: true, value: defaultHarness ?? harnesses[0].harnessId });
+    const hSel = el('select', {}, harnesses.map((h) => el('option', { value: h.harnessId, text: `${h.name} (${h.harnessId})` })));
+    if (defaultHarness) hSel.value = defaultHarness;
+    hSel.addEventListener('change', () => {
+      labelIn.value = hSel.value;
+    });
+    const aSel = el('select', {}, [
+      el('option', { value: '', text: '不绑定 Agent' }),
+      ...agents.map((a) => el('option', { value: a.id, text: `${a.name} (v${a.version})` })),
+    ]);
+    variantInputs.push({ labelIn, hSel, aSel });
+    rowsWrap.appendChild(el('div', { class: 'entity-card' }, [
+      el('div', { class: 'form-grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '变体标签' }), labelIn]),
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Harness' }), hSel]),
+      ]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '绑定 Agent（可选）' }), aSel]),
+    ]));
+  };
+
+  addRow(harnesses[0]?.harnessId);
+  if (harnesses.length > 1) addRow(harnesses[1]?.harnessId);
+
+  const form = el('form', {
+    class: 'stack-md',
+    onSubmit: async (evt) => {
+      evt.preventDefault();
+      try {
+        const variants = variantInputs.map((v) => ({
+          label: v.labelIn.value.trim(),
+          harnessId: v.hSel.value,
+          agentId: v.aSel.value || undefined,
+        }));
+        const res = await api(`/api/v1/evals/suites/${encodeURIComponent(detail.suite.id)}/run`, {
+          method: 'POST',
+          body: { variants, maxSlots: Number(maxSlotsSel.value), createdBy: 'owner' },
+        });
+        closeModal();
+        toast(`已启动评估回放批次 (${res.itemCount} 个运行任务)`, 'ok');
+        await loadOverview({ quiet: true });
+        state.selectedBatchId = res.batch.id;
+        await loadSuiteDetail(detail.suite.id, { keepBatch: true });
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    },
+  }, [
+    el('p', { class: 'text-sm muted', text: `将在当前仓库 HEAD 上冻结统一 base_sha，回放全部 ${detail.cases.length} 条用例并通过能力闸门与宿主检查自动评分。` }),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '并发槽位上限 (maxSlots)' }), maxSlotsSel]),
+    rowsWrap,
+    el('div', { class: 'row-between' }, [
+      el('button', {
+        type: 'button',
+        class: 'btn btn-secondary btn-sm',
+        text: '+ 添加对比变体',
+        onClick: () => {
+          if (variantInputs.length < 8) addRow(harnesses[0]?.harnessId);
+        },
+      }),
+      el('div', { class: 'row' }, [
+        el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+        el('button', { type: 'submit', class: 'btn btn-primary', text: '开始批量回放' }),
+      ]),
+    ]),
+  ]);
+  openModal(`批量回放：${detail.suite.name}`, form);
+}
+
+// ---------------- View 7: Audit & Status ----------------
 
 function renderAuditView() {
   const ov = state.overview;
@@ -2650,6 +3230,8 @@ function wireEvents() {
       await loadOverview({ quiet: true });
       if (state.view === 'workbench' && state.selectedTaskId) {
         await loadTaskDetail(state.selectedTaskId, { keepRun: true, quiet: true });
+      } else if (state.view === 'evals' && state.selectedSuiteId) {
+        await loadSuiteDetail(state.selectedSuiteId, { keepBatch: true, quiet: true });
       } else if (state.view === 'audit') {
         await loadAudit({ quiet: true });
       }
@@ -2738,6 +3320,10 @@ function resetForTest() {
   state.runDiff = null;
   state.runEvents = [];
   state.auditEntries = [];
+  state.selectedSuiteId = null;
+  state.suiteDetail = null;
+  state.selectedBatchId = null;
+  state.batchReport = null;
   state.cursor = 0;
   state.wsStatus = 'connecting';
   state.wsBackoffMs = 1000;
@@ -2772,6 +3358,8 @@ export {
   switchView,
   loadOverview,
   loadTaskDetail,
+  loadSuiteDetail,
+  loadBatchReport,
   evaluateTokenComparison,
   formatRunTokens,
   extractHashToken,

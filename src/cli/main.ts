@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -48,6 +48,9 @@ function printHelp(): void {
     '  run diff <runId> [--data-dir <dir>]',
     '  run patch <runId> [--out <file>] [--data-dir <dir>]',
     '  run apply-branch <runId> [--branch <name>] [--auto-accept] [--data-dir <dir>]',
+    '  eval suite-create --project <id> --name <name> --file <cases.json> [--data-dir <dir>]',
+    '  eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--data-dir <dir>]',
+    '  eval report <batchId> [--data-dir <dir>]',
   ].join('\n'));
 }
 
@@ -87,6 +90,10 @@ async function main(): Promise<void> {
       probe: { type: 'boolean' },
       only: { type: 'string' },
       timeout: { type: 'string' },
+      file: { type: 'string' },
+      variants: { type: 'string' },
+      'max-slots': { type: 'string' },
+      wait: { type: 'boolean' },
     },
   });
 
@@ -316,6 +323,55 @@ async function main(): Promise<void> {
         autoAccept: Boolean(values['auto-accept']),
       });
       console.log(JSON.stringify(applied, null, 2));
+      return;
+    }
+
+    if (cmd === 'eval' && sub === 'suite-create') {
+      if (!values.project || !values.name || !values.file) {
+        throw new Error('Usage: eval suite-create --project <id> --name <name> --file <cases.json>');
+      }
+      const parsed = JSON.parse(readFileSync(values.file, 'utf8')) as { description?: string; cases: unknown[] } | unknown[];
+      const cases = Array.isArray(parsed) ? parsed : parsed.cases;
+      const description = Array.isArray(parsed) ? '' : (parsed.description ?? '');
+      const created = core.evals.createSuite({
+        projectId: values.project,
+        name: values.name,
+        description,
+        cases: cases as Parameters<typeof core.evals.createSuite>[0]['cases'],
+      });
+      console.log(JSON.stringify(created, null, 2));
+      return;
+    }
+
+    if (cmd === 'eval' && sub === 'run') {
+      const suiteId = positionals[2];
+      if (!suiteId || !values.variants) {
+        throw new Error('Usage: eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait]');
+      }
+      const variants = values.variants
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((harnessId) => ({ label: harnessId, harnessId }));
+      const started = await core.evals.runBatch(suiteId, {
+        variants,
+        maxSlots: values['max-slots'] ? Number(values['max-slots']) : 1,
+        createdBy: 'cli-owner',
+      });
+      if (values.wait) {
+        await core.waitForIdle(180_000);
+        const report = await core.evals.getBatchReport(started.batch.id);
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(JSON.stringify(started, null, 2));
+      }
+      return;
+    }
+
+    if (cmd === 'eval' && sub === 'report') {
+      const batchId = positionals[2];
+      if (!batchId) throw new Error('Usage: eval report <batchId>');
+      console.log(JSON.stringify(await core.evals.getBatchReport(batchId), null, 2));
       return;
     }
 

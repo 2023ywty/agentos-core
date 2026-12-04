@@ -83,6 +83,10 @@
             <span>项目与定时</span>
             <span id="nav-projects-count" class="nav-count">0</span>
           </button>
+          <button type="button" class="nav-item" data-view="evals">
+            <span>评估基准</span>
+            <span id="nav-evals-count" class="nav-count">0</span>
+          </button>
           <button type="button" class="nav-item" data-view="audit">
             <span>审计与状态</span>
           </button>
@@ -217,7 +221,25 @@
           </div>
         </section>
 
-        <!-- View 6: Audit & Status -->
+        <!-- View 6: Eval Bench -->
+        <section id="view-evals" class="view-pane hidden">
+          <div class="workbench-grid">
+            <div class="panel task-list-panel">
+              <div class="panel-header">
+                <h3>回归评估集（Eval Suites）</h3>
+              </div>
+              <div id="eval-suites-list" class="task-list"></div>
+            </div>
+            <div id="eval-detail-panel" class="panel task-detail-panel">
+              <div class="empty-state">
+                <h3>选择一个评估集</h3>
+                <p class="muted">从左侧选择或点击右上角「新建评估集」，跨多个 Harness / Agent 版本批量回放并用宿主确定性检查横向计分。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 7: Audit & Status -->
         <section id="view-audit" class="view-pane hidden">
           <div class="stack-lg">
             <div id="runtime-status-grid" class="stats-grid"></div>

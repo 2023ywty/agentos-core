@@ -249,6 +249,75 @@ export interface AuditEntryRow {
   run_id: string | null;
 }
 
+export type EvalCheckSpec =
+  | { kind: 'file_changed'; path: string }
+  | { kind: 'diff_contains'; pattern: string; isRegex?: boolean }
+  | { kind: 'file_contains'; path: string; pattern: string; isRegex?: boolean }
+  | { kind: 'no_ignored_touched' }
+  | { kind: 'command'; command: string; args?: string[]; timeoutMs?: number };
+
+export interface EvalVariantSpec {
+  label: string;
+  harnessId: string;
+  agentId?: string;
+  agentVersion?: number;
+}
+
+export interface EvalSuiteRow {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  version: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface EvalCaseRow {
+  id: string;
+  suite_id: string;
+  ordinal: number;
+  title: string;
+  description: string;
+  acceptance: string;
+  acceptance_kind: AcceptanceKind;
+  paths_json: string;
+  checks_json: string;
+  created_at: number;
+}
+
+export type EvalBatchState = 'running' | 'completed' | 'cancelled';
+export type EvalGradeState = 'pending' | 'passed' | 'failed' | 'error';
+
+export interface EvalBatchRow {
+  id: string;
+  suite_id: string;
+  project_id: string;
+  base_sha: string;
+  variants_json: string;
+  max_slots: number;
+  state: EvalBatchState;
+  created_by: string;
+  created_at: number;
+  completed_at: number | null;
+}
+
+export interface EvalBatchItemRow {
+  id: string;
+  batch_id: string;
+  case_id: string;
+  variant_index: number;
+  variant_label: string;
+  task_id: string;
+  experiment_group_id: string | null;
+  run_id: string;
+  grade_state: EvalGradeState;
+  passed_checks: number;
+  total_checks: number;
+  grade_json: string | null;
+  graded_at: number | null;
+}
+
 export function currentEnvPlatform(): EnvPlatform {
   if (process.platform === 'win32') return 'win32';
   if (process.platform === 'darwin') return 'darwin';

@@ -1,6 +1,7 @@
-import { existsSync, realpath as fsRealpath } from 'node:fs';
+import { existsSync, mkdtempSync, realpath as fsRealpath, rmSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, relative, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { CoreError } from '../domain/errors.js';
 import type { AcceptanceKind, AgentSkill, AgentSkillRef } from '../domain/types.js';
@@ -208,6 +209,46 @@ export class GitLedger {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
+  }
+
+  /**
+   * Reads a UTF-8 file directly from an immutable Git tree without touching disk.
+   * Returns null if the path does not exist in `treeSha`.
+   */
+  async readFileFromTree(repoRoot: string, treeSha: string, relPath: string): Promise<string | null> {
+    const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm || norm.includes('..') || norm.includes('\0')) {
+      throw new CoreError(422, `Invalid tree file path: ${relPath}`, 'file_scope');
+    }
+    try {
+      const { stdout } = await runGit(repoRoot, ['--no-replace-objects', 'show', `${treeSha}:${norm}`]);
+      return stdout;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Materializes `treeSha` into a disposable detached worktree, runs `fn(checkoutDir)`,
+   * and unconditionally removes the worktree in `finally` without touching the source repo.
+   */
+  async withEphemeralTreeCheckout<T>(
+    repoRoot: string,
+    baseSha: string,
+    treeSha: string,
+    fn: (checkoutDir: string) => Promise<T>,
+  ): Promise<T> {
+    const parentTmp = mkdtempSync(join(tmpdir(), 'agentos-eval-chk-'));
+    const checkoutDir = join(parentTmp, 'wt');
+    try {
+      await runGit(repoRoot, ['worktree', 'add', '--detach', '--force', checkoutDir, baseSha]);
+      await runGit(checkoutDir, ['read-tree', '--reset', '-u', treeSha]);
+      return await fn(checkoutDir);
+    } finally {
+      await runGit(repoRoot, ['worktree', 'remove', '--force', checkoutDir]).catch(() => {});
+      await runGit(repoRoot, ['worktree', 'prune']).catch(() => {});
+      rmSync(parentTmp, { recursive: true, force: true });
+    }
   }
 
   async isAncestor(repoRoot: string, ancestorSha: string, descendantSha: string): Promise<boolean> {

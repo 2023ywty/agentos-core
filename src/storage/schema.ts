@@ -323,6 +323,66 @@ export const migrations: readonly string[] = [
     ADD COLUMN write_enforcement TEXT
     CHECK (write_enforcement IS NULL OR write_enforcement IN ('client-fenced', 'worktree-only-unverified', 'readonly-proposal'));
   `,
+  `
+  CREATE TABLE eval_suites (
+    id          TEXT PRIMARY KEY NOT NULL,
+    project_id  TEXT NOT NULL REFERENCES projects(id),
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    version     INTEGER NOT NULL CHECK (version > 0),
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    UNIQUE (project_id, name)
+  ) STRICT;
+  CREATE INDEX eval_suites_by_project ON eval_suites(project_id, created_at);
+
+  CREATE TABLE eval_cases (
+    id              TEXT PRIMARY KEY NOT NULL,
+    suite_id        TEXT NOT NULL REFERENCES eval_suites(id),
+    ordinal         INTEGER NOT NULL CHECK (ordinal >= 0),
+    title           TEXT NOT NULL,
+    description     TEXT NOT NULL,
+    acceptance      TEXT NOT NULL DEFAULT '',
+    acceptance_kind TEXT NOT NULL CHECK (acceptance_kind IN ('byte-review', 'evidence-review')),
+    paths_json      TEXT NOT NULL CHECK (json_valid(paths_json)),
+    checks_json     TEXT NOT NULL CHECK (json_valid(checks_json)),
+    created_at      INTEGER NOT NULL,
+    UNIQUE (suite_id, ordinal)
+  ) STRICT;
+  CREATE INDEX eval_cases_by_suite ON eval_cases(suite_id, ordinal);
+
+  CREATE TABLE eval_batches (
+    id            TEXT PRIMARY KEY NOT NULL,
+    suite_id      TEXT NOT NULL REFERENCES eval_suites(id),
+    project_id    TEXT NOT NULL REFERENCES projects(id),
+    base_sha      TEXT NOT NULL,
+    variants_json TEXT NOT NULL CHECK (json_valid(variants_json)),
+    max_slots     INTEGER NOT NULL DEFAULT 1 CHECK (max_slots >= 1 AND max_slots <= 2),
+    state         TEXT NOT NULL CHECK (state IN ('running', 'completed', 'cancelled')),
+    created_by    TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    completed_at  INTEGER
+  ) STRICT;
+  CREATE INDEX eval_batches_by_suite ON eval_batches(suite_id, created_at);
+
+  CREATE TABLE eval_batch_items (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    batch_id            TEXT NOT NULL REFERENCES eval_batches(id),
+    case_id             TEXT NOT NULL REFERENCES eval_cases(id),
+    variant_index       INTEGER NOT NULL CHECK (variant_index >= 0),
+    variant_label       TEXT NOT NULL,
+    task_id             TEXT NOT NULL REFERENCES tasks(id),
+    experiment_group_id TEXT REFERENCES experiment_groups(id),
+    run_id              TEXT NOT NULL UNIQUE REFERENCES task_runs(id),
+    grade_state         TEXT NOT NULL CHECK (grade_state IN ('pending', 'passed', 'failed', 'error')),
+    passed_checks       INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
+    total_checks        INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
+    grade_json          TEXT CHECK (grade_json IS NULL OR json_valid(grade_json)),
+    graded_at           INTEGER,
+    UNIQUE (batch_id, case_id, variant_index)
+  ) STRICT;
+  CREATE INDEX eval_batch_items_by_batch ON eval_batch_items(batch_id, case_id, variant_index);
+  `,
 ];
 
 export const SCHEMA_VERSION = migrations.length;

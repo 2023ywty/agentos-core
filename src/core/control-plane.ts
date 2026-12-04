@@ -10,6 +10,7 @@ import {
   type AdapterKind,
   type ApprovalRow,
   type EffectClass,
+  type EvalVariantSpec,
   type EvidenceSource,
   type ExperimentGroupRow,
   type HarnessPolicy,
@@ -30,6 +31,7 @@ import { ResourceLockManager } from '../storage/locks.js';
 import { AgentRegistry, HarnessRegistry, ProjectRegistry } from '../storage/registries.js';
 import { authorizeRepo, GitLedger } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile, validateScopedPaths } from '../workspace/scope-guard.js';
+import { EvalBenchService } from './eval-bench.js';
 import { SchedulingPolicy } from './policy.js';
 import { buildDeterministicRunSummary, reconcileOnBoot } from './recovery.js';
 import { CronScheduler, type ScheduleTaskTemplate } from './scheduler.js';
@@ -207,6 +209,7 @@ export class ControlPlane {
   readonly ledger: GitLedger;
   readonly scheduler: CronScheduler;
   readonly policy: SchedulingPolicy;
+  readonly evals: EvalBenchService;
 
   private readonly now: () => number;
   private readonly maxConcurrentRuns: number;
@@ -247,6 +250,7 @@ export class ControlPlane {
       (template: ScheduleTaskTemplate, key: string) => this.enqueueTaskSync(template, key, template.projectId).taskId,
       this.now,
     );
+    this.evals = new EvalBenchService(this, this.now);
 
     reconcileOnBoot(this.storage, this.locks, this.events, this.now);
     if (options.autoStartTimer) this.start();
@@ -432,6 +436,127 @@ export class ControlPlane {
 
       return { taskId, runId, sessionId };
     });
+  }
+
+  /**
+   * Internal transaction helper used by EvalBenchService to enqueue one benchmark case across N variants
+   * on a single frozen `baseSha`, sharing one `experiment_group` when `variants.length >= 2`.
+   */
+  enqueueEvalCaseRunsTx(input: {
+    projectId: string;
+    baseSha: string;
+    title: string;
+    description: string;
+    acceptance: string;
+    acceptanceKind: AcceptanceKind;
+    paths: string[];
+    variants: EvalVariantSpec[];
+    maxSlots: number;
+    createdBy: string;
+  }): { taskId: string; experimentGroupId: string | null; runIds: string[] } {
+    const ts = this.now();
+    const taskId = randomUUID();
+    const scopedPaths = validateScopedPaths(input.paths, input.acceptanceKind === 'evidence-review');
+    const firstSessionId = randomUUID();
+    const firstVariant = input.variants[0]!;
+    const firstAgent = firstVariant.agentId
+      ? firstVariant.agentVersion !== undefined
+        ? this.agents.select(firstVariant.agentId, firstVariant.agentVersion, input.projectId)
+        : this.agents.current(firstVariant.agentId)
+      : undefined;
+
+    this.storage.db.prepare(`
+      INSERT INTO sessions (id, project_id, harness_id, agent_id, agent_version, worktree_path, native_session_id, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, 'open', ?)
+    `).run(
+      firstSessionId,
+      input.projectId,
+      firstVariant.harnessId,
+      firstAgent?.id ?? null,
+      firstAgent?.version ?? null,
+      this.worktreePathForSession(firstSessionId),
+      ts,
+    );
+
+    this.storage.db.prepare(`
+      INSERT INTO tasks (id, project_id, session_id, title, description, acceptance, acceptance_kind, approval_base, state, version, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?)
+    `).run(
+      taskId,
+      input.projectId,
+      firstSessionId,
+      input.title.trim(),
+      input.description.trim(),
+      input.acceptance.trim(),
+      input.acceptanceKind,
+      input.baseSha,
+      ts,
+    );
+    this.storage.db.prepare('INSERT INTO task_scope (task_id, paths_json) VALUES (?, ?)').run(
+      taskId,
+      JSON.stringify(scopedPaths),
+    );
+
+    let experimentGroupId: string | null = null;
+    if (input.variants.length >= 2) {
+      experimentGroupId = randomUUID();
+      this.storage.db.prepare(`
+        INSERT INTO experiment_groups (id, task_id, base_sha, max_slots, created_by, created_at, winning_run_id, decided_at)
+        VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
+      `).run(experimentGroupId, taskId, input.baseSha, Math.max(1, Math.min(2, input.maxSlots)), input.createdBy, ts);
+    }
+
+    const runIds: string[] = [];
+    for (let i = 0; i < input.variants.length; i += 1) {
+      const variant = input.variants[i]!;
+      const harness = this.harnesses.current(variant.harnessId);
+      const agent = variant.agentId
+        ? variant.agentVersion !== undefined
+          ? this.agents.select(variant.agentId, variant.agentVersion, input.projectId)
+          : this.agents.current(variant.agentId)
+        : undefined;
+
+      const sessionId = i === 0 ? firstSessionId : randomUUID();
+      if (i > 0) {
+        this.storage.db.prepare(`
+          INSERT INTO sessions (id, project_id, harness_id, agent_id, agent_version, worktree_path, native_session_id, status, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, NULL, 'open', ?)
+        `).run(
+          sessionId,
+          input.projectId,
+          harness.harnessId,
+          agent?.id ?? null,
+          agent?.version ?? null,
+          this.worktreePathForSession(sessionId),
+          ts,
+        );
+      }
+
+      const runId = randomUUID();
+      this.storage.db.prepare(`
+        INSERT INTO task_runs (
+          id, project_id, task_id, session_id, attempt_no, run_base,
+          parent_run_id, fork_from_tree, experiment_group_id,
+          harness_id, harness_version, harness_bin_version,
+          state, instruction, stop_requested, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, 'pending-probe', 'queued', ?, 0, ?)
+      `).run(
+        runId,
+        input.projectId,
+        taskId,
+        sessionId,
+        i + 1,
+        input.baseSha,
+        experimentGroupId,
+        harness.harnessId,
+        harness.version,
+        input.description.trim(),
+        ts,
+      );
+      runIds.push(runId);
+    }
+
+    return { taskId, experimentGroupId, runIds };
   }
 
   /**
