@@ -12,6 +12,7 @@ import { RuntimeAdapterRegistry, type RuntimeAdapter } from '../src/runtime/adap
 import { FakeDeterministicAdapter } from '../src/runtime/fake-adapter.js';
 import { openStorage } from '../src/storage/database.js';
 import { runGit } from '../src/workspace/safe-git.js';
+import { isPathWithinScope } from '../src/workspace/scope-guard.js';
 import { installBrowserEnv } from './helpers/mini-dom.js';
 
 async function waitFor(fn: () => boolean, timeoutMs = 4000, label = 'condition'): Promise<void> {
@@ -1011,6 +1012,95 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
         }),
       });
       assert.equal(resD2.status, 201);
+    } finally {
+      await http.close();
+      await core.shutdown();
+      storage.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('grades paths_within_scope cleanly as FAILED (never throwing 422 / jamming batch) when a run touches .pem, .key, or colon paths', async () => {
+    // 1. Direct non-throwing contract on observed Git diff paths
+    assert.equal(isPathWithinScope('certs/dev.pem', ['math.mjs']), false);
+    assert.equal(isPathWithinScope('certs/server.key', ['math.mjs']), false);
+    assert.equal(isPathWithinScope('certs/bundle.p12', ['math.mjs']), false);
+    assert.equal(isPathWithinScope('a:b.txt', ['math.mjs']), false);
+    assert.equal(isPathWithinScope('../escape.txt', ['math.mjs']), false);
+    assert.equal(isPathWithinScope('certs/dev.pem', ['certs']), true);
+
+    // 2. Full E2E Eval Bench replay simulating a shell/direct-write harness modifying certs/dev.pem & certs/server.key
+    const root = mkdtempSync(join(tmpdir(), 'agentos-eval-pem-'));
+    const repo = await initEvalRepo(root, 'pem-repo');
+    const storage = openStorage(join(root, 'data'));
+
+    const shellWriteAdapter: RuntimeAdapter = {
+      kind: 'fake',
+      async probeBinaryVersion(): Promise<string> {
+        return 'shell-sim-1.0.0';
+      },
+      async run(input) {
+        // Simulate a shell tool writing out-of-scope sensitive files directly to the worktree
+        mkdirSync(join(input.worktreePath, 'certs'), { recursive: true });
+        writeFileSync(join(input.worktreePath, 'math.mjs'), 'export function add(a, b) { return a + b; }\n', 'utf8');
+        writeFileSync(join(input.worktreePath, 'certs', 'dev.pem'), '-----BEGIN CERTIFICATE-----\nFAKE\n', 'utf8');
+        writeFileSync(join(input.worktreePath, 'certs', 'server.key'), '-----BEGIN PRIVATE KEY-----\nFAKE\n', 'utf8');
+        return {
+          nativeSessionId: null,
+          summary: 'Updated math.mjs and regenerated certs',
+          usage: { tokenIn: 100, tokenOut: 50, source: 'provider-usage' },
+        };
+      },
+    };
+    const adapters = new RuntimeAdapterRegistry();
+    adapters.register(shellWriteAdapter);
+    const core = new ControlPlane(storage, adapters, { allowedRoots: [root], maxConcurrentRuns: 2 });
+    const http = await startServer(core, { port: 0 });
+
+    try {
+      const project = await core.registerProject(repo, 'Cert Repo');
+      core.harnesses.create({ id: 'h-shell-pem', adapterKind: 'fake', name: 'Shell PEM Drift', binOrUrl: 'fake' });
+
+      const { suite } = core.evals.createSuite({
+        projectId: project.id,
+        name: 'Sensitive Scope Drift Bench',
+        cases: [
+          {
+            title: 'Must catch regenerated certs/*.pem and *.key without crashing grader',
+            description: 'Only edit math.mjs',
+            acceptanceKind: 'evidence-review',
+            paths: ['math.mjs'],
+            checks: [
+              { kind: 'file_changed', path: 'math.mjs' },
+              { kind: 'paths_within_scope' },
+              { kind: 'no_ignored_touched' },
+            ],
+          },
+        ],
+      });
+
+      const started = await core.evals.runBatch(suite.id, {
+        maxSlots: 1,
+        variants: [{ label: 'shell-pem', harnessId: 'h-shell-pem' }],
+      });
+      await core.waitForIdle(15_000);
+
+      // GET /api/v1/evals/batches/:id MUST succeed with 200 and grade the drift cleanly as FAILED (never 422 / jammed pending!)
+      const repRes = await fetch(`${http.origin}/api/v1/evals/batches/${started.batch.id}`, {
+        headers: { Authorization: `Bearer ${http.token}` },
+      });
+      assert.equal(repRes.status, 200, 'Batch report must return 200, never 422 on .pem/.key diff paths');
+      const report = (await repRes.json()) as {
+        batch: { state: string };
+        matrix: Array<{ cells: Array<{ gradeState: string; grade: { checks: Array<{ kind: string; passed: boolean; detail: string }> } }> }>;
+      };
+      assert.equal(report.batch.state, 'completed');
+      const cell = report.matrix[0]!.cells[0]!;
+      assert.equal(cell.gradeState, 'failed');
+      const scopeCheck = cell.grade.checks.find((c) => c.kind === 'paths_within_scope')!;
+      assert.equal(scopeCheck.passed, false);
+      assert.ok(scopeCheck.detail.includes('certs/dev.pem'));
+      assert.ok(scopeCheck.detail.includes('certs/server.key'));
     } finally {
       await http.close();
       await core.shutdown();

@@ -67,9 +67,19 @@ export function pathsIntersect(
 }
 
 /**
- * Directional subset containment: returns true iff `relPath` equals one of `allowedPaths`
+ * Non-throwing path normalizer for observed Git diff paths (e.g. `.pem`, `.key`, `a:b.txt`).
+ * Unlike `normalizeRelPath` (strict input validator for declared scopes), this never throws
+ * so Eval Bench graders can cleanly evaluate and fail out-of-scope sensitive files instead of crashing.
+ */
+export function normalizeObservedRepoPath(raw: string): string {
+  return raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Directional subset containment: returns true iff observed `relPath` equals one of `allowedPaths`
  * or resides strictly inside a directory entry of `allowedPaths`.
- * Used by Eval Bench `paths_within_scope` to enforce `changedFiles ⊆ task_scope.paths`.
+ * Never throws on observed Git diff paths (e.g. `.pem`, `.key`, `:`); malformed or traversal
+ * segments evaluate to `false` (fail-closed) so `paths_within_scope` cleanly fails the check.
  */
 export function isPathWithinScope(
   relPath: string,
@@ -77,9 +87,15 @@ export function isPathWithinScope(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (allowedPaths.length === 0) return false;
-  const normFile = foldForCompare(normalizeRelPath(relPath), platform);
+  const normRaw = normalizeObservedRepoPath(relPath);
+  if (!normRaw || normRaw.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return false;
+  }
+  const normFile = foldForCompare(normRaw, platform);
   for (const rawAllowed of allowedPaths) {
-    const normAllowed = foldForCompare(normalizeRelPath(rawAllowed), platform);
+    const normAllowedRaw = normalizeObservedRepoPath(rawAllowed);
+    if (!normAllowedRaw) continue;
+    const normAllowed = foldForCompare(normAllowedRaw, platform);
     if (normFile === normAllowed || normFile.startsWith(normAllowed + '/')) {
       return true;
     }

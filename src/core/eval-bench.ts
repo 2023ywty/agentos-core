@@ -17,7 +17,7 @@ import {
   type WriteEnforcementMode,
 } from '../domain/types.js';
 import { buildChildEnv, killProcessTree, spawnSupervised } from '../runtime/process-supervisor.js';
-import { isPathWithinScope, validateScopedPaths } from '../workspace/scope-guard.js';
+import { isPathWithinScope, normalizeObservedRepoPath, validateScopedPaths } from '../workspace/scope-guard.js';
 
 const MAX_COMMAND_TIMEOUT_MS = 600_000; // 10 minutes for real build/test suites
 const DEFAULT_GRADING_CLAIM_LEASE_MS = 120_000; // Renewed periodically by heartbeat during grading; stale claims recover in 2 min
@@ -66,10 +66,6 @@ export interface EvalVariantScoreboardRow {
   bypassCount: number;
   ignoredTouchedCount: number;
   feedbackTags: Record<string, number>;
-}
-
-function normalizeRelPath(p: string): string {
-  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
 function matchPattern(text: string, pattern: string, isRegex?: boolean): boolean {
@@ -709,81 +705,81 @@ export class EvalBenchService {
         }
 
         const diff = await this.core.getRunDiff(run.id);
-        const changedSet = new Set(diff.changedFiles.map(normalizeRelPath));
+        const changedSet = new Set(diff.changedFiles.map(normalizeObservedRepoPath));
         const results: EvalCheckResult[] = [];
 
         for (const check of checks) {
           if (leaseLost) break;
-          if (check.kind === 'file_changed') {
-            const target = normalizeRelPath(check.path);
-            const passed = changedSet.has(target);
-            results.push({
-              kind: 'file_changed',
-              passed,
-              detail: passed ? `Changed: ${target}` : `Expected changed file missing: ${target}`,
-              evidenceSource: 'client-executed',
-            });
-          } else if (check.kind === 'diff_contains') {
-            const passed = matchPattern(diff.diff, check.pattern, check.isRegex);
-            results.push({
-              kind: 'diff_contains',
-              passed,
-              detail: passed ? `Diff matched ${check.pattern}` : `Diff did not match ${check.pattern}`,
-              evidenceSource: 'client-executed',
-            });
-          } else if (check.kind === 'file_contains') {
-            const target = normalizeRelPath(check.path);
-            const content = await this.core.ledger.readFileFromTree(project.workspace_root, run.result_tree_sha, target);
-            const passed = content !== null && matchPattern(content, check.pattern, check.isRegex);
-            results.push({
-              kind: 'file_contains',
-              passed,
-              detail: content === null
-                ? `File missing in snapshot: ${target}`
-                : passed
-                  ? `${target} matched ${check.pattern}`
-                  : `${target} did not match ${check.pattern}`,
-              evidenceSource: 'client-executed',
-            });
-          } else if (check.kind === 'no_ignored_touched') {
-            const passed = diff.ignoredTouched.length === 0;
-            results.push({
-              kind: 'no_ignored_touched',
-              passed,
-              detail: passed ? 'Zero .gitignore files touched' : `Ignored files touched: ${diff.ignoredTouched.join(', ')}`,
-              evidenceSource: 'client-executed',
-            });
-          } else if (check.kind === 'paths_within_scope') {
-            const allowed = check.paths && check.paths.length > 0 ? check.paths : casePaths;
-            if (allowed.length === 0) {
+          try {
+            if (check.kind === 'file_changed') {
+              const target = normalizeObservedRepoPath(check.path);
+              const passed = changedSet.has(target);
               results.push({
-                kind: 'paths_within_scope',
-                passed: false,
-                detail: 'No scope paths configured for paths_within_scope (fail-closed)',
-                evidenceSource: 'client-executed',
-              });
-            } else {
-              const drifted = diff.changedFiles.filter((f) => !isPathWithinScope(f, allowed));
-              const passed = drifted.length === 0;
-              results.push({
-                kind: 'paths_within_scope',
+                kind: 'file_changed',
                 passed,
-                detail: passed
-                  ? `All ${diff.changedFiles.length} changed file(s) within scope (${allowed.join(', ')})`
-                  : `Out-of-scope file(s): ${drifted.join(', ')} (allowed: ${allowed.join(', ')})`,
+                detail: passed ? `Changed: ${target}` : `Expected changed file missing: ${target}`,
                 evidenceSource: 'client-executed',
               });
-            }
-          } else if (check.kind === 'command') {
-            if (check.linkDirs && check.linkDirs.length > 0 && check.prepare) {
+            } else if (check.kind === 'diff_contains') {
+              const passed = matchPattern(diff.diff, check.pattern, check.isRegex);
               results.push({
-                kind: 'command',
-                passed: false,
-                detail: 'Invalid check: linkDirs and prepare cannot be combined (prepare could mutate source-repo junctions)',
+                kind: 'diff_contains',
+                passed,
+                detail: passed ? `Diff matched ${check.pattern}` : `Diff did not match ${check.pattern}`,
                 evidenceSource: 'client-executed',
               });
-            } else {
-              try {
+            } else if (check.kind === 'file_contains') {
+              const target = normalizeObservedRepoPath(check.path);
+              const content = await this.core.ledger.readFileFromTree(project.workspace_root, run.result_tree_sha, target);
+              const passed = content !== null && matchPattern(content, check.pattern, check.isRegex);
+              results.push({
+                kind: 'file_contains',
+                passed,
+                detail: content === null
+                  ? `File missing in snapshot: ${target}`
+                  : passed
+                    ? `${target} matched ${check.pattern}`
+                    : `${target} did not match ${check.pattern}`,
+                evidenceSource: 'client-executed',
+              });
+            } else if (check.kind === 'no_ignored_touched') {
+              const passed = diff.ignoredTouched.length === 0;
+              results.push({
+                kind: 'no_ignored_touched',
+                passed,
+                detail: passed ? 'Zero .gitignore files touched' : `Ignored files touched: ${diff.ignoredTouched.join(', ')}`,
+                evidenceSource: 'client-executed',
+              });
+            } else if (check.kind === 'paths_within_scope') {
+              const allowed = check.paths && check.paths.length > 0 ? check.paths : casePaths;
+              if (allowed.length === 0) {
+                results.push({
+                  kind: 'paths_within_scope',
+                  passed: false,
+                  detail: 'No scope paths configured for paths_within_scope (fail-closed)',
+                  evidenceSource: 'client-executed',
+                });
+              } else {
+                const drifted = diff.changedFiles.filter((f) => !isPathWithinScope(f, allowed));
+                const passed = drifted.length === 0;
+                results.push({
+                  kind: 'paths_within_scope',
+                  passed,
+                  detail: passed
+                    ? `All ${diff.changedFiles.length} changed file(s) within scope (${allowed.join(', ')})`
+                    : `Out-of-scope file(s): ${drifted.join(', ')} (allowed: ${allowed.join(', ')})`,
+                  evidenceSource: 'client-executed',
+                });
+              }
+            } else if (check.kind === 'command') {
+              if (check.linkDirs && check.linkDirs.length > 0 && check.prepare) {
+                results.push({
+                  kind: 'command',
+                  passed: false,
+                  detail: 'Invalid check: linkDirs and prepare cannot be combined (prepare could mutate source-repo junctions)',
+                  evidenceSource: 'client-executed',
+                });
+              } else {
                 const cmdRes = await this.core.ledger.withEphemeralTreeCheckout(
                   project.workspace_root,
                   run.run_base,
@@ -821,15 +817,15 @@ export class EvalBenchService {
                   detail: `exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 240)}` : ''}`,
                   evidenceSource: 'client-executed',
                 });
-              } catch (err) {
-                results.push({
-                  kind: 'command',
-                  passed: false,
-                  detail: err instanceof Error ? err.message : String(err),
-                  evidenceSource: 'client-executed',
-                });
               }
             }
+          } catch (err) {
+            results.push({
+              kind: check.kind,
+              passed: false,
+              detail: err instanceof Error ? err.message : String(err),
+              evidenceSource: 'client-executed',
+            });
           }
           // Renew lease after every completed check regardless of total suite length
           if (!renewLease()) break;
