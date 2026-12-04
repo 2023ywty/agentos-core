@@ -249,12 +249,32 @@ export interface AuditEntryRow {
   run_id: string | null;
 }
 
+/**
+ * Deterministic host-executed (`client-executed`) Eval Bench check specifications.
+ *
+ * Security boundary note for `command` checks:
+ * - Runs inside a detached Git worktree checkout at `result_tree_sha`, isolating ONLY the working
+ *   directory (it does NOT isolate network, `$HOME`, or host OS state).
+ * - Persisting arbitrary commands/prepare steps is appropriate ONLY for the single-owner local
+ *   trust model. Before exposing Eval Bench to multi-user/team collaboration, enforce a strict
+ *   command allowlist and OS/container sandbox.
+ */
 export type EvalCheckSpec =
   | { kind: 'file_changed'; path: string }
   | { kind: 'diff_contains'; pattern: string; isRegex?: boolean }
   | { kind: 'file_contains'; path: string; pattern: string; isRegex?: boolean }
   | { kind: 'no_ignored_touched' }
-  | { kind: 'command'; command: string; args?: string[]; timeoutMs?: number };
+  | {
+      kind: 'command';
+      command: string;
+      args?: string[];
+      /** Source-repo ignored dependency dirs (e.g. `node_modules`, `.venv`) linked read-through via NTFS Junction / symlink. */
+      linkDirs?: string[];
+      /** Optional build/install prepare command executed in the detached checkout before `command`. */
+      prepare?: { command: string; args?: string[]; timeoutMs?: number };
+      /** Timeout in milliseconds (up to 600_000 ms = 10 min for real build/test suites). */
+      timeoutMs?: number;
+    };
 
 export interface EvalVariantSpec {
   label: string;
@@ -316,6 +336,7 @@ export interface EvalBatchItemRow {
   total_checks: number;
   grade_json: string | null;
   graded_at: number | null;
+  grading_claimed_at: number | null;
 }
 
 export function currentEnvPlatform(): EnvPlatform {

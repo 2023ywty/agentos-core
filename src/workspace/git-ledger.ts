@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, realpath as fsRealpath, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpath as fsRealpath, rmSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { CoreError } from '../domain/errors.js';
 import type { AcceptanceKind, AgentSkill, AgentSkillRef } from '../domain/types.js';
@@ -229,22 +229,58 @@ export class GitLedger {
   }
 
   /**
-   * Materializes `treeSha` into a disposable detached worktree, runs `fn(checkoutDir)`,
-   * and unconditionally removes the worktree in `finally` without touching the source repo.
+   * Materializes `treeSha` into a disposable detached worktree, optionally links specified source-repo
+   * dependency directories (e.g. `node_modules`, `.venv`) via NTFS Junction / symlink, runs `fn(checkoutDir)`,
+   * and unconditionally unlinks all junctions BEFORE removing the worktree (never mutating the source repo).
+   *
+   * Isolation note: isolates ONLY the working directory — NOT network, `$HOME`, or host OS state.
    */
   async withEphemeralTreeCheckout<T>(
     repoRoot: string,
     baseSha: string,
     treeSha: string,
     fn: (checkoutDir: string) => Promise<T>,
+    options: { linkDirs?: string[] } = {},
   ): Promise<T> {
     const parentTmp = mkdtempSync(join(tmpdir(), 'agentos-eval-chk-'));
     const checkoutDir = join(parentTmp, 'wt');
+    const createdLinks: string[] = [];
     try {
       await runGit(repoRoot, ['worktree', 'add', '--detach', '--force', checkoutDir, baseSha]);
       await runGit(checkoutDir, ['read-tree', '--reset', '-u', treeSha]);
+
+      for (const rawDir of options.linkDirs ?? []) {
+        const norm = rawDir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+        if (!norm || norm.includes('..') || norm.includes('\0') || isAbsolute(rawDir)) {
+          throw new CoreError(422, `Invalid linkDir path: ${rawDir}`, 'file_scope');
+        }
+        const srcPath = resolve(repoRoot, norm);
+        if (!isPathWithin(repoRoot, srcPath)) {
+          throw new CoreError(422, `linkDir escapes source repository: ${rawDir}`, 'file_scope');
+        }
+        if (!existsSync(srcPath) || !statSync(srcPath).isDirectory()) {
+          throw new CoreError(422, `linkDir does not exist as a directory in source repository: ${norm}`, 'file_scope');
+        }
+        const dstPath = resolve(checkoutDir, norm);
+        if (!isPathWithin(checkoutDir, dstPath)) {
+          throw new CoreError(422, `linkDir escapes checkout directory: ${rawDir}`, 'file_scope');
+        }
+        if (existsSync(dstPath)) continue; // Already tracked in Git tree; do not shadow tracked files
+        mkdirSync(dirname(dstPath), { recursive: true });
+        symlinkSync(srcPath, dstPath, process.platform === 'win32' ? 'junction' : 'dir');
+        createdLinks.push(dstPath);
+      }
+
       return await fn(checkoutDir);
     } finally {
+      // Unlink junctions/symlinks FIRST so recursive worktree cleanup can never touch source repo directories
+      for (const linkPath of createdLinks.reverse()) {
+        try {
+          unlinkSync(linkPath);
+        } catch {
+          // Ignore if already removed
+        }
+      }
       await runGit(repoRoot, ['worktree', 'remove', '--force', checkoutDir]).catch(() => {});
       await runGit(repoRoot, ['worktree', 'prune']).catch(() => {});
       rmSync(parentTmp, { recursive: true, force: true });

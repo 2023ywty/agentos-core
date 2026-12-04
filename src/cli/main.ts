@@ -51,6 +51,7 @@ function printHelp(): void {
     '  eval suite-create --project <id> --name <name> --file <cases.json> [--data-dir <dir>]',
     '  eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--data-dir <dir>]',
     '  eval report <batchId> [--data-dir <dir>]',
+    '  eval cancel <batchId> [--data-dir <dir>]',
   ].join('\n'));
 }
 
@@ -372,6 +373,13 @@ async function main(): Promise<void> {
       const batchId = positionals[2];
       if (!batchId) throw new Error('Usage: eval report <batchId>');
       console.log(JSON.stringify(await core.evals.getBatchReport(batchId), null, 2));
+      return;
+    }
+
+    if (cmd === 'eval' && sub === 'cancel') {
+      const batchId = positionals[2];
+      if (!batchId) throw new Error('Usage: eval cancel <batchId>');
+      console.log(JSON.stringify(core.evals.cancelBatch(batchId, 'cli-owner'), null, 2));
       return;
     }
 

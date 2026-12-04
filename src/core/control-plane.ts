@@ -1131,9 +1131,16 @@ export class ControlPlane {
       WHERE r.task_id = ?
       ORDER BY a.expires_at DESC, a.seq DESC
     `).all(task.id) as unknown as ApprovalRow[];
-    const experimentGroups = this.storage.db
+    const rawExperimentGroups = this.storage.db
       .prepare('SELECT * FROM experiment_groups WHERE task_id = ? ORDER BY created_at DESC')
       .all(task.id) as unknown as ExperimentGroupRow[];
+    const experimentGroups = rawExperimentGroups.map((group) => {
+      const groupRuns = runs.filter((r) => r.experiment_group_id === group.id);
+      return {
+        ...group,
+        tokenComparison: evaluateTokenComparison(groupRuns),
+      };
+    });
     const artifacts = this.storage.db
       .prepare('SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at DESC')
       .all(task.id);
@@ -1249,15 +1256,29 @@ export class ControlPlane {
 
   stopRun(runId: string): void {
     const run = this.getRun(runId);
+    const hasActiveExec = this.executions.has(runId);
     this.storage.transaction(() => {
+      const ts = this.now();
       this.storage.db.prepare('UPDATE task_runs SET stop_requested = 1 WHERE id = ?').run(runId);
-      if (run.state === 'queued') {
+      if (run.state === 'queued' || (run.state === 'waiting_approval' && !hasActiveExec)) {
+        this.storage.db.prepare(`
+          UPDATE approvals
+          SET state = 'rejected', decided_at = ?, decided_by = 'owner:stop'
+          WHERE run_id = ? AND state IN ('pending', 'approved')
+        `).run(ts, runId);
         this.storage.db.prepare(
-          "UPDATE task_runs SET state = 'cancelled', ended_at = ? WHERE id = ?",
-        ).run(this.now(), runId);
+          "UPDATE task_runs SET state = 'cancelled', error = COALESCE(error, 'Stopped by owner'), ended_at = ? WHERE id = ?",
+        ).run(ts, runId);
         this.storage.db.prepare("UPDATE tasks SET state = 'cancelled', version = version + 1 WHERE id = ?").run(run.task_id);
+        this.locks.releaseAllForRun(runId);
       }
     });
+    for (const [approvalId, gate] of this.toolGates) {
+      if (gate.runId === runId) {
+        this.toolGates.delete(approvalId);
+        gate.resolve('deny');
+      }
+    }
     const exec = this.executions.get(runId);
     if (exec) {
       exec.abort.abort(new Error('Stop requested by owner'));

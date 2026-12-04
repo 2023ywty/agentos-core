@@ -177,14 +177,6 @@ function formatDuration(ms) {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
-function evaluateTokenComparison(runs) {
-  const sources = [...new Set(runs.map((r) => r.token_source).filter((s) => Boolean(s)))];
-  if (sources.length === 1 && sources[0] !== 'mixed') {
-    return { comparable: true, source: sources[0], sources };
-  }
-  return { comparable: false, source: null, sources };
-}
-
 function formatRunTokens(run) {
   if (run.token_in === null && run.token_out === null) return '—';
   if (run.token_source === 'context-delta') {
@@ -843,7 +835,7 @@ function renderTaskDetail() {
       const groupRuns = runs
         .filter((r) => r.experiment_group_id === group.id)
         .sort((a, b) => a.attempt_no - b.attempt_no);
-      const tokenCmp = evaluateTokenComparison(groupRuns);
+      const tokenCmp = group.tokenComparison ?? { comparable: false, source: null, sources: [] };
 
       const table = el('table', { class: 'data-table', dataset: { experimentGroup: group.id } }, [
         el('thead', {}, [
@@ -1784,24 +1776,54 @@ function renderEvalDetail() {
                 : chk.kind === 'file_contains'
                   ? `file_contains:${chk.path}~${chk.pattern}`
                   : chk.kind === 'command'
-                    ? `cmd:${chk.command}`
+                    ? `cmd:${chk.command}${chk.linkDirs?.length ? ` [link:${chk.linkDirs.join(',')}]` : ''}${chk.prepare ? ' [+prepare]' : ''}`
                     : chk.kind,
           })))
         : null,
     ]))),
   ]));
 
+  const selectedBatch = batches.find((b) => b.id === state.selectedBatchId) ?? null;
+  const selectedBatchRunning = Boolean(
+    (state.batchReport?.batch?.id === state.selectedBatchId && state.batchReport.batch.state === 'running')
+    || (selectedBatch && selectedBatch.state === 'running'),
+  );
+
   // Batches & Scoreboard
   const batchSec = el('div', { class: 'section-block' }, [
     el('div', { class: 'row-between' }, [
       el('div', { class: 'section-title', text: `批量回放记录 (${batches.length})` }),
       state.selectedBatchId
-        ? el('button', {
-            type: 'button',
-            class: 'btn btn-secondary btn-sm',
-            text: '刷新评分',
-            onClick: () => loadBatchReport(state.selectedBatchId),
-          })
+        ? el('div', { class: 'row' }, [
+            selectedBatchRunning
+              ? el('button', {
+                  type: 'button',
+                  class: 'btn btn-danger btn-sm',
+                  dataset: { action: 'cancel-eval-batch' },
+                  text: '取消此批次',
+                  onClick: async () => {
+                    const targetBatchId = state.selectedBatchId;
+                    if (!targetBatchId) return;
+                    try {
+                      const res = await api(`/api/v1/evals/batches/${encodeURIComponent(targetBatchId)}/cancel`, {
+                        method: 'POST',
+                      });
+                      toast(`已取消批次 ${targetBatchId.slice(0, 8)}（中止 ${res.stoppedRuns} 个 Run）`, 'ok');
+                      await loadOverview({ quiet: true });
+                      await loadSuiteDetail(suite.id, { keepBatch: true });
+                    } catch (err) {
+                      toast(err.message || '取消批次失败', 'danger');
+                    }
+                  },
+                })
+              : null,
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: '刷新评分',
+              onClick: () => loadBatchReport(state.selectedBatchId),
+            }),
+          ])
         : null,
     ]),
   ]);
@@ -2042,7 +2064,14 @@ function openAddEvalCaseModal(suite) {
   }, [
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '用例标题' }), titleInput]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '任务指令' }), descInput]),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '宿主检查列表 (JSON)' }), checksInput]),
+    el('label', { class: 'field' }, [
+      el('span', { class: 'field-label', text: '宿主检查列表 (JSON)' }),
+      checksInput,
+      el('span', {
+        class: 'field-hint',
+        text: 'command 评分在独立 detached git worktree 中执行（仅隔离工作目录，不隔离网络/宿主环境；支持 linkDirs 复挂依赖目录与 prepare 前置步骤，单步最长 10 分钟，仅适用于单人本机信任模型）。',
+      }),
+    ]),
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: '添加用例' }),
@@ -2058,14 +2087,32 @@ function openImportTaskCaseModal(suite) {
     return;
   }
   const taskSel = el('select', {}, tasks.map((t) => el('option', { value: t.id, text: `${t.title} (${t.state})` })));
+  const checksInput = el('textarea', {
+    placeholder: '可选：留空由后端根据 feedback_tag / 历史 Diff / 路径范围自动推断；若无法推断将返回 422 要求手动填写 EvalCheckSpec[] JSON',
+  });
   const form = el('form', {
     class: 'stack-md',
     onSubmit: async (evt) => {
       evt.preventDefault();
+      let explicitChecks;
+      if (checksInput.value.trim()) {
+        try {
+          explicitChecks = JSON.parse(checksInput.value);
+          if (!Array.isArray(explicitChecks)) {
+            toast('自定义检查必须是 EvalCheckSpec[] JSON 数组', 'danger');
+            return;
+          }
+        } catch {
+          toast('Checks JSON 格式不合法', 'danger');
+          return;
+        }
+      }
       try {
         await api(`/api/v1/evals/suites/${encodeURIComponent(suite.id)}/cases`, {
           method: 'POST',
-          body: { fromTaskId: taskSel.value, checks: [{ kind: 'no_ignored_touched' }] },
+          body: explicitChecks
+            ? { fromTaskId: taskSel.value, checks: explicitChecks }
+            : { fromTaskId: taskSel.value },
         });
         closeModal();
         toast('已将历史任务沉淀为回归用例', 'ok');
@@ -2076,8 +2123,16 @@ function openImportTaskCaseModal(suite) {
       }
     },
   }, [
-    el('p', { class: 'text-sm muted', text: '将真实历史任务（包括曾被拒绝或打标的任务）转化为永久回归基准用例。' }),
+    el('p', { class: 'text-sm muted', text: '将真实历史任务（包括曾被拒绝或打标的任务）转化为永久回归基准用例。系统拒绝生成仅含 no_ignored_touched 的空判据。' }),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '选择历史任务' }), taskSel]),
+    el('label', { class: 'field' }, [
+      el('span', { class: 'field-label', text: '覆盖或补充宿主检查 JSON（可选）' }),
+      checksInput,
+      el('span', {
+        class: 'field-hint',
+        text: '留空将自动从该任务的 feedback_tag、历史 Diff 与路径范围推断实质判据（如 file_changed / diff_contains）；推断不出时返回 422。',
+      }),
+    ]),
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: '导入用例' }),
@@ -3360,7 +3415,6 @@ export {
   loadTaskDetail,
   loadSuiteDetail,
   loadBatchReport,
-  evaluateTokenComparison,
   formatRunTokens,
   extractHashToken,
   inferAcceptance,

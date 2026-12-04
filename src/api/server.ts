@@ -23,7 +23,18 @@ const EvalCheckSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('diff_contains'), pattern: z.string().min(1).max(512), isRegex: z.boolean().optional() }).strict(),
   z.object({ kind: z.literal('file_contains'), path: z.string().trim().min(1).max(260), pattern: z.string().min(1).max(512), isRegex: z.boolean().optional() }).strict(),
   z.object({ kind: z.literal('no_ignored_touched') }).strict(),
-  z.object({ kind: z.literal('command'), command: z.string().trim().min(1).max(260), args: z.array(z.string().max(512)).max(32).optional(), timeoutMs: z.number().int().min(1000).max(60_000).optional() }).strict(),
+  z.object({
+    kind: z.literal('command'),
+    command: z.string().trim().min(1).max(260),
+    args: z.array(z.string().max(512)).max(32).optional(),
+    linkDirs: z.array(z.string().trim().min(1).max(260)).max(12).optional(),
+    prepare: z.object({
+      command: z.string().trim().min(1).max(260),
+      args: z.array(z.string().max(512)).max(32).optional(),
+      timeoutMs: z.number().int().min(1000).max(600_000).optional(),
+    }).strict().optional(),
+    timeoutMs: z.number().int().min(1000).max(600_000).optional(),
+  }).strict(),
 ]);
 
 const EvalCaseInputSchema = z.object({
@@ -702,7 +713,7 @@ export async function startServer(
       if (method === 'POST' && match) {
         const input = await readJsonBody(req, Schemas.evalCaseAdd);
         const evalCase = 'fromTaskId' in input
-          ? core.evals.importCaseFromTask(match[1]!, input.fromTaskId, input.checks)
+          ? await core.evals.importCaseFromTask(match[1]!, input.fromTaskId, input.checks)
           : core.evals.addCase(match[1]!, input);
         sendJson(res, 201, { evalCase }, requestId);
         return;
@@ -722,6 +733,11 @@ export async function startServer(
       match = /^\/api\/v1\/evals\/batches\/([^/]+)\/grade$/.exec(path);
       if (method === 'POST' && match) {
         sendJson(res, 200, await core.evals.gradeBatch(match[1]!), requestId);
+        return;
+      }
+      match = /^\/api\/v1\/evals\/batches\/([^/]+)\/cancel$/.exec(path);
+      if (method === 'POST' && match) {
+        sendJson(res, 200, core.evals.cancelBatch(match[1]!, 'owner'), requestId);
         return;
       }
       match = /^\/api\/v1\/evals\/batches\/([^/]+)$/.exec(path);

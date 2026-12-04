@@ -83,7 +83,7 @@ describe('Capability Gate Enforcement, Schema v1->v2 Migration & Token Source Ac
       ).run(ts);
 
       migrateSchema(db);
-      assert.equal(assertStorageSchema(db), 3);
+      assert.equal(assertStorageSchema(db), 4);
       const row = db
         .prepare("SELECT direct_disk_write_bypass FROM harness_capabilities WHERE harness_id = 'legacy-h'")
         .get() as { direct_disk_write_bypass: number };

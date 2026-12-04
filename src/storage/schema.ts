@@ -383,6 +383,10 @@ export const migrations: readonly string[] = [
   ) STRICT;
   CREATE INDEX eval_batch_items_by_batch ON eval_batch_items(batch_id, case_id, variant_index);
   `,
+  `
+  ALTER TABLE eval_batch_items
+    ADD COLUMN grading_claimed_at INTEGER;
+  `,
 ];
 
 export const SCHEMA_VERSION = migrations.length;

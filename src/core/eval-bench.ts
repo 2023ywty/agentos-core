@@ -1,22 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import type { ControlPlane } from './control-plane.js';
-import { evaluateTokenComparison, inferAcceptanceKind } from './control-plane.js';
+import { evaluateCapabilityGate, evaluateTokenComparison, inferAcceptanceKind } from './control-plane.js';
 import { CoreError } from '../domain/errors.js';
-import type {
-  AcceptanceKind,
-  EvalBatchItemRow,
-  EvalBatchRow,
-  EvalCaseRow,
-  EvalCheckSpec,
-  EvalGradeState,
-  EvalSuiteRow,
-  EvalVariantSpec,
-  TaskRunRow,
-  TokenUsageSource,
-  WriteEnforcementMode,
+import {
+  currentEnvPlatform,
+  type AcceptanceKind,
+  type EvalBatchItemRow,
+  type EvalBatchRow,
+  type EvalCaseRow,
+  type EvalCheckSpec,
+  type EvalGradeState,
+  type EvalSuiteRow,
+  type EvalVariantSpec,
+  type TaskRunRow,
+  type TokenUsageSource,
+  type WriteEnforcementMode,
 } from '../domain/types.js';
 import { buildChildEnv, killProcessTree, spawnSupervised } from '../runtime/process-supervisor.js';
 import { validateScopedPaths } from '../workspace/scope-guard.js';
+
+const MAX_COMMAND_TIMEOUT_MS = 600_000; // 10 minutes for real build/test suites
+const GRADING_CLAIM_LEASE_MS = 660_000; // > MAX_COMMAND_TIMEOUT_MS so active grading is never double-claimed
 
 export interface EvalCaseInput {
   title: string;
@@ -104,7 +108,7 @@ async function runIsolatedGraderCommand(
     const timer = setTimeout(() => {
       void killProcessTree(child, 500);
       finish(124, `\n[timed out after ${timeoutMs}ms]`);
-    }, Math.min(60_000, Math.max(1000, timeoutMs)));
+    }, Math.min(MAX_COMMAND_TIMEOUT_MS, Math.max(1000, timeoutMs)));
     timer.unref();
 
     child.on('error', (err) => finish(127, `\n${err.message}`));
@@ -179,18 +183,74 @@ export class EvalBenchService {
   }
 
   /**
-   * Turns any historical task (e.g. one tagged with `feedback_tag: 'missing-test'`) into a permanent regression eval case.
+   * Turns a historical task into a regression eval case.
+   * Infers substantive checks (`file_changed` / `diff_contains`) from the task's diff, `scopePaths`,
+   * and `approvals.feedback_tag` when `explicitChecks` are not supplied.
+   * Fail-closed: rejects with 422 if no substantive assertion can be inferred (refuses empty/trivial checks).
    */
-  importCaseFromTask(suiteId: string, taskId: string, checks: EvalCheckSpec[] = [{ kind: 'no_ignored_touched' }]): EvalCaseRow {
+  async importCaseFromTask(suiteId: string, taskId: string, explicitChecks?: EvalCheckSpec[]): Promise<EvalCaseRow> {
     const suite = this.getSuite(suiteId);
     const detail = this.core.getTaskDetail(taskId);
     if (detail.task.project_id !== suite.project_id) {
       throw new CoreError(422, 'Task belongs to a different project than the eval suite', 'project_scope');
     }
+
+    const feedbackTags = [
+      ...new Set(detail.approvals.map((a) => a.feedback_tag).filter((t): t is string => Boolean(t))),
+    ];
+    const hasUntrustedDiffRejection = detail.approvals.some(
+      (a) =>
+        a.state === 'rejected'
+        && (a.feedback_tag === 'scope-drift' || a.feedback_tag === 'unsafe-command' || a.feedback_tag === 'wrong-edit'),
+    );
+    const hasAnyRejection = detail.approvals.some((a) => a.state === 'rejected');
+
+    let checks: EvalCheckSpec[];
+    const hasSubstantiveExplicit = Boolean(explicitChecks && explicitChecks.some((c) => c.kind !== 'no_ignored_touched'));
+
+    if (hasSubstantiveExplicit) {
+      checks = explicitChecks!;
+    } else {
+      const inferred: EvalCheckSpec[] = [{ kind: 'no_ignored_touched' }];
+      const latestWithTree = detail.runs.find((r) => Boolean(r.result_tree_sha));
+      if (latestWithTree && !hasUntrustedDiffRejection) {
+        const diff = await this.core.getRunDiff(latestWithTree.id);
+        for (const file of diff.changedFiles.slice(0, 5)) {
+          inferred.push({ kind: 'file_changed', path: file });
+        }
+        // Only infer `diff_contains` from non-rejected runs so we never assert a rejected edit as passing.
+        if (!hasAnyRejection) {
+          const addedLine = diff.diff
+            .split(/\r?\n/)
+            .find((line) => line.startsWith('+') && !line.startsWith('+++') && line.slice(1).trim().length >= 4);
+          if (addedLine) {
+            inferred.push({ kind: 'diff_contains', pattern: addedLine.slice(1).trim().slice(0, 120) });
+          }
+        }
+      }
+      if (!inferred.some((c) => c.kind !== 'no_ignored_touched') && detail.scopePaths.length > 0) {
+        for (const scoped of detail.scopePaths.slice(0, 5)) {
+          inferred.push({ kind: 'file_changed', path: scoped });
+        }
+      }
+
+      if (!inferred.some((c) => c.kind !== 'no_ignored_touched')) {
+        const tagSuffix = feedbackTags.length ? ` (feedback_tag: ${feedbackTags.join(', ')})` : '';
+        throw new CoreError(
+          422,
+          `Cannot infer substantive regression checks from historical task ${taskId.slice(0, 8)}${tagSuffix}: provide explicit checks (file_changed, diff_contains, file_contains, or command).`,
+        );
+      }
+      checks = inferred;
+    }
+
+    const tagNote = feedbackTags.length ? ` [feedback_tag: ${feedbackTags.join(', ')}]` : '';
+    const acceptance = `${detail.task.acceptance}${tagNote}`.trim();
+
     return this.addCase(suiteId, {
       title: detail.task.title,
       description: detail.task.description,
-      acceptance: detail.task.acceptance,
+      acceptance,
       acceptanceKind: detail.task.acceptance_kind,
       paths: detail.scopePaths,
       checks,
@@ -302,17 +362,42 @@ export class EvalBenchService {
       agentVersion: v.agentVersion,
     }));
 
-    // Validate all harnesses and agents before creating batch
+    // Pre-flight validation + active Capability Gate check BEFORE creating any batch/task/run rows!
+    const binVersionCache = new Map<string, string>();
+    const envPlatform = currentEnvPlatform();
     for (const v of normalizedVariants) {
       const harness = this.core.harnesses.current(v.harnessId);
       if (!harness.enabled) throw new CoreError(409, `Harness disabled: ${v.harnessId}`, 'harness_scope');
-      this.core.adapters.get(harness.adapterKind);
+      const adapter = this.core.adapters.get(harness.adapterKind);
+      let agentRequireApproval = false;
       if (v.agentId) {
         const agent = v.agentVersion !== undefined
           ? this.core.agents.select(v.agentId, v.agentVersion, project.id)
           : this.core.agents.current(v.agentId);
         if (agent.projectId !== project.id) throw new CoreError(422, 'Agent belongs to another project', 'agent_scope');
         if (!agent.enabled) throw new CoreError(409, 'Agent is disabled', 'agent_scope');
+        agentRequireApproval = agent.requireApproval;
+      }
+
+      let binVersion = binVersionCache.get(harness.harnessId);
+      if (!binVersion) {
+        binVersion = await adapter.probeBinaryVersion(harness);
+        binVersionCache.set(harness.harnessId, binVersion);
+      }
+      const caps = this.core.harnesses.lookupCapabilities(harness.harnessId, binVersion, envPlatform);
+
+      for (const evalCase of detail.cases) {
+        const gate = evaluateCapabilityGate({
+          adapterKind: harness.adapterKind,
+          acceptanceKind: evalCase.acceptance_kind,
+          capabilities: caps,
+          harnessPolicy: harness.policy,
+          agentRequireApproval,
+        });
+        if (!gate.allowed) {
+          this.core.audit.denied('runtime', 'eval_run_batch', gate.denial);
+          throw new CoreError(422, `Variant "${v.label}" (${harness.harnessId}) blocked by Capability Gate: ${gate.reason}`, gate.denial);
+        }
       }
     }
 
@@ -397,11 +482,73 @@ export class EvalBenchService {
   }
 
   /**
-   * Deterministically grades any newly finished runs in `batchId` using host-executed checks only
-   * (`client-executed`), never trusting LLM self-reports.
+   * Cancels a running Eval Batch (e.g. when a `byte-review` case is parked in `waiting_approval`),
+   * stopping all non-terminal runs, rejecting pending approvals, releasing suspended locks, and marking
+   * remaining pending batch items cleanly.
+   */
+  cancelBatch(batchId: string, decidedBy = 'owner'): { batch: EvalBatchRow; stoppedRuns: number } {
+    const batch = this.getBatch(batchId);
+    if (batch.state !== 'running') {
+      return { batch, stoppedRuns: 0 };
+    }
+
+    const pendingItems = this.core.storage.db.prepare(`
+      SELECT * FROM eval_batch_items
+      WHERE batch_id = ? AND grade_state = 'pending'
+    `).all(batch.id) as unknown as EvalBatchItemRow[];
+
+    let stoppedRuns = 0;
+    for (const item of pendingItems) {
+      const run = this.core.getRun(item.run_id);
+      if (['queued', 'starting', 'running', 'waiting_approval'].includes(run.state)) {
+        this.core.stopRun(run.id);
+        stoppedRuns += 1;
+      }
+    }
+
+    const ts = this.now();
+    this.core.storage.transaction(() => {
+      for (const item of pendingItems) {
+        this.core.storage.db.prepare(`
+          UPDATE eval_batch_items
+          SET grade_state = 'error', passed_checks = 0, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
+          WHERE id = ? AND grade_state = 'pending'
+        `).run(
+          JSON.stringify({ error: `Batch cancelled by ${decidedBy}`, checks: [] }),
+          ts,
+          item.id,
+        );
+      }
+      const res = this.core.storage.db.prepare(`
+        UPDATE eval_batches
+        SET state = 'cancelled', completed_at = ?
+        WHERE id = ? AND state = 'running'
+      `).run(ts, batch.id);
+      if (Number(res.changes) === 1) {
+        this.core.events.emit({
+          type: 'eval.batch_cancelled',
+          projectId: batch.project_id,
+          payload: { batchId: batch.id, suiteId: batch.suite_id, stoppedRuns, decidedBy },
+        });
+      }
+    });
+
+    return { batch: this.getBatch(batchId), stoppedRuns };
+  }
+
+  /**
+   * Deterministically grades newly finished runs in `batchId` using host-executed checks only
+   * (`client-executed`), protected by two-phase atomic SQLite claim (`grading_claimed_at`) +
+   * final CAS (`WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?`) so
+   * concurrent `getBatchReport()` / multi-tab polling NEVER executes a `command` check twice
+   * or overwrites an already-graded item.
    */
   async gradeBatch(batchId: string): Promise<{ gradedNow: number; pendingRemaining: number }> {
     const batch = this.getBatch(batchId);
+    if (batch.state === 'cancelled') {
+      return { gradedNow: 0, pendingRemaining: 0 };
+    }
+
     const project = this.core.projects.get(batch.project_id);
     const pendingItems = this.core.storage.db.prepare(`
       SELECT * FROM eval_batch_items
@@ -416,100 +563,150 @@ export class EvalBenchService {
         continue;
       }
 
-      const evalCase = this.core.storage.db
-        .prepare('SELECT * FROM eval_cases WHERE id = ?')
-        .get(item.case_id) as unknown as EvalCaseRow;
-      const checks = JSON.parse(evalCase.checks_json) as EvalCheckSpec[];
-
-      if (run.state !== 'succeeded' || !run.result_tree_sha) {
-        const ts = this.now();
-        this.core.storage.db.prepare(`
-          UPDATE eval_batch_items
-          SET grade_state = 'error', passed_checks = 0, total_checks = ?, grade_json = ?, graded_at = ?
-          WHERE id = ?
-        `).run(
-          checks.length,
-          JSON.stringify({
-            error: run.error ?? `Run ended in state '${run.state}' without a tree snapshot`,
-            checks: [],
-          }),
-          ts,
-          item.id,
-        );
-        gradedNow += 1;
-        continue;
-      }
-
-      const diff = await this.core.getRunDiff(run.id);
-      const changedSet = new Set(diff.changedFiles.map(normalizeRelPath));
-      const results: EvalCheckResult[] = [];
-
-      for (const check of checks) {
-        if (check.kind === 'file_changed') {
-          const target = normalizeRelPath(check.path);
-          const passed = changedSet.has(target);
-          results.push({
-            kind: 'file_changed',
-            passed,
-            detail: passed ? `Changed: ${target}` : `Expected changed file missing: ${target}`,
-            evidenceSource: 'client-executed',
-          });
-        } else if (check.kind === 'diff_contains') {
-          const passed = matchPattern(diff.diff, check.pattern, check.isRegex);
-          results.push({
-            kind: 'diff_contains',
-            passed,
-            detail: passed ? `Diff matched ${check.pattern}` : `Diff did not match ${check.pattern}`,
-            evidenceSource: 'client-executed',
-          });
-        } else if (check.kind === 'file_contains') {
-          const target = normalizeRelPath(check.path);
-          const content = await this.core.ledger.readFileFromTree(project.workspace_root, run.result_tree_sha, target);
-          const passed = content !== null && matchPattern(content, check.pattern, check.isRegex);
-          results.push({
-            kind: 'file_contains',
-            passed,
-            detail: content === null
-              ? `File missing in snapshot: ${target}`
-              : passed
-                ? `${target} matched ${check.pattern}`
-                : `${target} did not match ${check.pattern}`,
-            evidenceSource: 'client-executed',
-          });
-        } else if (check.kind === 'no_ignored_touched') {
-          const passed = diff.ignoredTouched.length === 0;
-          results.push({
-            kind: 'no_ignored_touched',
-            passed,
-            detail: passed ? 'Zero .gitignore files touched' : `Ignored files touched: ${diff.ignoredTouched.join(', ')}`,
-            evidenceSource: 'client-executed',
-          });
-        } else if (check.kind === 'command') {
-          const cmdRes = await this.core.ledger.withEphemeralTreeCheckout(
-            project.workspace_root,
-            run.run_base,
-            run.result_tree_sha,
-            (dir) => runIsolatedGraderCommand(dir, check.command, check.args ?? [], check.timeoutMs ?? 30_000),
-          );
-          const passed = cmdRes.exitCode === 0;
-          results.push({
-            kind: 'command',
-            passed,
-            detail: `exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 240)}` : ''}`,
-            evidenceSource: 'client-executed',
-          });
-        }
-      }
-
-      const passedChecks = results.filter((r) => r.passed).length;
-      const gradeState: EvalGradeState = passedChecks === checks.length ? 'passed' : 'failed';
-      const ts = this.now();
-      this.core.storage.db.prepare(`
+      // Phase 1: Atomic SQLite claim before doing any git/command work
+      const claimTs = this.now();
+      const staleBefore = claimTs - GRADING_CLAIM_LEASE_MS;
+      const claimed = this.core.storage.db.prepare(`
         UPDATE eval_batch_items
-        SET grade_state = ?, passed_checks = ?, total_checks = ?, grade_json = ?, graded_at = ?
-        WHERE id = ?
-      `).run(gradeState, passedChecks, checks.length, JSON.stringify({ checks: results }), ts, item.id);
-      gradedNow += 1;
+        SET grading_claimed_at = ?
+        WHERE id = ? AND grade_state = 'pending'
+          AND (grading_claimed_at IS NULL OR grading_claimed_at <= ?)
+      `).run(claimTs, item.id, staleBefore);
+      if (Number(claimed.changes) !== 1) {
+        continue; // Already claimed or graded by another caller
+      }
+
+      try {
+        const evalCase = this.core.storage.db
+          .prepare('SELECT * FROM eval_cases WHERE id = ?')
+          .get(item.case_id) as unknown as EvalCaseRow;
+        const checks = JSON.parse(evalCase.checks_json) as EvalCheckSpec[];
+
+        if (run.state !== 'succeeded' || !run.result_tree_sha) {
+          const ts = this.now();
+          const fin = this.core.storage.db.prepare(`
+            UPDATE eval_batch_items
+            SET grade_state = 'error', passed_checks = 0, total_checks = ?, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
+            WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
+          `).run(
+            checks.length,
+            JSON.stringify({
+              error: run.error ?? `Run ended in state '${run.state}' without a tree snapshot`,
+              checks: [],
+            }),
+            ts,
+            item.id,
+            claimTs,
+          );
+          if (Number(fin.changes) === 1) gradedNow += 1;
+          continue;
+        }
+
+        const diff = await this.core.getRunDiff(run.id);
+        const changedSet = new Set(diff.changedFiles.map(normalizeRelPath));
+        const results: EvalCheckResult[] = [];
+
+        for (const check of checks) {
+          if (check.kind === 'file_changed') {
+            const target = normalizeRelPath(check.path);
+            const passed = changedSet.has(target);
+            results.push({
+              kind: 'file_changed',
+              passed,
+              detail: passed ? `Changed: ${target}` : `Expected changed file missing: ${target}`,
+              evidenceSource: 'client-executed',
+            });
+          } else if (check.kind === 'diff_contains') {
+            const passed = matchPattern(diff.diff, check.pattern, check.isRegex);
+            results.push({
+              kind: 'diff_contains',
+              passed,
+              detail: passed ? `Diff matched ${check.pattern}` : `Diff did not match ${check.pattern}`,
+              evidenceSource: 'client-executed',
+            });
+          } else if (check.kind === 'file_contains') {
+            const target = normalizeRelPath(check.path);
+            const content = await this.core.ledger.readFileFromTree(project.workspace_root, run.result_tree_sha, target);
+            const passed = content !== null && matchPattern(content, check.pattern, check.isRegex);
+            results.push({
+              kind: 'file_contains',
+              passed,
+              detail: content === null
+                ? `File missing in snapshot: ${target}`
+                : passed
+                  ? `${target} matched ${check.pattern}`
+                  : `${target} did not match ${check.pattern}`,
+              evidenceSource: 'client-executed',
+            });
+          } else if (check.kind === 'no_ignored_touched') {
+            const passed = diff.ignoredTouched.length === 0;
+            results.push({
+              kind: 'no_ignored_touched',
+              passed,
+              detail: passed ? 'Zero .gitignore files touched' : `Ignored files touched: ${diff.ignoredTouched.join(', ')}`,
+              evidenceSource: 'client-executed',
+            });
+          } else if (check.kind === 'command') {
+            try {
+              const cmdRes = await this.core.ledger.withEphemeralTreeCheckout(
+                project.workspace_root,
+                run.run_base,
+                run.result_tree_sha,
+                async (dir) => {
+                  if (check.prepare) {
+                    const prep = await runIsolatedGraderCommand(
+                      dir,
+                      check.prepare.command,
+                      check.prepare.args ?? [],
+                      check.prepare.timeoutMs ?? 300_000,
+                    );
+                    if (prep.exitCode !== 0) {
+                      return {
+                        exitCode: prep.exitCode,
+                        output: `[prepare failed exit=${prep.exitCode}] ${prep.output}`,
+                      };
+                    }
+                  }
+                  return runIsolatedGraderCommand(dir, check.command, check.args ?? [], check.timeoutMs ?? 60_000);
+                },
+                { linkDirs: check.linkDirs },
+              );
+              const passed = cmdRes.exitCode === 0;
+              results.push({
+                kind: 'command',
+                passed,
+                detail: `exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 240)}` : ''}`,
+                evidenceSource: 'client-executed',
+              });
+            } catch (err) {
+              results.push({
+                kind: 'command',
+                passed: false,
+                detail: err instanceof Error ? err.message : String(err),
+                evidenceSource: 'client-executed',
+              });
+            }
+          }
+        }
+
+        const passedChecks = results.filter((r) => r.passed).length;
+        const gradeState: EvalGradeState = passedChecks === checks.length ? 'passed' : 'failed';
+        const ts = this.now();
+        // Phase 2: Final CAS write
+        const fin = this.core.storage.db.prepare(`
+          UPDATE eval_batch_items
+          SET grade_state = ?, passed_checks = ?, total_checks = ?, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
+          WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
+        `).run(gradeState, passedChecks, checks.length, JSON.stringify({ checks: results }), ts, item.id, claimTs);
+        if (Number(fin.changes) === 1) gradedNow += 1;
+      } catch (err) {
+        // Release claim cleanly on unexpected failure so item is not stuck for the lease window
+        this.core.storage.db.prepare(`
+          UPDATE eval_batch_items SET grading_claimed_at = NULL
+          WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
+        `).run(item.id, claimTs);
+        throw err;
+      }
     }
 
     const rem = this.core.storage.db
@@ -517,16 +714,18 @@ export class EvalBenchService {
       .get(batch.id) as { c: number };
     const pendingRemaining = Number(rem.c);
 
-    if (pendingRemaining === 0 && batch.state === 'running') {
+    if (pendingRemaining === 0) {
       const ts = this.now();
-      this.core.storage.db
-        .prepare("UPDATE eval_batches SET state = 'completed', completed_at = ? WHERE id = ?")
+      const done = this.core.storage.db
+        .prepare("UPDATE eval_batches SET state = 'completed', completed_at = ? WHERE id = ? AND state = 'running'")
         .run(ts, batch.id);
-      this.core.events.emit({
-        type: 'eval.batch_completed',
-        projectId: batch.project_id,
-        payload: { batchId: batch.id, suiteId: batch.suite_id },
-      });
+      if (Number(done.changes) === 1) {
+        this.core.events.emit({
+          type: 'eval.batch_completed',
+          projectId: batch.project_id,
+          payload: { batchId: batch.id, suiteId: batch.suite_id },
+        });
+      }
     }
 
     return { gradedNow, pendingRemaining };
