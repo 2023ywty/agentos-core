@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { z } from 'zod';
 import type { FeishuChannelService } from '../channels/feishu/service.js';
 import type { ControlPlane } from '../core/control-plane.js';
+import { initDomesticPresets } from '../core/presets.js';
 import { CoreError } from '../domain/errors.js';
 import { ACCEPTANCE_KINDS, ADAPTER_KINDS, AGENT_ROLES, ENV_PLATFORMS } from '../domain/types.js';
 import { attachRealtime } from './realtime.js';
@@ -156,6 +157,14 @@ const Schemas = {
     ownerOpenId: z.string().trim().min(1).max(128).optional(),
     testSend: z.boolean().default(false),
   }).strict(),
+  initPresets: z.object({
+    forceUpdate: z.boolean().default(false),
+    runProbes: z.boolean().default(false),
+    onlyIds: z.array(z.string().min(1).max(64)).max(10).optional(),
+  }).strict(),
+  probeHarness: z.object({
+    timeoutMs: z.number().int().min(5_000).max(120_000).optional(),
+  }).strict(),
 };
 
 function safeEquals(candidate: string | undefined, expected: string): boolean {
@@ -265,12 +274,13 @@ export interface ServerHandle {
 
 export async function startServer(
   core: ControlPlane,
-  options: { port?: number; host?: string; token?: string; feishu?: FeishuChannelService } = {},
+  options: { port?: number; host?: string; token?: string; feishu?: FeishuChannelService; toolsRoot?: string } = {},
 ): Promise<ServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8765;
   const token = options.token ?? randomBytes(32).toString('base64url');
   const feishu = options.feishu;
+  const toolsRoot = options.toolsRoot ?? process.cwd();
   const sessionSecret = randomBytes(32).toString('base64url');
   let origin = '';
 
@@ -461,10 +471,27 @@ export async function startServer(
         sendJson(res, 200, { harnesses: core.harnesses.list() }, requestId);
         return;
       }
+      if (method === 'POST' && path === '/api/v1/harnesses/init-presets') {
+        const input = await readJsonBody(req, Schemas.initPresets);
+        const result = await initDomesticPresets(core, { toolsRoot, ...input });
+        sendJson(res, 200, {
+          items: result.items,
+          harnesses: core.harnesses.list(),
+          capabilities: core.harnesses.listCapabilities(),
+        }, requestId);
+        return;
+      }
       if (method === 'POST' && path === '/api/v1/harnesses') {
         const input = await readJsonBody(req, Schemas.harnessCreate);
         const harness = core.harnesses.create(input);
         sendJson(res, 201, { harness }, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/harnesses\/([^/]+)\/probe$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.probeHarness);
+        const result = await core.probeHarnessCapabilities(match[1]!, input);
+        sendJson(res, 200, { ok: result.report.ok, report: result.report, capabilities: result.capabilities }, requestId);
         return;
       }
       match = /^\/api\/v1\/harnesses\/([^/]+)\/capabilities$/.exec(path);

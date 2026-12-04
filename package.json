@@ -12,6 +12,7 @@
     "test": "tsc && node --test \"dist/test/*.test.js\"",
     "start": "tsc && node dist/src/cli/main.js serve",
     "agentos": "tsc && node dist/src/cli/main.js",
+    "init-presets": "tsc && node dist/src/cli/main.js init-presets",
     "probe:win32": "tsc && node dist/probes/exp-b-win32-platform.js",
     "probe:acp": "tsc && node dist/probes/exp-a-acp-protocol.js",
     "probe:proposal": "tsc && node dist/probes/exp-c-proposal-live.js",

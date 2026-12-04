@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { canonicalDigest } from '../domain/canonical-json.js';
 import { CoreError, type DenialReason } from '../domain/errors.js';
@@ -22,6 +23,7 @@ import {
   type WriteEnforcementMode,
 } from '../domain/types.js';
 import type { PermissionBridge, ProposedEdit, RuntimeAdapterRegistry, RuntimeStreamEvent } from '../runtime/adapter.js';
+import { probeHarnessRevision, type CapabilityProbeReport } from '../runtime/capability-prober.js';
 import { EventLedger, SecurityAudit } from '../storage/audit.js';
 import type { StorageDatabase } from '../storage/database.js';
 import { ResourceLockManager } from '../storage/locks.js';
@@ -214,6 +216,7 @@ export class ControlPlane {
   private readonly executions = new Map<string, ActiveExecution>();
   private readonly toolGates = new Map<string, PendingToolGate>();
   private readonly resumeQueue: Array<{ resolve: () => void; groupId: string | null }> = [];
+  private readonly probingHarnesses = new Set<string>();
   private stopping = false;
   private timer?: NodeJS.Timeout;
 
@@ -1030,7 +1033,64 @@ export class ControlPlane {
       activeGlobalSlots: this.activeGlobalSlotCount(),
       adapters: this.adapters.listKinds(),
       dataDir: this.storage.directory,
+      probingHarnesses: [...this.probingHarnesses],
     };
+  }
+
+  /**
+   * Executes a real isolated capability probe against a registered Harness and records
+   * measured capabilities ONLY when the probe succeeds (`report.ok === true`).
+   * Enforces single-flight per harnessId so duplicate clicks cannot race.
+   */
+  async probeHarnessCapabilities(
+    harnessId: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<{ report: CapabilityProbeReport; capabilities: MeasuredCapabilities | null }> {
+    const harness = this.harnesses.current(harnessId);
+    if (this.probingHarnesses.has(harnessId)) {
+      throw new CoreError(409, `Capability probe already running for harness: ${harnessId}`, 'harness_scope');
+    }
+    this.probingHarnesses.add(harnessId);
+    try {
+      const artifactDir = this.storage.directory === ':memory:'
+        ? join(tmpdir(), 'agentos-probe-artifacts')
+        : join(this.storage.directory, 'probe-artifacts');
+      const report = await probeHarnessRevision(harness, this.adapters, {
+        artifactDir,
+        timeoutMs: options.timeoutMs,
+      });
+
+      let capabilities: MeasuredCapabilities | null = null;
+      if (report.ok) {
+        capabilities = this.harnesses.recordCapabilities({
+          harnessId: harness.harnessId,
+          versionId: report.versionId,
+          env: report.env,
+          fsDelegate: report.fsDelegate,
+          directDiskWriteBypass: report.directDiskWriteBypass,
+          terminalDelegate: report.terminalDelegate,
+          sessionLoad: report.sessionLoadVerified,
+          sessionResume: report.sessionResumeDeclared,
+          evidenceRef: report.evidenceRef,
+        });
+        this.events.emit({
+          type: 'harness.probed',
+          payload: {
+            harnessId: harness.harnessId,
+            versionId: report.versionId,
+            env: report.env,
+            fsDelegate: report.fsDelegate,
+            directDiskWriteBypass: report.directDiskWriteBypass,
+            sessionLoad: report.sessionLoadVerified,
+            durationMs: report.durationMs,
+          },
+        });
+      }
+
+      return { report, capabilities };
+    } finally {
+      this.probingHarnesses.delete(harnessId);
+    }
   }
 
   getTask(id: string): TaskRow {

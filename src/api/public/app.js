@@ -96,6 +96,7 @@ const state = {
   wsReconnectTimer: null,
   refreshDebounceTimer: null,
   countdownTimer: null,
+  probingHarnessIds: new Set(),
 };
 
 // ---------------- Safe DOM Helpers ----------------
@@ -626,6 +627,13 @@ function renderHeaderActions() {
       onClick: () => openNewTaskModal(),
     }));
   } else if (state.view === 'harnesses') {
+    box.appendChild(el('button', {
+      type: 'button',
+      class: 'btn btn-secondary',
+      dataset: { action: 'init-presets' },
+      text: '一键初始化国产预设',
+      onClick: () => runInitDomesticPresets(),
+    }));
     box.appendChild(el('button', {
       type: 'button',
       class: 'btn btn-primary',
@@ -1287,12 +1295,22 @@ function renderHarnessesView() {
         el('div', { class: 'text-sm muted mono', text: `policy: ${JSON.stringify(h.policy)}` }),
         el('div', { class: 'row-between' }, [
           el('span', { class: 'text-sm muted', text: formatTime(h.createdAt) }),
-          el('button', {
-            type: 'button',
-            class: 'btn btn-secondary btn-sm',
-            text: '编辑 / 升版本',
-            onClick: () => openHarnessModal(h),
-          }),
+          el('div', { class: 'row' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              dataset: { probeHarness: h.harnessId },
+              disabled: state.probingHarnessIds.has(h.harnessId),
+              text: state.probingHarnessIds.has(h.harnessId) ? '探针实测中…' : '在线实测探针',
+              onClick: () => runLiveHarnessProbe(h.harnessId),
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: '编辑 / 升版本',
+              onClick: () => openHarnessModal(h),
+            }),
+          ]),
         ]),
       ]));
     }
@@ -1365,6 +1383,47 @@ function renderHarnessesView() {
       el('td', { class: 'mono text-sm', text: c.evidenceRef ?? '未探针实测' }),
     ]))),
   ]));
+}
+
+async function runInitDomesticPresets() {
+  try {
+    const res = await api('/api/v1/harnesses/init-presets', {
+      method: 'POST',
+      body: { forceUpdate: false, runProbes: false },
+    });
+    const created = res.items.filter((i) => i.action === 'created').length;
+    const existing = res.items.filter((i) => i.action === 'existing').length;
+    toast(`国产预设已就绪（新增 ${created}，已存在 ${existing}）；请点击「在线实测探针」写入实测能力`, 'ok');
+    await loadOverview({ quiet: true });
+  } catch (err) {
+    toast(err.message || '初始化国产预设失败', 'danger');
+  }
+}
+
+async function runLiveHarnessProbe(harnessId) {
+  if (state.probingHarnessIds.has(harnessId)) return;
+  state.probingHarnessIds.add(harnessId);
+  if (state.view === 'harnesses') renderHarnessesView();
+  try {
+    const res = await api(`/api/v1/harnesses/${encodeURIComponent(harnessId)}/probe`, {
+      method: 'POST',
+      body: {},
+    });
+    if (res.ok && res.capabilities) {
+      toast(
+        `实测完成 ${harnessId}@${res.report.versionId} · fs_delegate=${res.report.fsDelegate ? 1 : 0} · bypass=${res.report.directDiskWriteBypass ? 1 : 0}`,
+        'ok',
+      );
+    } else {
+      toast(`探针失败（未写入能力行，维持 fail-closed）: ${res.report?.error ?? 'unknown error'}`, 'danger');
+    }
+    await loadOverview({ quiet: true });
+  } catch (err) {
+    toast(err.message || '在线探针执行失败', 'danger');
+  } finally {
+    state.probingHarnessIds.delete(harnessId);
+    if (state.view === 'harnesses') renderHarnessesView();
+  }
 }
 
 // ---------------- View 4: Agent Studio ----------------
@@ -2682,6 +2741,7 @@ function resetForTest() {
   state.cursor = 0;
   state.wsStatus = 'connecting';
   state.wsBackoffMs = 1000;
+  state.probingHarnessIds.clear();
 }
 
 async function boot() {

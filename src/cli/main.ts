@@ -8,6 +8,7 @@ import { startServer } from '../api/server.js';
 import type { FeishuReceiveIdType } from '../channels/feishu/client.js';
 import { FeishuChannelService } from '../channels/feishu/service.js';
 import { ControlPlane } from '../core/control-plane.js';
+import { initDomesticPresets } from '../core/presets.js';
 import type { AcceptanceKind, AdapterKind } from '../domain/types.js';
 import { AcpAdapter } from '../runtime/acp-adapter.js';
 import { RuntimeAdapterRegistry } from '../runtime/adapter.js';
@@ -34,10 +35,12 @@ function printHelp(): void {
     'Commands:',
     '  serve [--allow <root> ...] [--data-dir <dir>] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu]',
     '  status [--data-dir <dir>]',
+    '  init-presets [--force] [--probe] [--only id1,id2] [--data-dir <dir>] [--env-file .env]',
     '  feishu status [--env-file .env] [--data-dir <dir>]',
     '  feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test] [--env-file .env] [--data-dir <dir>]',
     '  project add <absPath> [--allow <root> ...] [--name <name>] [--data-dir <dir>]',
     '  harness add --id <id> --kind <acp|proposal|fake> --name <name> --bin <binOrUrl> [--args a,b] [--env-refs KEY]',
+    '  harness probe <harnessId> [--timeout <ms>] [--data-dir <dir>] [--env-file .env]',
     '  agent add --project <id> --name <name> --harness <id> [--instructions <text>]',
     '  task submit --project <id> --title <t> --desc <d> [--harness <id>] [--agent <id>] [--paths a,b] [--acceptance-kind byte-review|evidence-review]',
     '  approval list [--data-dir <dir>]',
@@ -80,6 +83,10 @@ async function main(): Promise<void> {
       'id-type': { type: 'string' },
       owner: { type: 'string' },
       test: { type: 'boolean' },
+      force: { type: 'boolean' },
+      probe: { type: 'boolean' },
+      only: { type: 'string' },
+      timeout: { type: 'string' },
     },
   });
 
@@ -154,6 +161,19 @@ async function main(): Promise<void> {
   }
 
   try {
+    if (cmd === 'init-presets') {
+      const onlyIds = values.only ? values.only.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      const result = await initDomesticPresets(core, {
+        toolsRoot: process.cwd(),
+        forceUpdate: Boolean(values.force),
+        runProbes: Boolean(values.probe),
+        onlyIds,
+        timeoutMs: values.timeout ? Number(values.timeout) : undefined,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+
     if (cmd === 'feishu' && sub === 'status') {
       const feishu = createFeishuFromEnv(false);
       if (!feishu) throw new Error('FEISHU_APP_ID / FEISHU_APP_SECRET not configured');
@@ -208,6 +228,17 @@ async function main(): Promise<void> {
         envRefs: values['env-refs'] ? values['env-refs'].split(',').filter(Boolean) : [],
       });
       console.log(JSON.stringify(harness, null, 2));
+      return;
+    }
+
+    if (cmd === 'harness' && sub === 'probe') {
+      const harnessId = positionals[2];
+      if (!harnessId) throw new Error('Usage: harness probe <harnessId> [--timeout <ms>]');
+      const result = await core.probeHarnessCapabilities(harnessId, {
+        timeoutMs: values.timeout ? Number(values.timeout) : undefined,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.report.ok) process.exitCode = 1;
       return;
     }
 

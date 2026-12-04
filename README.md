@@ -23,6 +23,10 @@ Local-first Control Plane for editing and scheduling Agents and Harnesses (v0.1 
 & npm.cmd run probe:fork
 & npm.cmd run probe:feishu
 
+# Initialize domestic Windows Harness presets (optional --probe runs real live probes & writes harness_capabilities)
+& npm.cmd run init-presets
+& npm.cmd run init-presets -- --probe
+
 # Start local authenticated Control Plane + Web Workbench UI (127.0.0.1:8765)
 & npm.cmd start -- --allow D:\AiSpace\Development
 # Opens at: http://127.0.0.1:8765/#access=<one-time-token>
@@ -34,7 +38,7 @@ Zero-build, strict-CSP (`default-src 'self'; script-src 'self'; style-src 'self'
 
 - **工作台 (Workbench)**: Create tasks (with auto-inferred `byte-review` / `evidence-review` and task-level Harness routing override), review colored unified diffs (`run_base..tree_sha`), verify `client-executed` vs `agent-claimed` trust evidence, see honest `worktree-only-unverified` bypass warnings when a harness skips client `fs/*` fencing, spot `.gitignore` `ignoredTouched` warnings, inspect C4 write-side timelines, fork from any Checkpoint, compare multi-Harness Fork-Run experiments (suppressing cross-source `provider-usage` vs `context-delta` token comparisons as `—`), download `.patch`, and atomically apply accepted snapshots to a new Git branch (`apply-branch`).
 - **决策中心 (Decision Center)**: Review pending `proposal_write` and `tool_call` approvals showing both `kind` and `acceptance_kind`, highlighted `external-effect` warnings, live expiry countdowns, optional `feedback_tag`, and exact `subject_digest` verification.
-- **Harness Studio**: Manage versioned Harnesses (with domestic presets for `dsh-acp`, `codebuddy-acp`, and `deepseek-proposal` referencing env var names only) and inspect the `harness_capabilities` matrix including `direct_disk_write_bypass` and explicit `unmeasured (fail-closed)` badges.
+- **Harness Studio**: One-click initialize local domestic presets (`dsh-v41-flash`, `codebuddy-hy4-flash`, `deepseek-proposal-flash`, referencing env var names only), trigger live isolated online capability probes per Harness (`POST /api/v1/harnesses/:id/probe`), and inspect the `harness_capabilities` matrix including `direct_disk_write_bypass` and explicit `unmeasured (fail-closed)` badges.
 - **Agent Studio**: Create and version project-scoped Agents, preview and bind Git-committed Skills (`.agents/skills/<name>/SKILL.md` pinned by `blobSha`).
 - **项目与定时 / 审计与状态**: Register authorized Git repos (optimistic-lock rename), manage Cron/Interval/Once schedules (`pause`/`resume`/`run`), inspect runtime slots and `security_audit` denial logs, and manage the Feishu channel target binding and Outbox dispatch.
 
@@ -64,4 +68,4 @@ Zero-dependency Feishu Open API client + native `pbbp2` (proto2) WebSocket Long 
 - `src/workspace/`: Hardened `git` executor, `GitLedger` (`worktree add`, `write-tree`, parented `commit-tree -p` checkpoints under `refs/agentos/ckpt/`, `.gitignore` `ignored_touched` detection, `merge-base --is-ancestor` vs strict equality base lineage checks, L2 `read-tree --reset -u` replay), and `scope-guard`.
 - `src/runtime/`: Protocol-agnostic `RuntimeAdapter`, cross-platform `ProcessSupervisor` (Win32 `.cmd` shim & `taskkill /T /F` tree kill / POSIX process groups), `AcpAdapter` (JSON-RPC stdio + `fs/*`, `terminal/*`, `session/request_permission` bridge + explicit `provider-usage` vs `context-delta` token source tagging), read-only HTTP `ProposalAdapter`, and `FakeDeterministicAdapter`.
 - `src/core/`: `SchedulingPolicy` (task-level routing override, experiment-group slot quota, approval suspension yielding global slot while retaining session/worktree lock, Proposal path intersection mutex), `evaluateCapabilityGate` fail-closed execution gate, `evaluateTokenComparison` cross-source guard, deterministic L1/L2 recovery, `CronScheduler`, and `ControlPlane`.
-- `src/api/`, `src/channels/feishu/`, `src/cli/`, & `test/`: Authenticated `127.0.0.1` REST + Cookie/WebSocket server, zero-build Web Workbench UI, Feishu `pbbp2` Long Connection + Outbox approval channel, local CLI, and 10 automated test suites (including real `index.html` + `app.js` DOM assertions).
+- `src/api/`, `src/channels/feishu/`, `src/cli/`, & `test/`: Authenticated `127.0.0.1` REST + Cookie/WebSocket server, zero-build Web Workbench UI, Feishu `pbbp2` Long Connection + Outbox approval channel, local CLI (`init-presets`, `harness probe`, `feishu`), and 11 automated test suites (including real `index.html` + `app.js` DOM assertions).
