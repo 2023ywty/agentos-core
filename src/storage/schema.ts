@@ -1,0 +1,387 @@
+import { DatabaseSync } from 'node:sqlite';
+
+export const APPLICATION_ID = 0x414F5333; // AOS3
+
+export const migrations: readonly string[] = [
+  `
+  CREATE TABLE projects (
+    id             TEXT PRIMARY KEY NOT NULL,
+    slug           TEXT NOT NULL UNIQUE,
+    name           TEXT NOT NULL,
+    workspace_root TEXT NOT NULL UNIQUE,
+    status         TEXT NOT NULL CHECK (status IN ('active', 'archived')),
+    version        INTEGER NOT NULL CHECK (version > 0),
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE TABLE harnesses (
+    id           TEXT PRIMARY KEY NOT NULL,
+    adapter_kind TEXT NOT NULL CHECK (adapter_kind IN ('acp', 'openhands', 'proposal', 'fake')),
+    version      INTEGER NOT NULL CHECK (version >= 1),
+    enabled      INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    created_at   INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE TABLE harness_revisions (
+    harness_id    TEXT NOT NULL REFERENCES harnesses(id),
+    version       INTEGER NOT NULL CHECK (version >= 1),
+    name          TEXT NOT NULL,
+    bin_or_url    TEXT NOT NULL,
+    args_json     TEXT NOT NULL CHECK (json_valid(args_json)),
+    env_refs_json TEXT NOT NULL CHECK (json_valid(env_refs_json)),
+    policy_json   TEXT NOT NULL CHECK (json_valid(policy_json)),
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (harness_id, version)
+  ) STRICT;
+
+  CREATE TABLE harness_capabilities (
+    harness_id        TEXT NOT NULL REFERENCES harnesses(id),
+    version_id        TEXT NOT NULL,
+    env               TEXT NOT NULL CHECK (env IN ('linux', 'win32', 'darwin')),
+    fs_delegate       INTEGER NOT NULL CHECK (fs_delegate IN (0, 1)),
+    terminal_delegate INTEGER NOT NULL CHECK (terminal_delegate IN (0, 1)),
+    session_load      INTEGER NOT NULL CHECK (session_load IN (0, 1)),
+    session_resume    INTEGER NOT NULL CHECK (session_resume IN (0, 1)),
+    measured_at       INTEGER NOT NULL,
+    evidence_ref      TEXT NOT NULL,
+    PRIMARY KEY (harness_id, version_id, env)
+  ) STRICT;
+
+  CREATE TABLE agents (
+    id         TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    role       TEXT NOT NULL CHECK (role IN ('developer', 'product', 'reviewer')),
+    version    INTEGER NOT NULL CHECK (version >= 1),
+    enabled    INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    UNIQUE (id, project_id)
+  ) STRICT;
+  CREATE INDEX agents_by_project ON agents(project_id, created_at);
+
+  CREATE TABLE agent_revisions (
+    agent_id            TEXT NOT NULL REFERENCES agents(id),
+    version             INTEGER NOT NULL CHECK (version >= 1),
+    name                TEXT NOT NULL,
+    default_harness_id  TEXT NOT NULL REFERENCES harnesses(id),
+    instructions        TEXT NOT NULL,
+    require_approval    INTEGER NOT NULL CHECK (require_approval IN (0, 1)),
+    created_at          INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, version)
+  ) STRICT;
+
+  CREATE TABLE agent_skills (
+    agent_id TEXT NOT NULL,
+    version  INTEGER NOT NULL,
+    ordinal  INTEGER NOT NULL CHECK (ordinal >= 0 AND ordinal < 12),
+    name     TEXT NOT NULL,
+    source   TEXT NOT NULL,
+    blob_sha TEXT NOT NULL,
+    content  TEXT NOT NULL,
+    PRIMARY KEY (agent_id, version, ordinal),
+    UNIQUE (agent_id, version, name),
+    FOREIGN KEY (agent_id, version) REFERENCES agent_revisions(agent_id, version)
+  ) STRICT;
+
+  CREATE TABLE sessions (
+    id                TEXT PRIMARY KEY NOT NULL,
+    project_id        TEXT NOT NULL REFERENCES projects(id),
+    harness_id        TEXT NOT NULL REFERENCES harnesses(id),
+    agent_id          TEXT,
+    agent_version     INTEGER,
+    worktree_path     TEXT NOT NULL,
+    native_session_id TEXT,
+    status            TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+    created_at        INTEGER NOT NULL,
+    UNIQUE (id, project_id),
+    FOREIGN KEY (agent_id, agent_version) REFERENCES agent_revisions(agent_id, version)
+  ) STRICT;
+  CREATE INDEX sessions_by_project ON sessions(project_id, created_at);
+
+  CREATE TABLE tasks (
+    id              TEXT PRIMARY KEY NOT NULL,
+    project_id      TEXT NOT NULL REFERENCES projects(id),
+    session_id      TEXT,
+    title           TEXT NOT NULL,
+    description     TEXT NOT NULL,
+    acceptance      TEXT NOT NULL,
+    acceptance_kind TEXT NOT NULL CHECK (acceptance_kind IN ('byte-review', 'evidence-review')),
+    approval_base   TEXT NOT NULL,
+    state           TEXT NOT NULL CHECK (state IN (
+                      'draft','queued','running','waiting_approval','blocked',
+                      'review_required','completed','failed','cancelled')),
+    version         INTEGER NOT NULL CHECK (version > 0),
+    created_at      INTEGER NOT NULL,
+    UNIQUE (id, project_id),
+    FOREIGN KEY (session_id, project_id) REFERENCES sessions(id, project_id)
+  ) STRICT;
+  CREATE INDEX tasks_by_project ON tasks(project_id, state, created_at);
+
+  CREATE TABLE task_scope (
+    task_id    TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+    paths_json TEXT NOT NULL CHECK (json_valid(paths_json))
+  ) STRICT;
+
+  CREATE TABLE experiment_groups (
+    id             TEXT PRIMARY KEY NOT NULL,
+    task_id        TEXT NOT NULL REFERENCES tasks(id),
+    base_sha       TEXT NOT NULL,
+    max_slots      INTEGER NOT NULL DEFAULT 1 CHECK (max_slots >= 1 AND max_slots <= 2),
+    created_by     TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    winning_run_id TEXT,
+    decided_at     INTEGER,
+    FOREIGN KEY (winning_run_id, id) REFERENCES task_runs(id, experiment_group_id)
+  ) STRICT;
+  CREATE INDEX experiment_groups_by_task ON experiment_groups(task_id, created_at);
+
+  CREATE TABLE task_runs (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    project_id          TEXT NOT NULL,
+    task_id             TEXT NOT NULL,
+    session_id          TEXT NOT NULL,
+    attempt_no          INTEGER NOT NULL CHECK (attempt_no > 0),
+    run_base            TEXT NOT NULL,
+    parent_run_id       TEXT REFERENCES task_runs(id),
+    fork_from_tree      TEXT,
+    experiment_group_id TEXT REFERENCES experiment_groups(id),
+    harness_id          TEXT NOT NULL,
+    harness_version     INTEGER NOT NULL,
+    harness_bin_version TEXT NOT NULL,
+    state               TEXT NOT NULL CHECK (state IN (
+                          'queued','starting','running','waiting_approval',
+                          'succeeded','failed','cancelled','interrupted')),
+    instruction         TEXT NOT NULL,
+    stop_requested      INTEGER NOT NULL DEFAULT 0 CHECK (stop_requested IN (0, 1)),
+    result_tree_sha     TEXT,
+    summary             TEXT,
+    error               TEXT,
+    created_at          INTEGER NOT NULL,
+    started_at          INTEGER,
+    ended_at            INTEGER,
+    duration_ms         INTEGER,
+    token_in            INTEGER,
+    token_out           INTEGER,
+    cost_micro_usd      INTEGER,
+    UNIQUE (task_id, attempt_no),
+    UNIQUE (id, task_id, project_id),
+    UNIQUE (id, experiment_group_id),
+    FOREIGN KEY (task_id, project_id) REFERENCES tasks(id, project_id),
+    FOREIGN KEY (session_id, project_id) REFERENCES sessions(id, project_id),
+    FOREIGN KEY (harness_id, harness_version) REFERENCES harness_revisions(harness_id, version)
+  ) STRICT;
+
+  CREATE UNIQUE INDEX task_runs_active_per_session
+    ON task_runs(session_id) WHERE state IN ('starting','running','waiting_approval');
+  CREATE INDEX task_runs_by_state ON task_runs(state, created_at);
+  CREATE INDEX task_runs_by_group ON task_runs(experiment_group_id, state);
+
+  CREATE TABLE task_run_events (
+    id                   TEXT PRIMARY KEY NOT NULL,
+    run_id               TEXT NOT NULL REFERENCES task_runs(id),
+    seq                  INTEGER NOT NULL CHECK (seq > 0),
+    kind                 TEXT NOT NULL CHECK (kind IN (
+                           'started','message','tool_call','tool_result',
+                           'checkpoint','verification','terminal','error')),
+    evidence_source      TEXT NOT NULL CHECK (evidence_source IN ('client-executed', 'agent-claimed')),
+    tree_sha             TEXT,
+    payload_json         TEXT CHECK (payload_json IS NULL OR json_valid(payload_json)),
+    ignored_touched_json TEXT CHECK (ignored_touched_json IS NULL OR json_valid(ignored_touched_json)),
+    created_at           INTEGER NOT NULL,
+    UNIQUE (run_id, seq)
+  ) STRICT;
+  CREATE INDEX task_run_events_by_run ON task_run_events(run_id, seq);
+
+  CREATE TABLE resource_epochs (
+    resource_key TEXT PRIMARY KEY NOT NULL,
+    last_token   INTEGER NOT NULL CHECK (last_token >= 0)
+  ) STRICT;
+
+  CREATE TABLE resource_locks (
+    resource_key  TEXT PRIMARY KEY NOT NULL,
+    run_id        TEXT REFERENCES task_runs(id),
+    fencing_token INTEGER NOT NULL,
+    lease_until   INTEGER NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('held', 'suspended', 'free')),
+    CHECK ((state = 'free') = (run_id IS NULL))
+  ) STRICT;
+  CREATE INDEX resource_locks_by_run ON resource_locks(run_id) WHERE run_id IS NOT NULL;
+
+  CREATE TABLE approvals (
+    id             TEXT PRIMARY KEY NOT NULL,
+    run_id         TEXT NOT NULL REFERENCES task_runs(id),
+    kind           TEXT NOT NULL CHECK (kind IN ('proposal_write', 'tool_call', 'delivery_accept')),
+    seq            INTEGER NOT NULL CHECK (seq >= 1),
+    subject_digest TEXT NOT NULL,
+    approval_base  TEXT NOT NULL,
+    proposal_json  TEXT CHECK (proposal_json IS NULL OR json_valid(proposal_json)),
+    effect_class   TEXT NOT NULL CHECK (effect_class IN ('in-worktree', 'external-effect')),
+    state          TEXT NOT NULL CHECK (state IN (
+                     'pending','approved','consuming','consumed',
+                     'rejected','expired','interrupted','failed')),
+    expires_at     INTEGER NOT NULL,
+    decided_at     INTEGER,
+    decided_by     TEXT,
+    feedback_tag   TEXT
+  ) STRICT;
+
+  CREATE UNIQUE INDEX approvals_one_per_run
+    ON approvals (run_id, kind) WHERE kind IN ('proposal_write', 'delivery_accept');
+  CREATE UNIQUE INDEX approvals_tool_call_once
+    ON approvals (run_id, seq) WHERE kind = 'tool_call';
+  CREATE INDEX approvals_due ON approvals(state, expires_at);
+
+  CREATE TABLE artifacts (
+    id         TEXT PRIMARY KEY NOT NULL,
+    task_id    TEXT NOT NULL REFERENCES tasks(id),
+    run_id     TEXT NOT NULL REFERENCES task_runs(id),
+    kind       TEXT NOT NULL,
+    ref        TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX artifacts_by_run ON artifacts(run_id, created_at);
+
+  CREATE TABLE events (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id       TEXT NOT NULL UNIQUE,
+    type           TEXT NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version > 0),
+    project_id     TEXT REFERENCES projects(id),
+    task_id        TEXT,
+    run_id         TEXT,
+    payload_json   TEXT NOT NULL CHECK (json_valid(payload_json)),
+    occurred_at    INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX events_by_project ON events(project_id, seq);
+
+  CREATE TABLE outbox (
+    event_seq    INTEGER PRIMARY KEY NOT NULL REFERENCES events(seq),
+    delivered_at INTEGER
+  ) STRICT;
+  CREATE INDEX outbox_pending ON outbox(event_seq) WHERE delivered_at IS NULL;
+
+  CREATE TABLE schedules (
+    id             TEXT PRIMARY KEY NOT NULL,
+    project_id     TEXT NOT NULL REFERENCES projects(id),
+    title          TEXT NOT NULL,
+    template_json  TEXT NOT NULL CHECK (json_valid(template_json)),
+    rule_json      TEXT NOT NULL CHECK (json_valid(rule_json)),
+    request_key    TEXT NOT NULL UNIQUE,
+    request_digest TEXT NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN ('active', 'paused', 'completed')),
+    next_at        INTEGER,
+    archived_at    INTEGER,
+    created_at     INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX schedules_due ON schedules(state, next_at) WHERE archived_at IS NULL;
+
+  CREATE TABLE schedule_firings (
+    schedule_id TEXT NOT NULL REFERENCES schedules(id),
+    trigger_key TEXT NOT NULL,
+    due_at      INTEGER NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    task_id     TEXT REFERENCES tasks(id),
+    reason      TEXT,
+    PRIMARY KEY (schedule_id, trigger_key),
+    CHECK ((task_id IS NOT NULL AND reason IS NULL) OR (task_id IS NULL AND reason IS NOT NULL))
+  ) STRICT;
+
+  CREATE TABLE idempotency_keys (
+    request_key TEXT PRIMARY KEY NOT NULL,
+    fingerprint TEXT NOT NULL,
+    target_id   TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE TABLE security_audit (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at INTEGER NOT NULL,
+    source      TEXT NOT NULL CHECK (source IN ('http','websocket','cli','runtime')),
+    operation   TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    request_id  TEXT,
+    run_id      TEXT
+  ) STRICT;
+
+  CREATE TABLE runtime_state (
+    key        TEXT PRIMARY KEY NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  `,
+];
+
+export const SCHEMA_VERSION = migrations.length;
+
+export function readSchemaVersion(db: DatabaseSync): number {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+  return Number(row?.user_version ?? 0);
+}
+
+export function assertStorageIdentity(db: DatabaseSync): void {
+  const row = db.prepare('PRAGMA application_id').get() as { application_id?: number } | undefined;
+  if (Number(row?.application_id) !== APPLICATION_ID) {
+    throw new Error('Database application_id does not match AgentOS Core');
+  }
+}
+
+const schemaObjectsSql =
+  "SELECT name, type, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name";
+const schemaCache = new Map<number, string[]>();
+
+export function assertStorageSchema(db: DatabaseSync): number {
+  assertStorageIdentity(db);
+  const version = readSchemaVersion(db);
+  if (!Number.isInteger(version) || version < 1 || version > SCHEMA_VERSION) {
+    throw new Error(`Unsupported SQLite schema version: ${version}`);
+  }
+  let expected = schemaCache.get(version);
+  if (!expected) {
+    const ref = new DatabaseSync(':memory:');
+    try {
+      for (const sql of migrations.slice(0, version)) ref.exec(sql);
+      expected = ref.prepare(schemaObjectsSql).all().map((row) => JSON.stringify(row));
+      schemaCache.set(version, expected);
+    } finally {
+      ref.close();
+    }
+  }
+  const actual = new Set(db.prepare(schemaObjectsSql).all().map((row) => JSON.stringify(row)));
+  if (expected.some((def) => !actual.has(def))) {
+    throw new Error(`SQLite schema version ${version} is missing or has modified required objects`);
+  }
+  return version;
+}
+
+export function migrateSchema(db: DatabaseSync): void {
+  const current = readSchemaVersion(db);
+  if (!Number.isInteger(current) || current < 0 || current > SCHEMA_VERSION) {
+    throw new Error(`Unsupported SQLite schema version: ${current}`);
+  }
+  if (current === 0) {
+    const existing = db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+    const idRow = db.prepare('PRAGMA application_id').get() as { application_id?: number } | undefined;
+    if (existing || Number(idRow?.application_id ?? 0) !== 0) {
+      throw new Error('Refusing to initialize a non-empty foreign SQLite database');
+    }
+  } else {
+    assertStorageSchema(db);
+  }
+  if (current === SCHEMA_VERSION) return;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (let v = current; v < SCHEMA_VERSION; v += 1) {
+      const sql = migrations[v];
+      if (!sql) throw new Error(`Missing migration at index ${v}`);
+      db.exec(sql);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+    }
+    db.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}

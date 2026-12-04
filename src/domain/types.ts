@@ -1,0 +1,241 @@
+export const ENV_PLATFORMS = ['linux', 'win32', 'darwin'] as const;
+export type EnvPlatform = typeof ENV_PLATFORMS[number];
+
+export const ADAPTER_KINDS = ['acp', 'openhands', 'proposal', 'fake'] as const;
+export type AdapterKind = typeof ADAPTER_KINDS[number];
+
+export const ACCEPTANCE_KINDS = ['byte-review', 'evidence-review'] as const;
+export type AcceptanceKind = typeof ACCEPTANCE_KINDS[number];
+
+export const EFFECT_CLASSES = ['in-worktree', 'external-effect'] as const;
+export type EffectClass = typeof EFFECT_CLASSES[number];
+
+export const EVIDENCE_SOURCES = ['client-executed', 'agent-claimed'] as const;
+export type EvidenceSource = typeof EVIDENCE_SOURCES[number];
+
+export const APPROVAL_KINDS = ['proposal_write', 'tool_call', 'delivery_accept'] as const;
+export type ApprovalKind = typeof APPROVAL_KINDS[number];
+
+export const APPROVAL_STATES = [
+  'pending', 'approved', 'consuming', 'consumed',
+  'rejected', 'expired', 'interrupted', 'failed',
+] as const;
+export type ApprovalState = typeof APPROVAL_STATES[number];
+
+export const TASK_STATES = [
+  'draft', 'queued', 'running', 'waiting_approval', 'blocked',
+  'review_required', 'completed', 'failed', 'cancelled',
+] as const;
+export type TaskState = typeof TASK_STATES[number];
+
+export const RUN_STATES = [
+  'queued', 'starting', 'running', 'waiting_approval',
+  'succeeded', 'failed', 'cancelled', 'interrupted',
+] as const;
+export type RunState = typeof RUN_STATES[number];
+
+export const LOCK_STATES = ['held', 'suspended', 'free'] as const;
+export type LockState = typeof LOCK_STATES[number];
+
+export const AGENT_ROLES = ['developer', 'product', 'reviewer'] as const;
+export type AgentRole = typeof AGENT_ROLES[number];
+
+export const RUN_EVENT_KINDS = [
+  'started', 'message', 'tool_call', 'tool_result',
+  'checkpoint', 'verification', 'terminal', 'error',
+] as const;
+export type RunEventKind = typeof RUN_EVENT_KINDS[number];
+
+export type ScheduleRule =
+  | { kind: 'once'; runAt: string }
+  | { kind: 'interval'; everyMs: number }
+  | { kind: 'cron'; expression: string; timezone: string };
+
+export interface ProjectRow {
+  id: string;
+  slug: string;
+  name: string;
+  workspace_root: string;
+  status: 'active' | 'archived';
+  version: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AgentSkillRef {
+  name: string;
+  source: string;
+  blobSha: string;
+}
+
+export interface AgentSkill extends AgentSkillRef {
+  content: string;
+}
+
+export interface AgentProfile {
+  id: string;
+  projectId: string;
+  role: AgentRole;
+  version: number;
+  enabled: boolean;
+  name: string;
+  defaultHarnessId: string;
+  instructions: string;
+  requireApproval: boolean;
+  skills: AgentSkill[];
+  createdAt: number;
+}
+
+export interface HarnessPolicy {
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  sandboxMode?: 'worktree' | 'container' | 'readonly';
+  model?: string;
+  autoApproveInWorktree?: boolean;
+  externalEffectDefault?: 'deny' | 'ask';
+  verificationCommand?: string[];
+  checkpointEveryToolCalls?: number;
+}
+
+export interface HarnessRevision {
+  harnessId: string;
+  adapterKind: AdapterKind;
+  version: number;
+  enabled: boolean;
+  name: string;
+  binOrUrl: string;
+  args: string[];
+  envRefs: string[];
+  policy: HarnessPolicy;
+  createdAt: number;
+}
+
+export interface MeasuredCapabilities {
+  harnessId: string;
+  versionId: string;
+  env: EnvPlatform;
+  measured: boolean;
+  fsDelegate: boolean;
+  terminalDelegate: boolean;
+  sessionLoad: boolean;
+  sessionResume: boolean;
+  measuredAt: number | null;
+  evidenceRef: string | null;
+}
+
+export interface SessionRow {
+  id: string;
+  project_id: string;
+  harness_id: string;
+  agent_id: string | null;
+  agent_version: number | null;
+  worktree_path: string;
+  native_session_id: string | null;
+  status: 'open' | 'closed';
+  created_at: number;
+}
+
+export interface TaskRow {
+  id: string;
+  project_id: string;
+  session_id: string | null;
+  title: string;
+  description: string;
+  acceptance: string;
+  acceptance_kind: AcceptanceKind;
+  approval_base: string;
+  state: TaskState;
+  version: number;
+  created_at: number;
+}
+
+export interface ExperimentGroupRow {
+  id: string;
+  task_id: string;
+  base_sha: string;
+  max_slots: number;
+  created_by: string;
+  created_at: number;
+  winning_run_id: string | null;
+  decided_at: number | null;
+}
+
+export interface TaskRunRow {
+  id: string;
+  project_id: string;
+  task_id: string;
+  session_id: string;
+  attempt_no: number;
+  run_base: string;
+  parent_run_id: string | null;
+  fork_from_tree: string | null;
+  experiment_group_id: string | null;
+  harness_id: string;
+  harness_version: number;
+  harness_bin_version: string;
+  state: RunState;
+  instruction: string;
+  stop_requested: number;
+  result_tree_sha: string | null;
+  summary: string | null;
+  error: string | null;
+  created_at: number;
+  started_at: number | null;
+  ended_at: number | null;
+  duration_ms: number | null;
+  token_in: number | null;
+  token_out: number | null;
+  cost_micro_usd: number | null;
+}
+
+export interface TaskRunEventRow {
+  id: string;
+  run_id: string;
+  seq: number;
+  kind: RunEventKind;
+  evidence_source: EvidenceSource;
+  tree_sha: string | null;
+  payload_json: string | null;
+  ignored_touched_json: string | null;
+  created_at: number;
+}
+
+export interface ApprovalRow {
+  id: string;
+  run_id: string;
+  kind: ApprovalKind;
+  seq: number;
+  subject_digest: string;
+  approval_base: string;
+  proposal_json: string | null;
+  effect_class: EffectClass;
+  state: ApprovalState;
+  expires_at: number;
+  decided_at: number | null;
+  decided_by: string | null;
+  feedback_tag: string | null;
+}
+
+export interface ResourceLockRow {
+  resource_key: string;
+  run_id: string | null;
+  fencing_token: number;
+  lease_until: number;
+  state: LockState;
+}
+
+export interface AuditEntryRow {
+  seq: number;
+  occurred_at: number;
+  source: 'http' | 'websocket' | 'cli' | 'runtime';
+  operation: string;
+  reason: string;
+  request_id: string | null;
+  run_id: string | null;
+}
+
+export function currentEnvPlatform(): EnvPlatform {
+  if (process.platform === 'win32') return 'win32';
+  if (process.platform === 'darwin') return 'darwin';
+  return 'linux';
+}

@@ -1,0 +1,29 @@
+{
+  "name": "agentos-core",
+  "version": "0.1.0",
+  "description": "Local-first Control Plane for editing and scheduling Agents and Harnesses",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "tsc && node --test \"dist/test/*.test.js\"",
+    "start": "tsc && node dist/src/cli/main.js serve",
+    "agentos": "tsc && node dist/src/cli/main.js",
+    "probe:win32": "tsc && node dist/probes/exp-b-win32-platform.js",
+    "probe:acp": "tsc && node dist/probes/exp-a-acp-protocol.js"
+  },
+  "dependencies": {
+    "croner": "^10.0.1",
+    "dotenv": "^17.4.2",
+    "ws": "^8.21.3",
+    "zod": "^4.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.9.3"
+  }
+}

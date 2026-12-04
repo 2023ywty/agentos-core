@@ -1,0 +1,31 @@
+# agentos-core
+
+Local-first Control Plane for editing and scheduling Agents and Harnesses (v0.1 foundation).
+
+## Quick Start
+
+```powershell
+# Typecheck
+& npm.cmd run typecheck
+
+# Build & run all contract and E2E tests
+& npm.cmd test
+
+# Run Experiment B (Windows platform capability verification)
+& npm.cmd run probe:win32
+
+# Run Experiment A (ACP protocol capability probe -> emits SQL INSERT)
+& npm.cmd run probe:acp -- --harness claude-acp --cmd <acp-binary>
+
+# Start local authenticated Control Plane server (127.0.0.1:8765)
+& npm.cmd start -- --allow D:\AiSpace\Development
+```
+
+## Architecture
+
+- `src/domain/`: Pure domain types, canonical sorted-key JSON SHA-256 digest, cross-platform resource key normalization (`realpath` + Win32 case folding), structured `CoreError`.
+- `src/storage/`: Cross-platform SQLite `STRICT` + `WAL` + exclusive `storage-lock.sqlite` (24-table v1 schema), monotonic `resource_epochs` + `resource_locks` fencing manager, versioned `Project` / `Agent` / `Harness` registries with fail-closed `harness_capabilities` lookup, sanitized `security_audit`, transactional `events` + `outbox`, persistent `runtime_state`.
+- `src/workspace/`: Hardened `git` executor, `GitLedger` (`worktree add`, `write-tree`, parented `commit-tree -p` checkpoints under `refs/agentos/ckpt/`, `.gitignore` `ignored_touched` detection, `merge-base --is-ancestor` vs strict equality base lineage checks, L2 `read-tree --reset -u` replay), and `scope-guard`.
+- `src/runtime/`: Protocol-agnostic `RuntimeAdapter`, cross-platform `ProcessSupervisor` (Win32 `.cmd` shim & `taskkill /T /F` tree kill / POSIX process groups), `AcpAdapter` (JSON-RPC stdio + `fs/*`, `terminal/*`, `session/request_permission` bridge), read-only HTTP `ProposalAdapter`, and `FakeDeterministicAdapter`.
+- `src/core/`: `SchedulingPolicy` (task-level routing override, experiment-group slot quota, approval suspension yielding global slot while retaining session/worktree lock, Proposal path intersection mutex), deterministic L1/L2 recovery, `CronScheduler`, and `ControlPlane`.
+- `src/api/` & `src/cli/`: Authenticated `127.0.0.1` REST + backpressure-guarded WebSocket server and local CLI.

@@ -1,0 +1,572 @@
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { isAbsolute, relative, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { CoreError } from '../domain/errors.js';
+import type { HarnessRevision } from '../domain/types.js';
+import { isPathWithin } from '../workspace/git-ledger.js';
+import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
+import {
+  classifyEffectClass,
+  type ProposedEdit,
+  type RuntimeAdapter,
+  type RuntimeRunInput,
+  type RuntimeRunOutput,
+} from './adapter.js';
+import {
+  buildChildEnv,
+  killProcessTree,
+  probeCommandVersion,
+  spawnSupervised,
+} from './process-supervisor.js';
+
+interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id: number | string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+interface JsonRpcNotification {
+  jsonrpc: '2.0';
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: number | string;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+interface ManagedTerminal {
+  id: string;
+  command: string;
+  output: string;
+  truncated: boolean;
+  exitCode: number | null;
+  exited: Promise<number>;
+  kill: () => Promise<void>;
+}
+
+const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_TERMINAL_OUTPUT_CHARS = 256 * 1024;
+
+function toRelativeWorktreePath(worktreePath: string, rawPath: string): string {
+  const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(worktreePath, rawPath);
+  if (!isPathWithin(worktreePath, abs)) {
+    throw new CoreError(422, `Path escapes worktree boundary: ${rawPath}`, 'file_scope');
+  }
+  return relative(worktreePath, abs).replace(/\\/g, '/');
+}
+
+function buildComposedPrompt(input: RuntimeRunInput): string {
+  const sections: string[] = [];
+  if (input.agentInstructions.trim()) {
+    sections.push(`# Agent Instructions\n${input.agentInstructions.trim()}`);
+  }
+  if (input.skills.length) {
+    const skillText = input.skills
+      .map((s) => `## Skill: ${s.name}\n${s.content.trim()}`)
+      .join('\n\n');
+    sections.push(`# Bound Skills\n${skillText}`);
+  }
+  if (input.allowedPaths.length) {
+    const label = input.acceptanceKind === 'byte-review'
+      ? 'Strictly Permitted Files (Hard Allowlist)'
+      : 'Suggested Scope Paths (Advisory)';
+    sections.push(`# ${label}\n${input.allowedPaths.map((p) => `- ${p}`).join('\n')}`);
+  }
+  sections.push(`# Task\n${input.instruction}`);
+  return sections.join('\n\n');
+}
+
+export class AcpAdapter implements RuntimeAdapter {
+  readonly kind = 'acp' as const;
+
+  async probeBinaryVersion(revision: HarnessRevision): Promise<string> {
+    const env = buildChildEnv(revision.envRefs);
+    return probeCommandVersion(revision.binOrUrl, env);
+  }
+
+  async run(input: RuntimeRunInput): Promise<RuntimeRunOutput> {
+    input.signal.throwIfAborted();
+    const env = buildChildEnv(input.harnessRevision.envRefs);
+    const timeoutMs = input.harnessRevision.policy.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const maxBytes = input.harnessRevision.policy.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const child = spawnSupervised(input.harnessRevision.binOrUrl, input.harnessRevision.args, {
+      cwd: input.worktreePath,
+      env,
+    });
+
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    const terminals = new Map<string, ManagedTerminal>();
+    const proposalBuffer = new Map<string, string>();
+    const textChunks: string[] = [];
+    let nextId = 1;
+    let permSeq = 0;
+    let totalBytes = 0;
+    let nativeSessionId: string | null = input.nativeSessionId;
+    let closed = false;
+
+    const sendRaw = (frame: JsonRpcRequest | JsonRpcNotification | JsonRpcResponse): void => {
+      if (closed || !child.stdin || child.stdin.destroyed) return;
+      child.stdin.write(JSON.stringify(frame) + '\n', 'utf8');
+    };
+
+    const call = <T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> => {
+      return new Promise<T>((resolveCall, rejectCall) => {
+        if (closed) {
+          rejectCall(new Error(`ACP process already closed before calling ${method}`));
+          return;
+        }
+        const id = nextId++;
+        pending.set(id, {
+          resolve: (val) => resolveCall(val as T),
+          reject: rejectCall,
+        });
+        sendRaw({ jsonrpc: '2.0', id, method, params });
+      });
+    };
+
+    const cleanupTerminals = async (): Promise<void> => {
+      await Promise.allSettled([...terminals.values()].map((t) => t.kill()));
+      terminals.clear();
+    };
+
+    const failAll = (reason: Error): void => {
+      for (const { reject } of pending.values()) reject(reason);
+      pending.clear();
+    };
+
+    const abortHandler = (): void => {
+      if (nativeSessionId) {
+        sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: nativeSessionId } });
+      }
+      void cleanupTerminals();
+      void killProcessTree(child);
+      failAll(input.signal.reason instanceof Error ? input.signal.reason : new Error('Run aborted'));
+    };
+    input.signal.addEventListener('abort', abortHandler, { once: true });
+
+    const timeoutTimer = setTimeout(() => {
+      void cleanupTerminals();
+      void killProcessTree(child);
+      failAll(new Error(`ACP execution timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timeoutTimer.unref();
+
+    const handleServerRequest = async (req: JsonRpcRequest): Promise<void> => {
+      const params = req.params ?? {};
+      try {
+        switch (req.method) {
+          case 'session/request_permission': {
+            permSeq += 1;
+            const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
+            const toolName = String(toolCall.title ?? toolCall.kind ?? toolCall.name ?? 'tool_call');
+            const toolArgs = toolCall.rawInput ?? toolCall.arguments ?? params;
+            const effectClass = classifyEffectClass(toolName, toolArgs, input.worktreePath);
+            const options = Array.isArray(params.options)
+              ? (params.options as Array<{ optionId?: string; kind?: string }>)
+              : [];
+
+            let decision: 'allow' | 'deny';
+            if (
+              effectClass === 'in-worktree' &&
+              input.harnessRevision.policy.autoApproveInWorktree === true
+            ) {
+              decision = 'allow';
+            } else if (
+              effectClass === 'external-effect' &&
+              (input.harnessRevision.policy.externalEffectDefault ?? 'deny') === 'deny'
+            ) {
+              decision = 'deny';
+            } else {
+              decision = await input.permissions.requestToolApproval({
+                seq: permSeq,
+                toolName,
+                canonicalArgs: toolArgs,
+                effectClass,
+              });
+            }
+
+            if (decision === 'allow') {
+              const allowOpt = options.find((o) => o.kind?.startsWith('allow')) ?? options[0];
+              sendRaw({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: {
+                  outcome: allowOpt?.optionId
+                    ? { outcome: 'selected', optionId: allowOpt.optionId }
+                    : { outcome: 'selected', optionId: 'allow_once' },
+                },
+              });
+            } else {
+              const rejectOpt = options.find((o) => o.kind?.startsWith('reject'));
+              sendRaw({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: {
+                  outcome: rejectOpt?.optionId
+                    ? { outcome: 'selected', optionId: rejectOpt.optionId }
+                    : { outcome: 'cancelled' },
+                },
+              });
+            }
+            return;
+          }
+
+          case 'fs/read_text_file': {
+            const rawPath = String(params.path ?? '');
+            const rel = toRelativeWorktreePath(input.worktreePath, rawPath);
+            const callId = `fs-read-${req.id}`;
+            input.onEvent({
+              kind: 'tool_call',
+              callId,
+              toolName: 'fs/read_text_file',
+              args: { path: rel },
+              effectClass: 'in-worktree',
+              evidenceSource: 'client-executed',
+            });
+            const content = await readFile(resolve(input.worktreePath, rel), 'utf8');
+            input.onEvent({
+              kind: 'tool_result',
+              callId,
+              exitCode: 0,
+              outputSummary: `read ${Buffer.byteLength(content, 'utf8')} bytes from ${rel}`,
+              evidenceSource: 'client-executed',
+            });
+            sendRaw({ jsonrpc: '2.0', id: req.id, result: { content } });
+            return;
+          }
+
+          case 'fs/write_text_file': {
+            const rawPath = String(params.path ?? '');
+            const content = String(params.content ?? '');
+            const rel = toRelativeWorktreePath(input.worktreePath, rawPath);
+            const scopeCheck = checkPathScope(rel, input.allowedPaths, input.acceptanceKind);
+            const callId = `fs-write-${req.id}`;
+            input.onEvent({
+              kind: 'tool_call',
+              callId,
+              toolName: 'fs/write_text_file',
+              args: { path: scopeCheck.normalized, bytes: Buffer.byteLength(content, 'utf8') },
+              effectClass: 'in-worktree',
+              evidenceSource: 'client-executed',
+              withinScope: scopeCheck.withinScope,
+            });
+            input.permissions.assertWriteFence();
+            if (input.acceptanceKind === 'byte-review') {
+              // Proposal mode: intercept write as proposal without mutating disk before approval
+              proposalBuffer.set(scopeCheck.normalized, content);
+              input.onEvent({
+                kind: 'tool_result',
+                callId,
+                exitCode: 0,
+                outputSummary: `buffered proposal edit for ${scopeCheck.normalized}`,
+                evidenceSource: 'client-executed',
+              });
+              sendRaw({ jsonrpc: '2.0', id: req.id, result: {} });
+              return;
+            }
+            await safeWriteTextFile(input.worktreePath, scopeCheck.normalized, content);
+            input.onEvent({
+              kind: 'tool_result',
+              callId,
+              exitCode: 0,
+              outputSummary: `wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${scopeCheck.normalized}`,
+              evidenceSource: 'client-executed',
+            });
+            sendRaw({ jsonrpc: '2.0', id: req.id, result: {} });
+            return;
+          }
+
+          case 'terminal/create': {
+            const command = String(params.command ?? '');
+            const cmdArgs = Array.isArray(params.args) ? params.args.map(String) : [];
+            const fullCmd = [command, ...cmdArgs].join(' ').trim();
+            const effectClass = classifyEffectClass('terminal/create', fullCmd, input.worktreePath);
+            const callId = `term-${req.id}`;
+            input.onEvent({
+              kind: 'tool_call',
+              callId,
+              toolName: 'terminal/create',
+              args: { command, args: cmdArgs },
+              effectClass,
+              evidenceSource: 'client-executed',
+            });
+            if (effectClass === 'external-effect') {
+              const policyDefault = input.harnessRevision.policy.externalEffectDefault ?? 'deny';
+              if (policyDefault === 'deny') {
+                throw new CoreError(403, `External-effect command denied by policy: ${fullCmd}`, 'external_effect_denied');
+              }
+              permSeq += 1;
+              const verdict = await input.permissions.requestToolApproval({
+                seq: permSeq,
+                toolName: 'terminal/create',
+                canonicalArgs: { command, args: cmdArgs },
+                effectClass,
+              });
+              if (verdict !== 'allow') {
+                throw new CoreError(403, `Command rejected by approval gate: ${fullCmd}`, 'external_effect_denied');
+              }
+            }
+            input.permissions.assertWriteFence();
+            const termId = randomUUID();
+            const proc = spawnSupervised(command, cmdArgs, { cwd: input.worktreePath, env });
+            let out = '';
+            let truncated = false;
+            const append = (chunk: Buffer): void => {
+              const s = chunk.toString('utf8');
+              if (out.length + s.length > MAX_TERMINAL_OUTPUT_CHARS) {
+                out += s.slice(0, Math.max(0, MAX_TERMINAL_OUTPUT_CHARS - out.length));
+                truncated = true;
+              } else {
+                out += s;
+              }
+            };
+            proc.stdout?.on('data', append);
+            proc.stderr?.on('data', append);
+            const term: ManagedTerminal = {
+              id: termId,
+              command: fullCmd,
+              get output() { return out; },
+              get truncated() { return truncated; },
+              exitCode: null,
+              exited: new Promise<number>((resExit) => {
+                proc.on('error', () => {
+                  term.exitCode = -1;
+                  resExit(-1);
+                });
+                proc.once('close', (code) => {
+                  const exit = code ?? -1;
+                  term.exitCode = exit;
+                  input.onEvent({
+                    kind: 'tool_result',
+                    callId,
+                    exitCode: exit,
+                    outputSummary: out.slice(-2000),
+                    evidenceSource: 'client-executed',
+                  });
+                  resExit(exit);
+                });
+              }),
+              kill: () => killProcessTree(proc),
+            };
+            terminals.set(termId, term);
+            sendRaw({ jsonrpc: '2.0', id: req.id, result: { terminalId: termId } });
+            return;
+          }
+
+          case 'terminal/output': {
+            const term = terminals.get(String(params.terminalId ?? ''));
+            if (!term) throw new CoreError(404, 'Terminal not found');
+            sendRaw({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: {
+                output: term.output,
+                truncated: term.truncated,
+                exitStatus: term.exitCode === null ? null : { exitCode: term.exitCode },
+              },
+            });
+            return;
+          }
+
+          case 'terminal/wait_for_exit': {
+            const term = terminals.get(String(params.terminalId ?? ''));
+            if (!term) throw new CoreError(404, 'Terminal not found');
+            const exitCode = await term.exited;
+            sendRaw({ jsonrpc: '2.0', id: req.id, result: { exitCode } });
+            return;
+          }
+
+          case 'terminal/kill': {
+            const term = terminals.get(String(params.terminalId ?? ''));
+            if (term) await term.kill();
+            sendRaw({ jsonrpc: '2.0', id: req.id, result: {} });
+            return;
+          }
+
+          case 'terminal/release': {
+            const termId = String(params.terminalId ?? '');
+            const term = terminals.get(termId);
+            if (term) {
+              await term.kill();
+              terminals.delete(termId);
+            }
+            sendRaw({ jsonrpc: '2.0', id: req.id, result: {} });
+            return;
+          }
+
+          default: {
+            sendRaw({
+              jsonrpc: '2.0',
+              id: req.id,
+              error: { code: -32601, message: `Unsupported client RPC method: ${req.method}` },
+            });
+          }
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        sendRaw({
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32000, message: msg },
+        });
+      }
+    };
+
+    const handleNotification = (note: JsonRpcNotification): void => {
+      if (note.method !== 'session/update') return;
+      const update = (note.params?.update ?? note.params ?? {}) as Record<string, unknown>;
+      const kind = String(update.sessionUpdate ?? update.type ?? '');
+      if (kind === 'agent_message_chunk') {
+        const content = update.content as { type?: string; text?: string } | undefined;
+        const text = typeof content?.text === 'string'
+          ? content.text
+          : typeof update.text === 'string'
+            ? update.text
+            : '';
+        if (text) {
+          textChunks.push(text);
+          input.onEvent({ kind: 'message', textDelta: text, evidenceSource: 'agent-claimed' });
+        }
+      } else if (kind === 'tool_call') {
+        const toolName = String(update.title ?? update.kind ?? 'tool');
+        const toolArgs = update.rawInput ?? {};
+        input.onEvent({
+          kind: 'tool_call',
+          callId: String(update.toolCallId ?? randomUUID()),
+          toolName,
+          args: toolArgs,
+          effectClass: classifyEffectClass(toolName, toolArgs, input.worktreePath),
+          evidenceSource: 'agent-claimed',
+        });
+      } else if (kind === 'tool_call_update') {
+        const status = String(update.status ?? '');
+        if (status === 'completed' || status === 'failed') {
+          input.onEvent({
+            kind: 'tool_result',
+            callId: String(update.toolCallId ?? 'unknown'),
+            exitCode: status === 'completed' ? 0 : 1,
+            outputSummary: typeof update.rawOutput === 'string'
+              ? update.rawOutput.slice(0, 2000)
+              : JSON.stringify(update.rawOutput ?? {}).slice(0, 2000),
+            evidenceSource: 'agent-claimed',
+          });
+        }
+      } else if (kind === 'usage_update') {
+        const tokenIn = Number(update.inputTokens ?? update.tokenIn ?? 0);
+        const tokenOut = Number(update.outputTokens ?? update.tokenOut ?? 0);
+        const costMicroUsd = update.costMicroUsd !== undefined ? Number(update.costMicroUsd) : undefined;
+        input.onEvent({ kind: 'usage', tokenIn, tokenOut, costMicroUsd });
+      }
+    };
+
+    const rl = createInterface({ input: child.stdout! });
+    child.stderr?.resume();
+    child.stdout?.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        void killProcessTree(child);
+        failAll(new Error(`ACP output exceeded maxOutputBytes (${maxBytes})`));
+      }
+    });
+
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        return; // Ignore non-JSON stderr/noise leaked on stdout
+      }
+      if ('id' in msg && !('method' in msg)) {
+        const resp = msg as unknown as JsonRpcResponse;
+        const entry = pending.get(Number(resp.id));
+        if (!entry) return;
+        pending.delete(Number(resp.id));
+        if (resp.error) {
+          entry.reject(new Error(`ACP error (${resp.error.code}): ${resp.error.message}`));
+        } else {
+          entry.resolve(resp.result);
+        }
+      } else if ('id' in msg && 'method' in msg) {
+        void handleServerRequest(msg as unknown as JsonRpcRequest);
+      } else if ('method' in msg) {
+        handleNotification(msg as unknown as JsonRpcNotification);
+      }
+    });
+
+    child.on('error', (err) => {
+      closed = true;
+      failAll(new Error(`Failed to spawn ACP adapter: ${err.message}`));
+    });
+    child.once('close', (code) => {
+      closed = true;
+      if (pending.size > 0) {
+        failAll(new Error(`ACP adapter exited unexpectedly with code ${code ?? 'null'}`));
+      }
+    });
+
+    try {
+      await call('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: true, writeTextFile: true },
+          terminal: true,
+        },
+        clientInfo: { name: 'agentos-core', version: '0.1.0' },
+      });
+
+      if (input.nativeSessionId && input.resumeMode === 'session_load' && input.capabilities.sessionLoad) {
+        await call('session/load', {
+          sessionId: input.nativeSessionId,
+          cwd: input.worktreePath,
+          mcpServers: [],
+        });
+        nativeSessionId = input.nativeSessionId;
+      } else if (input.nativeSessionId && input.resumeMode === 'session_resume' && input.capabilities.sessionResume) {
+        await call('session/resume', {
+          sessionId: input.nativeSessionId,
+          cwd: input.worktreePath,
+        });
+        nativeSessionId = input.nativeSessionId;
+      } else {
+        const created = await call<{ sessionId?: string }>('session/new', {
+          cwd: input.worktreePath,
+          mcpServers: [],
+        });
+        nativeSessionId = created?.sessionId ?? randomUUID();
+      }
+
+      input.onEvent({ kind: 'started', nativeSessionId });
+
+      const promptResult = await call<{ stopReason?: string; summary?: string }>('session/prompt', {
+        sessionId: nativeSessionId,
+        prompt: [{ type: 'text', text: buildComposedPrompt(input) }],
+      });
+
+      const summary = promptResult?.summary || textChunks.join('').trim() || `Completed (${promptResult?.stopReason ?? 'end_turn'})`;
+      const proposedEdits: ProposedEdit[] | undefined = input.acceptanceKind === 'byte-review'
+        ? [...proposalBuffer.entries()].map(([path, content]) => ({ path, content }))
+        : undefined;
+
+      if (proposedEdits && proposedEdits.length > 0) {
+        input.onEvent({ kind: 'proposal', edits: proposedEdits, summary });
+      }
+
+      return { summary, nativeSessionId, proposedEdits };
+    } finally {
+      clearTimeout(timeoutTimer);
+      input.signal.removeEventListener('abort', abortHandler);
+      rl.close();
+      await cleanupTerminals();
+      await killProcessTree(child, 500);
+    }
+  }
+}
