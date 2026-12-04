@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { CoreError } from '../domain/errors.js';
+import { normalizePathForKey } from '../domain/resource-key.js';
 import type { HarnessRevision } from '../domain/types.js';
 import { isPathWithin } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
@@ -55,11 +56,20 @@ const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_CHARS = 256 * 1024;
 
 function toRelativeWorktreePath(worktreePath: string, rawPath: string): string {
+  const normRoot = normalizePathForKey(worktreePath);
   const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(worktreePath, rawPath);
-  if (!isPathWithin(worktreePath, abs)) {
-    throw new CoreError(422, `Path escapes worktree boundary: ${rawPath}`, 'file_scope');
+  const normAbs = normalizePathForKey(abs);
+  if (normAbs !== normRoot && !normAbs.startsWith(normRoot + '/')) {
+    if (!isPathWithin(worktreePath, abs)) {
+      throw new CoreError(422, `Path escapes worktree boundary: ${rawPath}`, 'file_scope');
+    }
   }
-  return relative(worktreePath, abs).replace(/\\/g, '/');
+  const rel = normAbs === normRoot
+    ? ''
+    : normAbs.startsWith(normRoot + '/')
+      ? normAbs.slice(normRoot.length + 1)
+      : relative(worktreePath, abs).replace(/\\/g, '/');
+  return rel;
 }
 
 export function matchAcpModelOptionValue(configOptions: unknown[], wantedModel: string): string | null {
@@ -120,6 +130,7 @@ export class AcpAdapter implements RuntimeAdapter {
   async run(input: RuntimeRunInput): Promise<RuntimeRunOutput> {
     input.signal.throwIfAborted();
     const env = buildChildEnv(input.harnessRevision.envRefs);
+    env.CODEBUDDY_SKIP_GIT_BASH_CHECK = '1';
     const timeoutMs = input.harnessRevision.policy.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxBytes = input.harnessRevision.policy.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const child = spawnSupervised(input.harnessRevision.binOrUrl, input.harnessRevision.args, {
@@ -223,7 +234,11 @@ export class AcpAdapter implements RuntimeAdapter {
             }
 
             if (decision === 'allow') {
-              const allowOpt = options.find((o) => o.kind?.startsWith('allow')) ?? options[0];
+              // Strictly prefer allow_once over allow_always so one approval never silently broadens scope!
+              const allowOpt =
+                options.find((o) => o.kind === 'allow_once') ??
+                options.find((o) => o.kind?.startsWith('allow')) ??
+                options[0];
               sendRaw({
                 jsonrpc: '2.0',
                 id: req.id,
@@ -234,7 +249,9 @@ export class AcpAdapter implements RuntimeAdapter {
                 },
               });
             } else {
-              const rejectOpt = options.find((o) => o.kind?.startsWith('reject'));
+              const rejectOpt =
+                options.find((o) => o.kind === 'reject_once') ??
+                options.find((o) => o.kind?.startsWith('reject'));
               sendRaw({
                 jsonrpc: '2.0',
                 id: req.id,
@@ -452,6 +469,9 @@ export class AcpAdapter implements RuntimeAdapter {
     const handleNotification = (note: JsonRpcNotification): void => {
       if (note.method !== 'session/update') return;
       const update = (note.params?.update ?? note.params ?? {}) as Record<string, unknown>;
+      const meta = (update._meta ?? note.params?._meta) as Record<string, unknown> | undefined;
+      const cbMeta = meta?.['codebuddy.ai'] as { mode?: string } | undefined;
+      if (cbMeta?.mode === 'history') return; // Skip historical frames replayed during session/load
       const kind = String(update.sessionUpdate ?? update.type ?? '');
       if (kind === 'agent_message_chunk') {
         const content = update.content as { type?: string; text?: string } | undefined;
@@ -499,7 +519,14 @@ export class AcpAdapter implements RuntimeAdapter {
           });
         }
       } else if (kind === 'usage_update') {
-        if (update.inputTokens !== undefined || update.tokenIn !== undefined) {
+        const metaUsage = (meta?.usage ?? undefined) as { prompt_tokens?: number; completion_tokens?: number } | undefined;
+        if (metaUsage && (metaUsage.prompt_tokens !== undefined || metaUsage.completion_tokens !== undefined)) {
+          input.onEvent({
+            kind: 'usage',
+            tokenIn: Number(metaUsage.prompt_tokens ?? 0),
+            tokenOut: Number(metaUsage.completion_tokens ?? 0),
+          });
+        } else if (update.inputTokens !== undefined || update.tokenIn !== undefined) {
           const tokenIn = Number(update.inputTokens ?? update.tokenIn ?? 0);
           const tokenOut = Number(update.outputTokens ?? update.tokenOut ?? 0);
           const costMicroUsd = update.costMicroUsd !== undefined ? Number(update.costMicroUsd) : undefined;
