@@ -66,6 +66,27 @@ export function pathsIntersect(
   return false;
 }
 
+/**
+ * Directional subset containment: returns true iff `relPath` equals one of `allowedPaths`
+ * or resides strictly inside a directory entry of `allowedPaths`.
+ * Used by Eval Bench `paths_within_scope` to enforce `changedFiles ⊆ task_scope.paths`.
+ */
+export function isPathWithinScope(
+  relPath: string,
+  allowedPaths: string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (allowedPaths.length === 0) return false;
+  const normFile = foldForCompare(normalizeRelPath(relPath), platform);
+  for (const rawAllowed of allowedPaths) {
+    const normAllowed = foldForCompare(normalizeRelPath(rawAllowed), platform);
+    if (normFile === normAllowed || normFile.startsWith(normAllowed + '/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function checkPathScope(
   relPath: string,
   declaredPaths: string[],

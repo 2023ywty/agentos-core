@@ -265,12 +265,23 @@ export type EvalCheckSpec =
   | { kind: 'file_contains'; path: string; pattern: string; isRegex?: boolean }
   | { kind: 'no_ignored_touched' }
   | {
+      /** Verifies `diff.changedFiles ⊆ allowedPaths` (uses `paths` if provided, otherwise falls back to case `paths`). */
+      kind: 'paths_within_scope';
+      paths?: string[];
+    }
+  | {
       kind: 'command';
       command: string;
       args?: string[];
-      /** Source-repo ignored dependency dirs (e.g. `node_modules`, `.venv`) linked read-through via NTFS Junction / symlink. */
+      /**
+       * Source-repo ignored dependency dirs (e.g. `node_modules`, `.venv`) linked via NTFS Junction / symlink.
+       * Mutually exclusive with `prepare` (422) so install/build scripts cannot write through junctions into source-repo dirs.
+       */
       linkDirs?: string[];
-      /** Optional build/install prepare command executed in the detached checkout before `command`. */
+      /**
+       * Optional clean build/install prepare command executed in the detached checkout before `command`.
+       * Mutually exclusive with `linkDirs` (422).
+       */
       prepare?: { command: string; args?: string[]; timeoutMs?: number };
       /** Timeout in milliseconds (up to 600_000 ms = 10 min for real build/test suites). */
       timeoutMs?: number;

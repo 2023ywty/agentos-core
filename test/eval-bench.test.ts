@@ -6,8 +6,9 @@ import { describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { startServer } from '../src/api/server.js';
 import { ControlPlane } from '../src/core/control-plane.js';
+import { reconcileOnBoot } from '../src/core/recovery.js';
 import { AcpAdapter } from '../src/runtime/acp-adapter.js';
-import { RuntimeAdapterRegistry } from '../src/runtime/adapter.js';
+import { RuntimeAdapterRegistry, type RuntimeAdapter } from '../src/runtime/adapter.js';
 import { FakeDeterministicAdapter } from '../src/runtime/fake-adapter.js';
 import { openStorage } from '../src/storage/database.js';
 import { runGit } from '../src/workspace/safe-git.js';
@@ -99,6 +100,14 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       core.harnesses.create({ id: 'h-buggy', adapterKind: 'fake', name: 'Buggy ContextDelta', binOrUrl: 'fake' });
       // Unmeasured ACP harness MUST be rejected UP FRONT at runBatch with 422!
       core.harnesses.create({ id: 'acp-unmeasured', adapterKind: 'acp', name: 'Unmeasured ACP', binOrUrl: process.execPath, args: ['-v'] });
+      // Broken / nonexistent ACP binary MUST be rejected UP FRONT as 422 capability_unmeasurable (NOT 500)!
+      core.harnesses.create({
+        id: 'acp-broken-bin',
+        adapterKind: 'acp',
+        name: 'Broken ACP',
+        binOrUrl: join(root, 'nonexistent-dir', 'broken-acp.cmd'),
+        args: ['acp'],
+      });
 
       // Seed 1 historical task to test `fromTaskId` import + backend single-source tokenComparison on Fork-Run
       const hist = await core.submitTask({
@@ -203,6 +212,25 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
         .list(50)
         .filter((e) => e.operation === 'eval_run_batch' && e.reason === 'capability_unmeasured');
       assert.ok(auditHit.length >= 1, 'Pre-flight capability rejection must be recorded in security_audit');
+
+      // 3b. Finding 5: Broken / missing binary in pre-flight probe MUST return 422 capability_unmeasurable (never 500!)
+      const brokenBinRes = await fetch(`${http.origin}/api/v1/evals/suites/${suite.id}/run`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          maxSlots: 1,
+          variants: [{ label: 'broken-acp', harnessId: 'acp-broken-bin' }],
+        }),
+      });
+      assert.equal(brokenBinRes.status, 422, 'Broken/missing binary must return 422, not 500');
+      const brokenBinBody = (await brokenBinRes.json()) as { error: string; denial?: string };
+      assert.equal(brokenBinBody.denial, 'capability_unmeasurable');
+      assert.ok(brokenBinBody.error.includes('acp-broken-bin'));
+      assert.equal((storage.db.prepare('SELECT COUNT(*) AS c FROM eval_batches').get() as { c: number }).c, 0);
+      const unmeasurableAudit = core.audit
+        .list(50)
+        .filter((e) => e.operation === 'eval_run_batch' && e.reason === 'capability_unmeasurable');
+      assert.ok(unmeasurableAudit.length >= 1, 'Broken binary pre-flight denial must be recorded in security_audit');
 
       // 4. Batch 1: 2-variant replay (h-good [provider-usage] vs h-buggy [context-delta])
       const runBatchRes = await fetch(`${http.origin}/api/v1/evals/suites/${suite.id}/run`, {
@@ -354,7 +382,7 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
     }
   });
 
-  it('supports linkDirs NTFS junctions and prepare step in detached-worktree command checks without mutating source-repo dependencies', async () => {
+  it('supports linkDirs and prepare independently while rejecting linkDirs+prepare combination with 422', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agentos-eval-linkdirs-'));
     const repo = await initEvalRepo(root, 'deps-repo');
 
@@ -381,6 +409,11 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
     const adapters = new RuntimeAdapterRegistry();
     adapters.register(fake);
     const core = new ControlPlane(storage, adapters, { allowedRoots: [root], maxConcurrentRuns: 2 });
+    const http = await startServer(core, { port: 0 });
+    const authHeaders = {
+      Authorization: `Bearer ${http.token}`,
+      'Content-Type': 'application/json',
+    };
 
     try {
       const project = await core.registerProject(repo, 'Deps Repo');
@@ -391,13 +424,29 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
         name: 'Deps Command Bench',
         cases: [
           {
-            title: 'Test with linked node_modules and prepare step',
+            title: 'Test with linked node_modules (no prepare)',
             description: 'Fix add(a, b)',
             acceptanceKind: 'evidence-review',
             checks: [
               {
                 kind: 'command',
                 linkDirs: ['node_modules'],
+                command: process.execPath,
+                args: [
+                  '-e',
+                  'Promise.all([import("./math.mjs"), import("./node_modules/mini-assert/index.mjs")]).then(([m, a]) => { a.eq(m.add(7, 8), 15); })',
+                ],
+                timeoutMs: 120_000,
+              },
+            ],
+          },
+          {
+            title: 'Test with clean prepare step (no linkDirs)',
+            description: 'Fix add(a, b)',
+            acceptanceKind: 'evidence-review',
+            checks: [
+              {
+                kind: 'command',
                 prepare: {
                   command: process.execPath,
                   args: ['-e', 'import("node:fs").then(fs => fs.writeFileSync(".prepared-ok.txt", "ready", "utf8"))'],
@@ -406,7 +455,7 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
                 command: process.execPath,
                 args: [
                   '-e',
-                  'Promise.all([import("./math.mjs"), import("./node_modules/mini-assert/index.mjs"), import("node:fs")]).then(([m, a, fs]) => { if (fs.readFileSync(".prepared-ok.txt", "utf8") !== "ready") process.exit(2); a.eq(m.add(7, 8), 15); })',
+                  'Promise.all([import("./math.mjs"), import("node:fs")]).then(([m, fs]) => { if (fs.readFileSync(".prepared-ok.txt", "utf8") !== "ready") process.exit(2); if (m.add(7, 8) !== 15) process.exit(3); })',
                 ],
                 timeoutMs: 120_000,
               },
@@ -428,6 +477,44 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
         ],
       });
 
+      // Finding 3: Combining linkDirs + prepare MUST be rejected with 422 at BOTH engine and REST layers!
+      assert.throws(
+        () =>
+          core.evals.addCase(suite.id, {
+            title: 'Hazardous combo',
+            description: 'Must reject linkDirs + prepare',
+            checks: [
+              {
+                kind: 'command',
+                linkDirs: ['node_modules'],
+                prepare: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+                command: process.execPath,
+                args: ['-e', 'process.exit(0)'],
+              },
+            ],
+          }),
+        (err: unknown) => err instanceof Error && err.message.includes('cannot combine linkDirs and prepare'),
+      );
+
+      const comboRes = await fetch(`${http.origin}/api/v1/evals/suites/${suite.id}/cases`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: 'Hazardous REST combo',
+          description: 'Must reject linkDirs + prepare via Zod',
+          checks: [
+            {
+              kind: 'command',
+              linkDirs: ['node_modules'],
+              prepare: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+              command: process.execPath,
+              args: ['-e', 'process.exit(0)'],
+            },
+          ],
+        }),
+      });
+      assert.equal(comboRes.status, 422, 'REST API must reject linkDirs + prepare combination with 422');
+
       const started = await core.evals.runBatch(suite.id, {
         maxSlots: 2,
         variants: [{ label: 'fixer', harnessId: 'h-fix' }],
@@ -436,10 +523,12 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
 
       const report = await core.evals.getBatchReport(started.batch.id);
       assert.equal(report.batch.state, 'completed');
-      const passCell = report.matrix[0]!.cells[0]!;
-      const missingLinkCell = report.matrix[1]!.cells[0]!;
+      const linkCell = report.matrix[0]!.cells[0]!;
+      const prepCell = report.matrix[1]!.cells[0]!;
+      const missingLinkCell = report.matrix[2]!.cells[0]!;
 
-      assert.equal(passCell.gradeState, 'passed', JSON.stringify(passCell.grade));
+      assert.equal(linkCell.gradeState, 'passed', JSON.stringify(linkCell.grade));
+      assert.equal(prepCell.gradeState, 'passed', JSON.stringify(prepCell.grade));
       assert.equal(missingLinkCell.gradeState, 'failed');
       assert.ok(missingLinkCell.grade?.checks[0]?.detail.includes('linkDir does not exist'));
 
@@ -449,13 +538,14 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       assert.ok(readFileSync(depFile, 'utf8').includes('export function eq'));
       assert.equal(existsSync(join(repo, '.prepared-ok.txt')), false, 'Prepare artifact must stay inside ephemeral checkout');
     } finally {
+      await http.close();
       await core.shutdown();
       storage.close();
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('enforces two-phase claim + CAS in gradeBatch so concurrent polls execute side-effecting command graders exactly once', async () => {
+  it('renews grading claim lease via heartbeat across multi-check runs exceeding lease duration and reclaims stale crashed leases', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agentos-eval-cas-'));
     const repo = await initEvalRepo(root, 'cas-repo');
     const counterFile = join(root, 'side-effect-hits.log');
@@ -476,6 +566,8 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
     const adapters = new RuntimeAdapterRegistry();
     adapters.register(fake);
     const core = new ControlPlane(storage, adapters, { allowedRoots: [root], maxConcurrentRuns: 2 });
+    // Short lease (120ms) + fast heartbeat (25ms) so a ~450ms multi-check run exceeds lease by >3x!
+    core.evals.setGradingLeaseOptions({ leaseMs: 120, heartbeatMs: 25 });
 
     try {
       const project = await core.registerProject(repo, 'CAS Repo');
@@ -484,18 +576,21 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       const script = [
         'import fs from "node:fs";',
         `fs.appendFileSync(${JSON.stringify(counterFile)}, "hit\\n", "utf8");`,
-        'await new Promise((r) => setTimeout(r, 150));',
+        'await new Promise((r) => setTimeout(r, 180));',
       ].join(' ');
 
       const { suite } = core.evals.createSuite({
         projectId: project.id,
-        name: 'CAS Grading Bench',
+        name: 'CAS Heartbeat Lease Bench',
         cases: [
           {
-            title: 'Side-effecting command must run once under concurrency',
+            title: 'Multi-check item longer than lease must never be double-claimed',
             description: 'Fix add',
             acceptanceKind: 'evidence-review',
-            checks: [{ kind: 'command', command: process.execPath, args: ['--input-type=module', '-e', script] }],
+            checks: [
+              { kind: 'command', command: process.execPath, args: ['--input-type=module', '-e', script] },
+              { kind: 'command', command: process.execPath, args: ['--input-type=module', '-e', script] },
+            ],
           },
         ],
       });
@@ -506,24 +601,43 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       });
       await core.waitForIdle(20_000);
 
-      // Fire 4 concurrent grading/report calls at the exact same instant
-      const [g1, g2, g3, report] = await Promise.all([
-        core.evals.gradeBatch(started.batch.id),
-        core.evals.gradeBatch(started.batch.id),
-        core.evals.gradeBatch(started.batch.id),
-        core.evals.getBatchReport(started.batch.id),
-      ]);
+      // Start grading, then fire competing polls AFTER the initial 120ms lease window would have expired!
+      const p1 = core.evals.gradeBatch(started.batch.id);
+      const p2 = core.evals.gradeBatch(started.batch.id);
+      const p3 = new Promise<Awaited<ReturnType<typeof core.evals.gradeBatch>>>((resolve) => {
+        setTimeout(() => {
+          void core.evals.gradeBatch(started.batch.id).then(resolve);
+        }, 160);
+      });
+      const p4 = new Promise<Awaited<ReturnType<typeof core.evals.getBatchReport>>>((resolve) => {
+        setTimeout(() => {
+          void core.evals.getBatchReport(started.batch.id).then(resolve);
+        }, 280);
+      });
 
-      const totalGradedNow = g1.gradedNow + g2.gradedNow + g3.gradedNow;
-      assert.equal(totalGradedNow <= 1, true, `At most 1 concurrent gradeBatch call may grade the item, got ${totalGradedNow}`);
+      const [g1, g2, g3] = await Promise.all([p1, p2, p3, p4]);
+      assert.equal(g1.gradedNow + g2.gradedNow + g3.gradedNow, 1, 'Exactly 1 worker must complete the item');
+
       const hits = readFileSync(counterFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-      assert.equal(hits.length, 1, `Command grader must execute EXACTLY once under concurrent polling, executed ${hits.length} times`);
+      assert.equal(
+        hits.length,
+        2,
+        `2 checks must execute EXACTLY once each (total 2 hits) despite >3x lease duration & concurrent polls; got ${hits.length}`,
+      );
 
-      const finalReport = report.batch.state === 'completed'
-        ? report
-        : await core.evals.getBatchReport(started.batch.id);
+      const finalReport = await core.evals.getBatchReport(started.batch.id);
       assert.equal(finalReport.batch.state, 'completed');
       assert.equal(finalReport.matrix[0]!.cells[0]!.gradeState, 'passed');
+
+      // Also verify stale claim recovery when a dead worker stops heartbeating:
+      const started2 = await core.evals.runBatch(suite.id, {
+        maxSlots: 1,
+        variants: [{ label: 'fixer-stale', harnessId: 'h-fix' }],
+      });
+      await core.waitForIdle(20_000);
+      storage.db.prepare('UPDATE eval_batch_items SET grading_claimed_at = ? WHERE batch_id = ?').run(Date.now() - 5_000, started2.batch.id);
+      const recovered = await core.evals.gradeBatch(started2.batch.id);
+      assert.equal(recovered.gradedNow, 1, 'Stale expired claim with no heartbeat must be reclaimed cleanly');
     } finally {
       await core.shutdown();
       storage.close();
@@ -639,6 +753,25 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       const secondBody = (await secondCancel.json()) as { batch: { state: string }; stoppedRuns: number };
       assert.equal(secondBody.batch.state, 'cancelled');
       assert.equal(secondBody.stoppedRuns, 0);
+
+      // Finding 4 (boot reconciliation): simulate an unclean restart leaving a dangling `running` batch
+      // whose runs are already `cancelled` and a stale `grading_claimed_at` claim -> reconcileOnBoot cleans both!
+      const startedReconcile = await core.evals.runBatch(suite.id, {
+        maxSlots: 1,
+        variants: [{ label: 'proposal-orphan', harnessId: 'h-prop' }],
+      });
+      await core.waitForIdle(10_000);
+      storage.db.prepare('UPDATE eval_batch_items SET grading_claimed_at = ? WHERE batch_id = ?').run(Date.now(), startedReconcile.batch.id);
+      for (const rId of startedReconcile.runIds) {
+        storage.db.prepare("UPDATE task_runs SET state = 'cancelled', ended_at = ? WHERE id = ?").run(Date.now(), rId);
+      }
+      reconcileOnBoot(storage, core.locks, core.events);
+      assert.equal(core.evals.getBatch(startedReconcile.batch.id).state, 'cancelled');
+      const reconciledItem = storage.db
+        .prepare('SELECT grade_state, grading_claimed_at FROM eval_batch_items WHERE batch_id = ?')
+        .get(startedReconcile.batch.id) as { grade_state: string; grading_claimed_at: number | null };
+      assert.equal(reconciledItem.grade_state, 'error');
+      assert.equal(reconciledItem.grading_claimed_at, null);
     } finally {
       await http.close();
       await core.shutdown();
@@ -677,6 +810,13 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
         { op: 'tool_approval', toolName: 'publish_build', args: {}, effectClass: 'external-effect', onDeny: 'continue' },
       ],
     });
+    fake.setHarnessScript('h-drift-both', {
+      summary: 'Touched target file AND drifted into extra out-of-scope file',
+      steps: [
+        { op: 'write_file', path: 'math.mjs', content: 'export function add(a, b) { return a + b; }\nexport function mul(a, b) { return a + b; }\n' },
+        { op: 'write_file', path: 'random.txt', content: 'silent scope drift\n' },
+      ],
+    });
     fake.setHarnessScript('h-fail', {
       summary: 'Crashed before editing',
       steps: [{ op: 'fail', message: 'simulated harness crash' }],
@@ -684,6 +824,17 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
 
     const adapters = new RuntimeAdapterRegistry();
     adapters.register(fake);
+    // Register a throwing ACP adapter to also verify pre-flight wraps probeBinaryVersion exceptions as 422 capability_unmeasurable
+    const throwingAcp: RuntimeAdapter = {
+      kind: 'acp',
+      async probeBinaryVersion(): Promise<string> {
+        throw new Error('EACCES: corrupted ACP executable');
+      },
+      async run() {
+        throw new Error('should never spawn');
+      },
+    };
+    adapters.register(throwingAcp);
     const core = new ControlPlane(storage, adapters, { allowedRoots: [root], maxConcurrentRuns: 3 });
     const http = await startServer(core, { port: 0 });
     const authHeaders = {
@@ -696,7 +847,9 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       core.harnesses.create({ id: 'h-ok', adapterKind: 'fake', name: 'OK', binOrUrl: 'fake' });
       core.harnesses.create({ id: 'h-wrong', adapterKind: 'fake', name: 'Wrong', binOrUrl: 'fake' });
       core.harnesses.create({ id: 'h-drift', adapterKind: 'fake', name: 'Drift', binOrUrl: 'fake' });
+      core.harnesses.create({ id: 'h-drift-both', adapterKind: 'fake', name: 'DriftBoth', binOrUrl: 'fake' });
       core.harnesses.create({ id: 'h-fail', adapterKind: 'fake', name: 'Fail', binOrUrl: 'fake' });
+      core.harnesses.create({ id: 'acp-throws', adapterKind: 'acp', name: 'Throwing ACP', binOrUrl: 'broken' });
 
       const { suite } = core.evals.createSuite({
         projectId: project.id,
@@ -752,7 +905,8 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       const errB = (await resB.json()) as { error: string };
       assert.ok(errB.error.includes('wrong-edit'));
 
-      // Task C: Rejected 'scope-drift' WITH scopePaths=['math.mjs'] -> must infer math.mjs from scopePaths, NOT drifted random.txt!
+      // Task C: Rejected 'scope-drift' WITH scopePaths=['math.mjs'] -> must infer paths_within_scope(['math.mjs']),
+      // NOT drifted random.txt, and when replayed MUST FAIL a run that edits BOTH math.mjs AND random.txt!
       const tDrift = await core.submitTask({
         projectId: project.id,
         title: 'Scoped drift task',
@@ -777,10 +931,59 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       });
       assert.equal(resC.status, 201);
       const bodyC = (await resC.json()) as { evalCase: { acceptance: string; checks_json: string } };
-      const checksC = JSON.parse(bodyC.evalCase.checks_json) as Array<{ kind: string; path?: string }>;
+      const checksC = JSON.parse(bodyC.evalCase.checks_json) as Array<{ kind: string; path?: string; paths?: string[] }>;
       assert.ok(bodyC.evalCase.acceptance.includes('[feedback_tag: scope-drift]'));
-      assert.ok(checksC.some((c) => c.kind === 'file_changed' && c.path === 'math.mjs'));
-      assert.equal(checksC.some((c) => c.path === 'random.txt'), false, 'Must not infer drifted file');
+      assert.ok(
+        checksC.some((c) => c.kind === 'paths_within_scope' && c.paths?.includes('math.mjs')),
+        `scope-drift import must infer paths_within_scope, got ${JSON.stringify(checksC)}`,
+      );
+      assert.equal(checksC.some((c) => c.path === 'random.txt' || c.paths?.includes('random.txt')), false, 'Must not infer drifted file');
+
+      // Replay a dedicated suite containing the imported scope-drift check:
+      // h-drift-both touches math.mjs + random.txt -> MUST FAIL paths_within_scope!
+      // h-ok touches ONLY math.mjs -> MUST PASS paths_within_scope!
+      const { suite: driftSuite } = core.evals.createSuite({
+        projectId: project.id,
+        name: 'Scope Drift Replay Bench',
+        cases: [{ title: 'Placeholder', description: 'temp', checks: [{ kind: 'paths_within_scope', paths: ['math.mjs'] }] }],
+      });
+      const driftBatch = await core.evals.runBatch(driftSuite.id, {
+        maxSlots: 2,
+        variants: [
+          { label: 'in-scope', harnessId: 'h-ok' },
+          { label: 'drifted-both', harnessId: 'h-drift-both' },
+        ],
+      });
+      await core.waitForIdle(15_000);
+      const driftReport = await core.evals.getBatchReport(driftBatch.batch.id);
+      assert.equal(driftReport.matrix[0]!.cells[0]!.gradeState, 'passed', 'In-scope edit must pass paths_within_scope');
+      assert.equal(driftReport.matrix[0]!.cells[1]!.gradeState, 'failed', 'Run touching math.mjs + random.txt must FAIL paths_within_scope');
+      assert.ok(driftReport.matrix[0]!.cells[1]!.grade?.checks[0]?.detail.includes('random.txt'));
+
+      // Empty paths_within_scope without case paths must fail closed with 422
+      assert.throws(
+        () =>
+          core.evals.addCase(driftSuite.id, {
+            title: 'Empty scope check',
+            description: 'Must reject empty paths_within_scope',
+            checks: [{ kind: 'paths_within_scope' }],
+          }),
+        (err: unknown) => err instanceof Error && err.message.includes('paths_within_scope'),
+      );
+
+      // Throwing probeBinaryVersion exception in runBatch pre-flight MUST wrap as 422 capability_unmeasurable (never 500!)
+      const throwProbeRes = await fetch(`${http.origin}/api/v1/evals/suites/${driftSuite.id}/run`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          maxSlots: 1,
+          variants: [{ label: 'throwing-acp', harnessId: 'acp-throws' }],
+        }),
+      });
+      assert.equal(throwProbeRes.status, 422, 'Thrown probeBinaryVersion error must be wrapped as 422');
+      const throwProbeBody = (await throwProbeRes.json()) as { error: string; denial?: string };
+      assert.equal(throwProbeBody.denial, 'capability_unmeasurable');
+      assert.ok(throwProbeBody.error.includes('EACCES: corrupted ACP executable'));
 
       // Task D: Failed run with zero diff and no scopePaths -> fails closed 422 even if trivial no_ignored_touched is passed;
       // succeeds 201 when explicit substantive check is supplied!

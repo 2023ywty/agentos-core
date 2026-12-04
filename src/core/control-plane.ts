@@ -1254,35 +1254,65 @@ export class ControlPlane {
     return { group, runs };
   }
 
-  stopRun(runId: string): void {
+  /**
+   * Cancels a run inside an active SQLite transaction (caller must hold `storage.transaction`),
+   * returning true if the run was non-terminal and cancelled or flagged for post-commit abort.
+   */
+  cancelRunInTx(runId: string, ts: number, decidedBy = 'owner:stop'): boolean {
     const run = this.getRun(runId);
+    if (!['queued', 'starting', 'running', 'waiting_approval'].includes(run.state)) {
+      return false;
+    }
     const hasActiveExec = this.executions.has(runId);
-    this.storage.transaction(() => {
-      const ts = this.now();
-      this.storage.db.prepare('UPDATE task_runs SET stop_requested = 1 WHERE id = ?').run(runId);
-      if (run.state === 'queued' || (run.state === 'waiting_approval' && !hasActiveExec)) {
-        this.storage.db.prepare(`
-          UPDATE approvals
-          SET state = 'rejected', decided_at = ?, decided_by = 'owner:stop'
-          WHERE run_id = ? AND state IN ('pending', 'approved')
-        `).run(ts, runId);
-        this.storage.db.prepare(
-          "UPDATE task_runs SET state = 'cancelled', error = COALESCE(error, 'Stopped by owner'), ended_at = ? WHERE id = ?",
-        ).run(ts, runId);
-        this.storage.db.prepare("UPDATE tasks SET state = 'cancelled', version = version + 1 WHERE id = ?").run(run.task_id);
-        this.locks.releaseAllForRun(runId);
-      }
-    });
+    this.storage.db.prepare('UPDATE task_runs SET stop_requested = 1 WHERE id = ?').run(runId);
+    if (run.state === 'queued' || (run.state === 'waiting_approval' && !hasActiveExec)) {
+      this.storage.db.prepare(`
+        UPDATE approvals
+        SET state = 'rejected', decided_at = ?, decided_by = ?
+        WHERE run_id = ? AND state IN ('pending', 'approved')
+      `).run(ts, decidedBy, runId);
+      this.storage.db.prepare(
+        "UPDATE task_runs SET state = 'cancelled', error = COALESCE(error, 'Stopped by owner'), ended_at = ? WHERE id = ?",
+      ).run(ts, runId);
+      this.storage.db.prepare("UPDATE tasks SET state = 'cancelled', version = version + 1 WHERE id = ?").run(run.task_id);
+      this.locks.releaseAllForRun(runId);
+    }
+    return true;
+  }
+
+  /**
+   * Post-commit in-memory signal helper: denies waiting tool gates and aborts active run controllers
+   * with per-run try/catch isolation so one listener error never prevents cancelling remaining runs.
+   */
+  abortActiveRunHandles(runIds: string[]): void {
+    const idSet = new Set(runIds);
     for (const [approvalId, gate] of this.toolGates) {
-      if (gate.runId === runId) {
+      if (idSet.has(gate.runId)) {
         this.toolGates.delete(approvalId);
-        gate.resolve('deny');
+        try {
+          gate.resolve('deny');
+        } catch {
+          // Ignore listener errors during cancellation
+        }
       }
     }
-    const exec = this.executions.get(runId);
-    if (exec) {
-      exec.abort.abort(new Error('Stop requested by owner'));
+    for (const runId of idSet) {
+      const exec = this.executions.get(runId);
+      if (exec) {
+        try {
+          exec.abort.abort(new Error('Stop requested by owner'));
+        } catch {
+          // Ignore listener errors during cancellation
+        }
+      }
     }
+  }
+
+  stopRun(runId: string): void {
+    this.storage.transaction(() => {
+      this.cancelRunInTx(runId, this.now(), 'owner:stop');
+    });
+    this.abortActiveRunHandles([runId]);
   }
 
   activeGlobalSlotCount(): number {

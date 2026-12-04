@@ -24,6 +24,10 @@ const EvalCheckSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('file_contains'), path: z.string().trim().min(1).max(260), pattern: z.string().min(1).max(512), isRegex: z.boolean().optional() }).strict(),
   z.object({ kind: z.literal('no_ignored_touched') }).strict(),
   z.object({
+    kind: z.literal('paths_within_scope'),
+    paths: z.array(z.string().trim().min(1).max(260)).max(64).optional(),
+  }).strict(),
+  z.object({
     kind: z.literal('command'),
     command: z.string().trim().min(1).max(260),
     args: z.array(z.string().max(512)).max(32).optional(),
@@ -35,7 +39,10 @@ const EvalCheckSchema = z.discriminatedUnion('kind', [
     }).strict().optional(),
     timeoutMs: z.number().int().min(1000).max(600_000).optional(),
   }).strict(),
-]);
+]).refine(
+  (chk) => !(chk.kind === 'command' && chk.linkDirs && chk.linkDirs.length > 0 && chk.prepare),
+  { message: 'Eval command check cannot combine linkDirs and prepare (use either linkDirs or prepare, not both)' },
+);
 
 const EvalCaseInputSchema = z.object({
   title: z.string().trim().min(1).max(160),

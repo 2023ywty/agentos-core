@@ -1775,9 +1775,11 @@ function renderEvalDetail() {
                 ? `diff_contains:${chk.pattern}`
                 : chk.kind === 'file_contains'
                   ? `file_contains:${chk.path}~${chk.pattern}`
-                  : chk.kind === 'command'
-                    ? `cmd:${chk.command}${chk.linkDirs?.length ? ` [link:${chk.linkDirs.join(',')}]` : ''}${chk.prepare ? ' [+prepare]' : ''}`
-                    : chk.kind,
+                  : chk.kind === 'paths_within_scope'
+                    ? `paths_within_scope:${chk.paths?.length ? chk.paths.join(',') : 'case.paths'}`
+                    : chk.kind === 'command'
+                      ? `cmd:${chk.command}${chk.linkDirs?.length ? ` [link:${chk.linkDirs.join(',')}]` : ''}${chk.prepare ? ' [+prepare]' : ''}`
+                      : chk.kind,
           })))
         : null,
     ]))),
@@ -2069,7 +2071,7 @@ function openAddEvalCaseModal(suite) {
       checksInput,
       el('span', {
         class: 'field-hint',
-        text: 'command 评分在独立 detached git worktree 中执行（仅隔离工作目录，不隔离网络/宿主环境；支持 linkDirs 复挂依赖目录与 prepare 前置步骤，单步最长 10 分钟，仅适用于单人本机信任模型）。',
+        text: '支持 paths_within_scope 越界检查与 detached git worktree command 评分（仅隔离工作目录，不隔离网络/宿主环境；linkDirs 与 prepare 互斥防止通过目录联接污染源仓；单步最长 10 分钟，仅适用于单人本机信任模型）。',
       }),
     ]),
     el('div', { class: 'modal-footer' }, [

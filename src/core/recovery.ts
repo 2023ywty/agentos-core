@@ -188,6 +188,56 @@ export function reconcileOnBoot(
       interruptedIds.push(run.id);
     }
 
+    // Reconcile Eval Bench state after unclean restart:
+    // 1. Release all orphaned in-flight grading claims (no in-memory grader survived restart).
+    storage.db.prepare(`
+      UPDATE eval_batch_items
+      SET grading_claimed_at = NULL
+      WHERE grade_state = 'pending' AND grading_claimed_at IS NOT NULL
+    `).run();
+
+    // 2. Finalize any `running` eval batch whose runs were all cancelled or that has zero pending items left.
+    const runningBatches = storage.db
+      .prepare("SELECT id, project_id, suite_id FROM eval_batches WHERE state = 'running'")
+      .all() as Array<{ id: string; project_id: string; suite_id: string }>;
+    for (const b of runningBatches) {
+      const pendingItems = storage.db.prepare(`
+        SELECT i.id, r.state AS run_state
+        FROM eval_batch_items i
+        JOIN task_runs r ON r.id = i.run_id
+        WHERE i.batch_id = ? AND i.grade_state = 'pending'
+      `).all(b.id) as Array<{ id: string; run_state: string }>;
+
+      if (pendingItems.length === 0) {
+        const hasGradedPassOrFail = Boolean(storage.db.prepare(
+          "SELECT 1 FROM eval_batch_items WHERE batch_id = ? AND grade_state IN ('passed', 'failed') LIMIT 1",
+        ).get(b.id));
+        const finalState = hasGradedPassOrFail ? 'completed' : 'cancelled';
+        storage.db.prepare(
+          "UPDATE eval_batches SET state = ?, completed_at = ? WHERE id = ? AND state = 'running'",
+        ).run(finalState, ts, b.id);
+        continue;
+      }
+
+      if (pendingItems.every((i) => i.run_state === 'cancelled')) {
+        for (const item of pendingItems) {
+          storage.db.prepare(`
+            UPDATE eval_batch_items
+            SET grade_state = 'error', passed_checks = 0, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
+            WHERE id = ? AND grade_state = 'pending'
+          `).run(JSON.stringify({ error: 'Run cancelled (reconciled on boot)', checks: [] }), ts, item.id);
+        }
+        storage.db.prepare(
+          "UPDATE eval_batches SET state = 'cancelled', completed_at = ? WHERE id = ? AND state = 'running'",
+        ).run(ts, b.id);
+        events.emit({
+          type: 'eval.batch_cancelled',
+          projectId: b.project_id,
+          payload: { batchId: b.id, suiteId: b.suite_id, stoppedRuns: 0, decidedBy: 'boot_reconcile' },
+        });
+      }
+    }
+
     return interruptedIds;
   });
 }

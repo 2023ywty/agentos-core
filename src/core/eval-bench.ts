@@ -17,10 +17,11 @@ import {
   type WriteEnforcementMode,
 } from '../domain/types.js';
 import { buildChildEnv, killProcessTree, spawnSupervised } from '../runtime/process-supervisor.js';
-import { validateScopedPaths } from '../workspace/scope-guard.js';
+import { isPathWithinScope, validateScopedPaths } from '../workspace/scope-guard.js';
 
 const MAX_COMMAND_TIMEOUT_MS = 600_000; // 10 minutes for real build/test suites
-const GRADING_CLAIM_LEASE_MS = 660_000; // > MAX_COMMAND_TIMEOUT_MS so active grading is never double-claimed
+const DEFAULT_GRADING_CLAIM_LEASE_MS = 120_000; // Renewed periodically by heartbeat during grading; stale claims recover in 2 min
+const DEFAULT_GRADING_HEARTBEAT_MS = 15_000;
 
 export interface EvalCaseInput {
   title: string;
@@ -85,7 +86,11 @@ async function runIsolatedGraderCommand(
   command: string,
   args: string[],
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ exitCode: number; output: string }> {
+  if (signal?.aborted) {
+    return { exitCode: 130, output: '[aborted: grading claim lease lost or batch cancelled]' };
+  }
   const child = spawnSupervised(command, args, {
     cwd,
     env: buildChildEnv([]), // Never leak secrets into grader commands
@@ -99,10 +104,15 @@ async function runIsolatedGraderCommand(
 
   return new Promise<{ exitCode: number; output: string }>((resolve) => {
     let settled = false;
+    const onAbort = () => {
+      void killProcessTree(child, 300);
+      finish(130, '\n[aborted: grading claim lease lost or batch cancelled]');
+    };
     const finish = (exitCode: number, suffix = '') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve({ exitCode, output: (out + suffix).trim().slice(0, 1000) });
     };
     const timer = setTimeout(() => {
@@ -111,6 +121,7 @@ async function runIsolatedGraderCommand(
     }, Math.min(MAX_COMMAND_TIMEOUT_MS, Math.max(1000, timeoutMs)));
     timer.unref();
 
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', (err) => finish(127, `\n${err.message}`));
     child.on('close', (code) => finish(code ?? 1));
   });
@@ -126,10 +137,19 @@ function median(values: number[]): number | null {
 }
 
 export class EvalBenchService {
+  private gradingLeaseMs = DEFAULT_GRADING_CLAIM_LEASE_MS;
+  private gradingHeartbeatMs = DEFAULT_GRADING_HEARTBEAT_MS;
+
   constructor(
     private readonly core: ControlPlane,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /** Allows tests to exercise lease heartbeat renewal and expiry deterministically without multi-minute sleeps. */
+  setGradingLeaseOptions(options: { leaseMs: number; heartbeatMs: number }): void {
+    this.gradingLeaseMs = Math.max(20, options.leaseMs);
+    this.gradingHeartbeatMs = Math.max(5, options.heartbeatMs);
+  }
 
   createSuite(input: EvalSuiteCreateInput): { suite: EvalSuiteRow; cases: EvalCaseRow[] } {
     if (!input.cases || input.cases.length === 0 || input.cases.length > 50) {
@@ -198,6 +218,9 @@ export class EvalBenchService {
     const feedbackTags = [
       ...new Set(detail.approvals.map((a) => a.feedback_tag).filter((t): t is string => Boolean(t))),
     ];
+    const hasScopeDriftRejection = detail.approvals.some(
+      (a) => a.state === 'rejected' && a.feedback_tag === 'scope-drift',
+    );
     const hasUntrustedDiffRejection = detail.approvals.some(
       (a) =>
         a.state === 'rejected'
@@ -212,6 +235,10 @@ export class EvalBenchService {
       checks = explicitChecks!;
     } else {
       const inferred: EvalCheckSpec[] = [{ kind: 'no_ignored_touched' }];
+      if (hasScopeDriftRejection && detail.scopePaths.length > 0) {
+        // Real regression guard for `scope-drift`: assert `changedFiles ⊆ scopePaths` (fails if any extra file drifts).
+        inferred.push({ kind: 'paths_within_scope', paths: detail.scopePaths });
+      }
       const latestWithTree = detail.runs.find((r) => Boolean(r.result_tree_sha));
       if (latestWithTree && !hasUntrustedDiffRejection) {
         const diff = await this.core.getRunDiff(latestWithTree.id);
@@ -229,6 +256,7 @@ export class EvalBenchService {
         }
       }
       if (!inferred.some((c) => c.kind !== 'no_ignored_touched') && detail.scopePaths.length > 0) {
+        inferred.push({ kind: 'paths_within_scope', paths: detail.scopePaths });
         for (const scoped of detail.scopePaths.slice(0, 5)) {
           inferred.push({ kind: 'file_changed', path: scoped });
         }
@@ -238,7 +266,7 @@ export class EvalBenchService {
         const tagSuffix = feedbackTags.length ? ` (feedback_tag: ${feedbackTags.join(', ')})` : '';
         throw new CoreError(
           422,
-          `Cannot infer substantive regression checks from historical task ${taskId.slice(0, 8)}${tagSuffix}: provide explicit checks (file_changed, diff_contains, file_contains, or command).`,
+          `Cannot infer substantive regression checks from historical task ${taskId.slice(0, 8)}${tagSuffix}: provide explicit checks (paths_within_scope, file_changed, diff_contains, file_contains, or command).`,
         );
       }
       checks = inferred;
@@ -263,8 +291,27 @@ export class EvalBenchService {
     const checks = input.checks ?? [];
     for (const c of checks) {
       if ((c.kind === 'diff_contains' || c.kind === 'file_contains') && c.isRegex) {
-        // Validate regex syntax eagerly
-        new RegExp(c.pattern, 'm');
+        try {
+          new RegExp(c.pattern, 'm');
+        } catch {
+          throw new CoreError(422, `Invalid regex pattern in eval check: ${c.pattern}`);
+        }
+      } else if (c.kind === 'paths_within_scope') {
+        const explicit = c.paths ? validateScopedPaths(c.paths, true) : [];
+        if (explicit.length === 0 && scopedPaths.length === 0) {
+          throw new CoreError(
+            422,
+            'paths_within_scope check requires non-empty check.paths or case paths',
+            'file_scope',
+          );
+        }
+      } else if (c.kind === 'command') {
+        if (c.linkDirs && c.linkDirs.length > 0 && c.prepare) {
+          throw new CoreError(
+            422,
+            'Eval command check cannot combine linkDirs and prepare: prepare commands could mutate source-repo directories through junctions. Use either linkDirs or prepare, not both.',
+          );
+        }
       }
     }
     const id = randomUUID();
@@ -381,7 +428,24 @@ export class EvalBenchService {
 
       let binVersion = binVersionCache.get(harness.harnessId);
       if (!binVersion) {
-        binVersion = await adapter.probeBinaryVersion(harness);
+        try {
+          binVersion = await adapter.probeBinaryVersion(harness);
+        } catch (err) {
+          this.core.audit.denied('runtime', 'eval_run_batch', 'capability_unmeasurable');
+          throw new CoreError(
+            422,
+            `Variant "${v.label}" (${harness.harnessId}) binary version probe failed: ${err instanceof Error ? err.message : String(err)}`,
+            'capability_unmeasurable',
+          );
+        }
+        if (harness.adapterKind === 'acp' && (!binVersion || binVersion === 'unknown')) {
+          this.core.audit.denied('runtime', 'eval_run_batch', 'capability_unmeasurable');
+          throw new CoreError(
+            422,
+            `Variant "${v.label}" (${harness.harnessId}) binary could not be measured (missing, broken, or timed out on --version)`,
+            'capability_unmeasurable',
+          );
+        }
         binVersionCache.set(harness.harnessId, binVersion);
       }
       const caps = this.core.harnesses.lookupCapabilities(harness.harnessId, binVersion, envPlatform);
@@ -482,33 +546,41 @@ export class EvalBenchService {
   }
 
   /**
-   * Cancels a running Eval Batch (e.g. when a `byte-review` case is parked in `waiting_approval`),
-   * stopping all non-terminal runs, rejecting pending approvals, releasing suspended locks, and marking
-   * remaining pending batch items cleanly.
+   * Atomically cancels a running Eval Batch inside a single SQLite transaction first
+   * (transitioning `eval_batches.state = 'cancelled'`, marking pending items `'error'`, cancelling
+   * queued/parked runs, rejecting pending approvals, and releasing suspended locks), and only
+   * then signals active in-memory abort handles post-commit so a mid-way error can never leave
+   * "runs stopped while batch stays running".
    */
   cancelBatch(batchId: string, decidedBy = 'owner'): { batch: EvalBatchRow; stoppedRuns: number } {
-    const batch = this.getBatch(batchId);
-    if (batch.state !== 'running') {
-      return { batch, stoppedRuns: 0 };
-    }
-
-    const pendingItems = this.core.storage.db.prepare(`
-      SELECT * FROM eval_batch_items
-      WHERE batch_id = ? AND grade_state = 'pending'
-    `).all(batch.id) as unknown as EvalBatchItemRow[];
-
-    let stoppedRuns = 0;
-    for (const item of pendingItems) {
-      const run = this.core.getRun(item.run_id);
-      if (['queued', 'starting', 'running', 'waiting_approval'].includes(run.state)) {
-        this.core.stopRun(run.id);
-        stoppedRuns += 1;
-      }
+    const existing = this.getBatch(batchId);
+    if (existing.state !== 'running') {
+      return { batch: existing, stoppedRuns: 0 };
     }
 
     const ts = this.now();
-    this.core.storage.transaction(() => {
+    const { stoppedRuns, runIdsToAbort } = this.core.storage.transaction(() => {
+      const transitioned = this.core.storage.db.prepare(`
+        UPDATE eval_batches
+        SET state = 'cancelled', completed_at = ?
+        WHERE id = ? AND state = 'running'
+      `).run(ts, existing.id);
+      if (Number(transitioned.changes) !== 1) {
+        return { stoppedRuns: 0, runIdsToAbort: [] as string[] };
+      }
+
+      const pendingItems = this.core.storage.db.prepare(`
+        SELECT * FROM eval_batch_items
+        WHERE batch_id = ? AND grade_state = 'pending'
+      `).all(existing.id) as unknown as EvalBatchItemRow[];
+
+      let count = 0;
+      const toAbort: string[] = [];
       for (const item of pendingItems) {
+        if (this.core.cancelRunInTx(item.run_id, ts, `owner:cancel_batch:${decidedBy}`)) {
+          count += 1;
+          toAbort.push(item.run_id);
+        }
         this.core.storage.db.prepare(`
           UPDATE eval_batch_items
           SET grade_state = 'error', passed_checks = 0, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
@@ -519,29 +591,30 @@ export class EvalBenchService {
           item.id,
         );
       }
-      const res = this.core.storage.db.prepare(`
-        UPDATE eval_batches
-        SET state = 'cancelled', completed_at = ?
-        WHERE id = ? AND state = 'running'
-      `).run(ts, batch.id);
-      if (Number(res.changes) === 1) {
-        this.core.events.emit({
-          type: 'eval.batch_cancelled',
-          projectId: batch.project_id,
-          payload: { batchId: batch.id, suiteId: batch.suite_id, stoppedRuns, decidedBy },
-        });
-      }
+
+      this.core.events.emit({
+        type: 'eval.batch_cancelled',
+        projectId: existing.project_id,
+        payload: { batchId: existing.id, suiteId: existing.suite_id, stoppedRuns: count, decidedBy },
+      });
+
+      return { stoppedRuns: count, runIdsToAbort: toAbort };
     });
+
+    if (runIdsToAbort.length > 0) {
+      this.core.abortActiveRunHandles(runIdsToAbort);
+    }
 
     return { batch: this.getBatch(batchId), stoppedRuns };
   }
 
   /**
    * Deterministically grades newly finished runs in `batchId` using host-executed checks only
-   * (`client-executed`), protected by two-phase atomic SQLite claim (`grading_claimed_at`) +
-   * final CAS (`WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?`) so
-   * concurrent `getBatchReport()` / multi-tab polling NEVER executes a `command` check twice
-   * or overwrites an already-graded item.
+   * (`client-executed`), protected by:
+   * - Phase 1 atomic SQLite claim (`grading_claimed_at`)
+   * - Periodic + per-check heartbeat lease renewal (`WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?`)
+   *   so multi-check / long-running suites never lose their lease while alive, yet dead workers recover within `gradingLeaseMs`
+   * - Phase 2 final CAS write using the latest renewed claim token, plus AbortSignal cancellation if the batch is cancelled mid-command.
    */
   async gradeBatch(batchId: string): Promise<{ gradedNow: number; pendingRemaining: number }> {
     const batch = this.getBatch(batchId);
@@ -564,41 +637,74 @@ export class EvalBenchService {
       }
 
       // Phase 1: Atomic SQLite claim before doing any git/command work
-      const claimTs = this.now();
-      const staleBefore = claimTs - GRADING_CLAIM_LEASE_MS;
+      const initialClaimTs = this.now();
+      const staleBefore = initialClaimTs - this.gradingLeaseMs;
       const claimed = this.core.storage.db.prepare(`
         UPDATE eval_batch_items
         SET grading_claimed_at = ?
         WHERE id = ? AND grade_state = 'pending'
           AND (grading_claimed_at IS NULL OR grading_claimed_at <= ?)
-      `).run(claimTs, item.id, staleBefore);
+      `).run(initialClaimTs, item.id, staleBefore);
       if (Number(claimed.changes) !== 1) {
         continue; // Already claimed or graded by another caller
       }
+
+      let currentClaimTs = initialClaimTs;
+      let leaseLost = false;
+      const leaseAbort = new AbortController();
+      const renewLease = (): boolean => {
+        if (leaseLost) return false;
+        const nextTs = Math.max(this.now(), currentClaimTs + 1);
+        const res = this.core.storage.db.prepare(`
+          UPDATE eval_batch_items
+          SET grading_claimed_at = ?
+          WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
+        `).run(nextTs, item.id, currentClaimTs);
+        if (Number(res.changes) !== 1) {
+          leaseLost = true;
+          leaseAbort.abort(new Error('Grading claim lease lost or batch cancelled'));
+          return false;
+        }
+        currentClaimTs = nextTs;
+        return true;
+      };
+
+      const heartbeat = setInterval(() => {
+        try {
+          renewLease();
+        } catch {
+          // Final CAS or next check will observe exact DB state
+        }
+      }, this.gradingHeartbeatMs);
+      heartbeat.unref();
 
       try {
         const evalCase = this.core.storage.db
           .prepare('SELECT * FROM eval_cases WHERE id = ?')
           .get(item.case_id) as unknown as EvalCaseRow;
         const checks = JSON.parse(evalCase.checks_json) as EvalCheckSpec[];
+        const casePaths = JSON.parse(evalCase.paths_json) as string[];
 
         if (run.state !== 'succeeded' || !run.result_tree_sha) {
-          const ts = this.now();
-          const fin = this.core.storage.db.prepare(`
-            UPDATE eval_batch_items
-            SET grade_state = 'error', passed_checks = 0, total_checks = ?, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
-            WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
-          `).run(
-            checks.length,
-            JSON.stringify({
-              error: run.error ?? `Run ended in state '${run.state}' without a tree snapshot`,
-              checks: [],
-            }),
-            ts,
-            item.id,
-            claimTs,
-          );
-          if (Number(fin.changes) === 1) gradedNow += 1;
+          clearInterval(heartbeat);
+          if (!leaseLost) {
+            const ts = this.now();
+            const fin = this.core.storage.db.prepare(`
+              UPDATE eval_batch_items
+              SET grade_state = 'error', passed_checks = 0, total_checks = ?, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
+              WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
+            `).run(
+              checks.length,
+              JSON.stringify({
+                error: run.error ?? `Run ended in state '${run.state}' without a tree snapshot`,
+                checks: [],
+              }),
+              ts,
+              item.id,
+              currentClaimTs,
+            );
+            if (Number(fin.changes) === 1) gradedNow += 1;
+          }
           continue;
         }
 
@@ -607,6 +713,7 @@ export class EvalBenchService {
         const results: EvalCheckResult[] = [];
 
         for (const check of checks) {
+          if (leaseLost) break;
           if (check.kind === 'file_changed') {
             const target = normalizeRelPath(check.path);
             const passed = changedSet.has(target);
@@ -646,66 +753,111 @@ export class EvalBenchService {
               detail: passed ? 'Zero .gitignore files touched' : `Ignored files touched: ${diff.ignoredTouched.join(', ')}`,
               evidenceSource: 'client-executed',
             });
-          } else if (check.kind === 'command') {
-            try {
-              const cmdRes = await this.core.ledger.withEphemeralTreeCheckout(
-                project.workspace_root,
-                run.run_base,
-                run.result_tree_sha,
-                async (dir) => {
-                  if (check.prepare) {
-                    const prep = await runIsolatedGraderCommand(
-                      dir,
-                      check.prepare.command,
-                      check.prepare.args ?? [],
-                      check.prepare.timeoutMs ?? 300_000,
-                    );
-                    if (prep.exitCode !== 0) {
-                      return {
-                        exitCode: prep.exitCode,
-                        output: `[prepare failed exit=${prep.exitCode}] ${prep.output}`,
-                      };
-                    }
-                  }
-                  return runIsolatedGraderCommand(dir, check.command, check.args ?? [], check.timeoutMs ?? 60_000);
-                },
-                { linkDirs: check.linkDirs },
-              );
-              const passed = cmdRes.exitCode === 0;
+          } else if (check.kind === 'paths_within_scope') {
+            const allowed = check.paths && check.paths.length > 0 ? check.paths : casePaths;
+            if (allowed.length === 0) {
               results.push({
-                kind: 'command',
-                passed,
-                detail: `exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 240)}` : ''}`,
+                kind: 'paths_within_scope',
+                passed: false,
+                detail: 'No scope paths configured for paths_within_scope (fail-closed)',
                 evidenceSource: 'client-executed',
               });
-            } catch (err) {
+            } else {
+              const drifted = diff.changedFiles.filter((f) => !isPathWithinScope(f, allowed));
+              const passed = drifted.length === 0;
               results.push({
-                kind: 'command',
-                passed: false,
-                detail: err instanceof Error ? err.message : String(err),
+                kind: 'paths_within_scope',
+                passed,
+                detail: passed
+                  ? `All ${diff.changedFiles.length} changed file(s) within scope (${allowed.join(', ')})`
+                  : `Out-of-scope file(s): ${drifted.join(', ')} (allowed: ${allowed.join(', ')})`,
                 evidenceSource: 'client-executed',
               });
             }
+          } else if (check.kind === 'command') {
+            if (check.linkDirs && check.linkDirs.length > 0 && check.prepare) {
+              results.push({
+                kind: 'command',
+                passed: false,
+                detail: 'Invalid check: linkDirs and prepare cannot be combined (prepare could mutate source-repo junctions)',
+                evidenceSource: 'client-executed',
+              });
+            } else {
+              try {
+                const cmdRes = await this.core.ledger.withEphemeralTreeCheckout(
+                  project.workspace_root,
+                  run.run_base,
+                  run.result_tree_sha,
+                  async (dir) => {
+                    if (check.prepare) {
+                      const prep = await runIsolatedGraderCommand(
+                        dir,
+                        check.prepare.command,
+                        check.prepare.args ?? [],
+                        check.prepare.timeoutMs ?? 300_000,
+                        leaseAbort.signal,
+                      );
+                      if (prep.exitCode !== 0) {
+                        return {
+                          exitCode: prep.exitCode,
+                          output: `[prepare failed exit=${prep.exitCode}] ${prep.output}`,
+                        };
+                      }
+                    }
+                    return runIsolatedGraderCommand(
+                      dir,
+                      check.command,
+                      check.args ?? [],
+                      check.timeoutMs ?? 60_000,
+                      leaseAbort.signal,
+                    );
+                  },
+                  { linkDirs: check.linkDirs },
+                );
+                const passed = cmdRes.exitCode === 0;
+                results.push({
+                  kind: 'command',
+                  passed,
+                  detail: `exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 240)}` : ''}`,
+                  evidenceSource: 'client-executed',
+                });
+              } catch (err) {
+                results.push({
+                  kind: 'command',
+                  passed: false,
+                  detail: err instanceof Error ? err.message : String(err),
+                  evidenceSource: 'client-executed',
+                });
+              }
+            }
           }
+          // Renew lease after every completed check regardless of total suite length
+          if (!renewLease()) break;
         }
+
+        clearInterval(heartbeat);
+        if (leaseLost) continue;
 
         const passedChecks = results.filter((r) => r.passed).length;
         const gradeState: EvalGradeState = passedChecks === checks.length ? 'passed' : 'failed';
         const ts = this.now();
-        // Phase 2: Final CAS write
+        // Phase 2: Final CAS write fenced by the latest renewed claim token
         const fin = this.core.storage.db.prepare(`
           UPDATE eval_batch_items
           SET grade_state = ?, passed_checks = ?, total_checks = ?, grade_json = ?, graded_at = ?, grading_claimed_at = NULL
           WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
-        `).run(gradeState, passedChecks, checks.length, JSON.stringify({ checks: results }), ts, item.id, claimTs);
+        `).run(gradeState, passedChecks, checks.length, JSON.stringify({ checks: results }), ts, item.id, currentClaimTs);
         if (Number(fin.changes) === 1) gradedNow += 1;
       } catch (err) {
+        clearInterval(heartbeat);
         // Release claim cleanly on unexpected failure so item is not stuck for the lease window
         this.core.storage.db.prepare(`
           UPDATE eval_batch_items SET grading_claimed_at = NULL
           WHERE id = ? AND grade_state = 'pending' AND grading_claimed_at = ?
-        `).run(item.id, claimTs);
+        `).run(item.id, currentClaimTs);
         throw err;
+      } finally {
+        clearInterval(heartbeat);
       }
     }
 
