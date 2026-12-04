@@ -95,42 +95,97 @@ export class DaemonClient {
   }
 }
 
+export type DaemonDetectionResult =
+  | { status: 'ready'; client: DaemonClient }
+  | {
+      status: 'unready';
+      state: DaemonState;
+      reason: string;
+    }
+  | {
+      status: 'not_running';
+      reason: 'no_state' | 'pid_dead' | 'untrusted_origin' | 'instance_mismatch';
+      state?: DaemonState;
+    };
+
 /**
- * Verifies whether a live, identity-matched AgentOS daemon is serving `dataDir` on loopback.
- * Fails closed (returns null) if:
- * - state or token file is missing
- * - PID is dead
- * - origin is not a strict loopback http:// URL (never sends daemon.token off-box)
- * - /api/v1/health fails or returns a mismatched instanceId (protects against port reuse)
+ * Tri-state daemon probe for CLI auto-proxy:
+ * - `ready`: PID alive, strict loopback origin, and `/api/v1/health` verified `instanceId === state.instanceId`.
+ * - `unready`: PID alive with a trusted loopback origin, but `/api/v1/health` timed out, refused connection,
+ *   returned non-200, or `daemon.token` is missing — CLI should surface "daemon starting / not ready" instead
+ *   of silently falling back to local SQLite and colliding with the exclusive lock.
+ * - `not_running`: No state file, dead PID, untrusted non-loopback origin (never sends token), or mismatched
+ *   `instanceId` (port reuse guard; never sends token).
  */
-export async function detectVerifiedDaemon(
+export async function detectDaemonProxyState(
   dataDir: string,
   options: { healthTimeoutMs?: number } = {},
-): Promise<DaemonClient | null> {
+): Promise<DaemonDetectionResult> {
   const manager = new DaemonManager({ dataDir });
   const state = manager.readState();
-  const token = manager.readToken();
-  if (!state || !token) return null;
-  if (!isPidAlive(state.pid)) return null;
-  if (!isTrustedLoopbackOrigin(state.origin)) return null;
+  if (!state) return { status: 'not_running', reason: 'no_state' };
+  if (!isPidAlive(state.pid)) return { status: 'not_running', reason: 'pid_dead', state };
+  if (!isTrustedLoopbackOrigin(state.origin)) {
+    return { status: 'not_running', reason: 'untrusted_origin', state };
+  }
 
+  const token = manager.readToken();
+  if (!token) {
+    return { status: 'unready', state, reason: 'daemon.token missing or unreadable while daemon PID is alive' };
+  }
+
+  const timeoutMs = options.healthTimeoutMs ?? 1500;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.healthTimeoutMs ?? 1500);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref();
   try {
     const res = await fetch(`${state.origin}/api/v1/health`, {
       method: 'GET',
       signal: controller.signal,
     });
-    if (!res.ok) return null;
-    const health = (await res.json()) as { ok?: boolean; instanceId?: string };
-    if (health?.ok !== true || health.instanceId !== state.instanceId) {
-      return null;
+    if (!res.ok) {
+      return isPidAlive(state.pid)
+        ? { status: 'unready', state, reason: `health endpoint returned HTTP ${res.status}` }
+        : { status: 'not_running', reason: 'pid_dead', state };
     }
-    return new DaemonClient(state, token);
-  } catch {
-    return null;
+    let health: { ok?: boolean; instanceId?: string } | null = null;
+    try {
+      health = (await res.json()) as { ok?: boolean; instanceId?: string };
+    } catch {
+      return isPidAlive(state.pid)
+        ? { status: 'unready', state, reason: 'health endpoint returned invalid JSON' }
+        : { status: 'not_running', reason: 'pid_dead', state };
+    }
+    if (health?.ok === true && typeof health.instanceId === 'string' && health.instanceId !== state.instanceId) {
+      return { status: 'not_running', reason: 'instance_mismatch', state };
+    }
+    if (health?.ok !== true || health.instanceId !== state.instanceId) {
+      return isPidAlive(state.pid)
+        ? { status: 'unready', state, reason: 'health payload incomplete or not ok' }
+        : { status: 'not_running', reason: 'pid_dead', state };
+    }
+    return { status: 'ready', client: new DaemonClient(state, token) };
+  } catch (err) {
+    if (!isPidAlive(state.pid)) {
+      return { status: 'not_running', reason: 'pid_dead', state };
+    }
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const detail = isAbort
+      ? `health probe timed out after ${timeoutMs}ms`
+      : (err instanceof Error ? err.message : String(err));
+    return { status: 'unready', state, reason: detail };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Convenience wrapper returning `DaemonClient` only when the daemon is verified `ready`.
+ */
+export async function detectVerifiedDaemon(
+  dataDir: string,
+  options: { healthTimeoutMs?: number } = {},
+): Promise<DaemonClient | null> {
+  const res = await detectDaemonProxyState(dataDir, options);
+  return res.status === 'ready' ? res.client : null;
 }

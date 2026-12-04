@@ -17,7 +17,7 @@ import { FakeDeterministicAdapter } from '../runtime/fake-adapter.js';
 import { RotatingFileLogger } from '../runtime/log-rotator.js';
 import { ProposalAdapter } from '../runtime/proposal-adapter.js';
 import { openStorage } from '../storage/database.js';
-import { detectVerifiedDaemon } from './daemon-client.js';
+import { detectDaemonProxyState } from './daemon-client.js';
 import { dispatchViaDaemon, parseWorktreeConfigPatch } from './daemon-proxy.js';
 
 function createDefaultRegistry(): RuntimeAdapterRegistry {
@@ -299,18 +299,22 @@ async function main(): Promise<void> {
     throw new Error(`Unknown daemon subcommand: ${sub}`);
   }
 
-  // Auto-proxy business commands to a verified running daemon BEFORE opening SQLite
+  // Auto-proxy business commands to a verified running daemon BEFORE opening SQLite (tri-state: ready / unready / not_running)
   if (cmd !== 'serve') {
     if (values.local && values['require-daemon']) {
       throw new Error('Cannot combine --local and --require-daemon');
     }
     if (!values.local) {
-      const daemonClient = await detectVerifiedDaemon(dataDir);
-      if (daemonClient) {
-        const handled = await dispatchViaDaemon(daemonClient, positionals, values);
+      const detection = await detectDaemonProxyState(dataDir);
+      if (detection.status === 'ready') {
+        const handled = await dispatchViaDaemon(detection.client, positionals, values);
         if (handled) return;
+      } else if (detection.status === 'unready') {
+        throw new Error(
+          `AgentOS daemon (pid=${detection.state.pid}, origin=${detection.state.origin}) is running but not ready (${detection.reason}). Wait a moment and retry, inspect "daemon status" / "daemon logs", or pass --local to force direct SQLite access.`,
+        );
       } else if (values['require-daemon']) {
-        throw new Error(`No verified healthy AgentOS daemon is running for ${dataDir}. Run "daemon start" first or omit --require-daemon.`);
+        throw new Error(`No verified healthy AgentOS daemon is running for ${dataDir} (${detection.reason}). Run "daemon start" first or omit --require-daemon.`);
       }
     }
   }

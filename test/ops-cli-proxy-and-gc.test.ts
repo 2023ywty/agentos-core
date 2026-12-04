@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { startServer } from '../src/api/server.js';
-import { detectVerifiedDaemon, isTrustedLoopbackOrigin } from '../src/cli/daemon-client.js';
+import { detectDaemonProxyState, detectVerifiedDaemon, isTrustedLoopbackOrigin } from '../src/cli/daemon-client.js';
 import { ControlPlane } from '../src/core/control-plane.js';
 import { worktreeResourceKey } from '../src/domain/resource-key.js';
 import { currentEnvPlatform } from '../src/domain/types.js';
@@ -281,8 +281,12 @@ describe('Direction A Ops: Worktree Auto-GC, Storage Observability & CLI Auto-Pr
         appVersion: '0.1.0',
       }, 'secret-must-not-leak');
 
-      const rejected = await detectVerifiedDaemon(spoofDir);
-      assert.equal(rejected, null, 'Mismatched instanceId must fail closed');
+      const rejected = await detectDaemonProxyState(spoofDir);
+      assert.equal(rejected.status, 'not_running');
+      if (rejected.status === 'not_running') {
+        assert.equal(rejected.reason, 'instance_mismatch');
+      }
+      assert.equal(await detectVerifiedDaemon(spoofDir), null, 'Mismatched instanceId must fail closed');
       assert.equal(receivedAuthHeader, undefined, 'Token must never be sent during health probe or mismatch');
 
       // Non-loopback origin in state file must also fail closed without even fetching
@@ -300,7 +304,88 @@ describe('Direction A Ops: Worktree Auto-GC, Storage Observability & CLI Auto-Pr
         nodeVersion: process.version,
         appVersion: '0.1.0',
       }, 'secret-must-not-leak');
-      assert.equal(await detectVerifiedDaemon(spoofDir), null);
+      const untrusted = await detectDaemonProxyState(spoofDir);
+      assert.equal(untrusted.status, 'not_running');
+      if (untrusted.status === 'not_running') {
+        assert.equal(untrusted.reason, 'untrusted_origin');
+      }
+
+      // Tri-state `unready`: live PID + trusted loopback origin, but health stalls past timeout -> MUST NOT silently fall back to SQLite lock collision!
+      let stallAuthHeader: string | undefined;
+      const stalledServer = createServer((req, _res) => {
+        stallAuthHeader = req.headers.authorization;
+        // Intentionally never respond to simulate a booting/stalled daemon
+      });
+      await new Promise<void>((r) => stalledServer.listen(0, '127.0.0.1', r));
+      const stallAddr = stalledServer.address();
+      const stallPort = typeof stallAddr === 'object' && stallAddr ? stallAddr.port : 0;
+      const unreadyDir = join(root, 'unready-data');
+      const unreadyMgr = new DaemonManager({ dataDir: unreadyDir, toolsRoot: process.cwd() });
+      try {
+        unreadyMgr.writeRuntimeFiles({
+          pid: process.pid,
+          instanceId: 'booting-instance',
+          origin: `http://127.0.0.1:${stallPort}`,
+          port: stallPort,
+          startedAt: Date.now(),
+          dataDir: unreadyDir,
+          allowedRoots: [],
+          envFile: null,
+          feishuEnabled: false,
+          logFile: unreadyMgr.logFile,
+          nodeVersion: process.version,
+          appVersion: '0.1.0',
+        }, 'unready-secret-token');
+
+        const unreadyProbe = await detectDaemonProxyState(unreadyDir, { healthTimeoutMs: 150 });
+        assert.equal(unreadyProbe.status, 'unready');
+        if (unreadyProbe.status === 'unready') {
+          assert.match(unreadyProbe.reason, /timed out/i);
+        }
+        assert.equal(stallAuthHeader, undefined, 'Token must never be sent to an unready health endpoint');
+
+        // Also test CLI surfacing the explicit "running but not ready ... --local" message instead of silently falling back
+        const cliEntryUnready = resolve(process.cwd(), 'dist', 'src', 'cli', 'main.js');
+        await assert.rejects(
+          () => execFileAsync(process.execPath, [cliEntryUnready, 'status', '--data-dir', unreadyDir], {
+            timeout: 10_000,
+            windowsHide: true,
+          }),
+          /is running but not ready.*--local/i,
+        );
+        // Passing --local explicitly bypasses unready check and works locally when DB isn't locked
+        const { stdout: localOut } = await execFileAsync(process.execPath, [cliEntryUnready, 'status', '--local', '--data-dir', unreadyDir], {
+          timeout: 10_000,
+          windowsHide: true,
+        });
+        assert.equal(JSON.parse(localOut).projects.length, 0);
+      } finally {
+        stalledServer.closeAllConnections();
+        await new Promise<void>((r) => stalledServer.close(() => r()));
+      }
+
+      // Dead PID in state file -> `not_running (pid_dead)` -> safe fallback to local SQLite
+      const deadDir = join(root, 'dead-data');
+      const deadMgr = new DaemonManager({ dataDir: deadDir, toolsRoot: process.cwd() });
+      deadMgr.writeRuntimeFiles({
+        pid: 999_999_999,
+        instanceId: 'dead-instance',
+        origin: 'http://127.0.0.1:1',
+        port: 1,
+        startedAt: Date.now() - 60_000,
+        dataDir: deadDir,
+        allowedRoots: [],
+        envFile: null,
+        feishuEnabled: false,
+        logFile: deadMgr.logFile,
+        nodeVersion: process.version,
+        appVersion: '0.1.0',
+      }, 'dead-token');
+      const deadProbe = await detectDaemonProxyState(deadDir);
+      assert.equal(deadProbe.status, 'not_running');
+      if (deadProbe.status === 'not_running') {
+        assert.equal(deadProbe.reason, 'pid_dead');
+      }
 
       // 3. Start real detached background daemon holding exclusive SQLite lock
       const started = await daemon.start({

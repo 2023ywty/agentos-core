@@ -251,9 +251,11 @@ AgentOS Core 内置零依赖 Windows 常驻方案，适合 7×24 挂机跑定时
 2. 严格校验 `origin` 必须为本机回环地址（`127.0.0.1` / `localhost` / `[::1]`）、PID 存活，且 `GET /api/v1/health` 返回的 `instanceId` 与状态文件一致；
 3. 验证通过后自动携带 `Authorization: Bearer <token>` 通过本机 HTTP REST 转发，**彻底避免与常驻 Daemon 争抢 `storage-lock.sqlite`**。
 
-控制开关：
-- 默认：Daemon 存活则自动代理，未运行则无缝回退为本地直连模式；
-- `--local`：强制走本地直连 SQLite（不经过代理）；
+控制开关与三态行为：
+- **Daemon 存活且健康校验通过（`ready`）**：自动走本机回环 REST 代理；
+- **Daemon 进程存活但健康检查超时/未就绪（`unready`）**：明确提示 daemon 正在启动或未就绪，引导稍候重试、查看 `daemon status` / `daemon logs` 或显式加 `--local`，绝不悄悄回退去撞 SQLite 独占锁报错；
+- **无运行中的 Daemon（`not_running`）**：无缝回退为本地直连模式；
+- `--local`：强制走本地直连 SQLite（跳过代理与就绪检查）；
 - `--require-daemon`：给自动化脚本使用，若未检测到健康 Daemon 则立即报错退出，绝不静默回退离线模式。
 
 ---
