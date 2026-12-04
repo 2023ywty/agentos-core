@@ -1810,7 +1810,10 @@ function renderEvalDetail() {
                       const res = await api(`/api/v1/evals/batches/${encodeURIComponent(targetBatchId)}/cancel`, {
                         method: 'POST',
                       });
-                      toast(`已取消批次 ${targetBatchId.slice(0, 8)}（中止 ${res.stoppedRuns} 个 Run）`, 'ok');
+                      const summary = res.abortingRuns > 0
+                        ? `已立即中止 ${res.stoppedRuns} 个、正在中止 ${res.abortingRuns} 个运行中 Run`
+                        : `已中止 ${res.stoppedRuns} 个 Run`;
+                      toast(`已取消批次 ${targetBatchId.slice(0, 8)}（${summary}）`, 'ok');
                       await loadOverview({ quiet: true });
                       await loadSuiteDetail(suite.id, { keepBatch: true });
                     } catch (err) {

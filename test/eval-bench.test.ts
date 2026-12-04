@@ -745,15 +745,42 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
         .get(afterReport.matrix[0]!.cells[0]!.runId) as { state: string };
       assert.equal(runRow.state, 'cancelled');
 
-      // Re-cancelling an already-cancelled batch via REST is idempotent (200, stoppedRuns: 0)
+      // Re-cancelling an already-cancelled batch via REST is idempotent (200, stoppedRuns: 0, abortingRuns: 0)
       const secondCancel = await fetch(`${http.origin}/api/v1/evals/batches/${started.batch.id}/cancel`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${http.token}` },
       });
       assert.equal(secondCancel.status, 200);
-      const secondBody = (await secondCancel.json()) as { batch: { state: string }; stoppedRuns: number };
+      const secondBody = (await secondCancel.json()) as { batch: { state: string }; stoppedRuns: number; abortingRuns: number };
       assert.equal(secondBody.batch.state, 'cancelled');
       assert.equal(secondBody.stoppedRuns, 0);
+      assert.equal(secondBody.abortingRuns, 0);
+
+      // Cancelling an actively executing in-flight run separates `abortingRuns: 1` from `stoppedRuns: 0`
+      fake.setHarnessScript('h-slow', {
+        summary: 'Slow running task',
+        steps: [{ op: 'delay', ms: 5_000 }],
+      });
+      core.harnesses.create({ id: 'h-slow', adapterKind: 'fake', name: 'Slow', binOrUrl: 'fake' });
+      const { suite: slowSuite } = core.evals.createSuite({
+        projectId: project.id,
+        name: 'Slow In-Flight Cancel Bench',
+        cases: [{ title: 'Slow', description: 'Wait', checks: [{ kind: 'file_changed', path: 'math.mjs' }] }],
+      });
+      const slowStarted = await core.evals.runBatch(slowSuite.id, {
+        maxSlots: 1,
+        variants: [{ label: 'slow', harnessId: 'h-slow' }],
+      });
+      await waitFor(
+        () => core.getRun(slowStarted.runIds[0]!).state === 'running',
+        4000,
+        'slow run reached running state',
+      );
+      const cancelRunningRes = core.evals.cancelBatch(slowStarted.batch.id, 'owner');
+      assert.equal(cancelRunningRes.batch.state, 'cancelled');
+      assert.equal(cancelRunningRes.stoppedRuns, 0);
+      assert.equal(cancelRunningRes.abortingRuns, 1);
+      await core.waitForIdle(5_000);
 
       // Finding 4 (boot reconciliation): simulate an unclean restart leaving a dangling `running` batch
       // whose runs are already `cancelled` and a stale `grading_claimed_at` claim -> reconcileOnBoot cleans both!
@@ -960,6 +987,15 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       assert.equal(driftReport.matrix[0]!.cells[0]!.gradeState, 'passed', 'In-scope edit must pass paths_within_scope');
       assert.equal(driftReport.matrix[0]!.cells[1]!.gradeState, 'failed', 'Run touching math.mjs + random.txt must FAIL paths_within_scope');
       assert.ok(driftReport.matrix[0]!.cells[1]!.grade?.checks[0]?.detail.includes('random.txt'));
+
+      // Normalized paths_within_scope.paths must be persisted directly in checks_json (not discarded)
+      const normCase = core.evals.addCase(driftSuite.id, {
+        title: 'Normalized scope check',
+        description: 'Verify persisted normalized paths',
+        checks: [{ kind: 'paths_within_scope', paths: ['./src\\math.mjs', 'src/math.mjs/'] }],
+      });
+      const persistedChecks = JSON.parse(normCase.checks_json) as Array<{ kind: string; paths?: string[] }>;
+      assert.deepEqual(persistedChecks[0]?.paths, ['src/math.mjs']);
 
       // Empty paths_within_scope without case paths must fail closed with 422
       assert.throws(

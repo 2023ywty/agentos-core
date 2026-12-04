@@ -284,14 +284,15 @@ export class EvalBenchService {
   private insertCaseTx(suiteId: string, ordinal: number, input: EvalCaseInput, ts: number): EvalCaseRow {
     const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
     const scopedPaths = validateScopedPaths(input.paths ?? [], acceptanceKind === 'evidence-review');
-    const checks = input.checks ?? [];
-    for (const c of checks) {
+    const normalizedChecks: EvalCheckSpec[] = [];
+    for (const c of input.checks ?? []) {
       if ((c.kind === 'diff_contains' || c.kind === 'file_contains') && c.isRegex) {
         try {
           new RegExp(c.pattern, 'm');
         } catch {
           throw new CoreError(422, `Invalid regex pattern in eval check: ${c.pattern}`);
         }
+        normalizedChecks.push(c);
       } else if (c.kind === 'paths_within_scope') {
         const explicit = c.paths ? validateScopedPaths(c.paths, true) : [];
         if (explicit.length === 0 && scopedPaths.length === 0) {
@@ -301,6 +302,9 @@ export class EvalBenchService {
             'file_scope',
           );
         }
+        normalizedChecks.push(
+          explicit.length > 0 ? { kind: 'paths_within_scope', paths: explicit } : { kind: 'paths_within_scope' },
+        );
       } else if (c.kind === 'command') {
         if (c.linkDirs && c.linkDirs.length > 0 && c.prepare) {
           throw new CoreError(
@@ -308,6 +312,9 @@ export class EvalBenchService {
             'Eval command check cannot combine linkDirs and prepare: prepare commands could mutate source-repo directories through junctions. Use either linkDirs or prepare, not both.',
           );
         }
+        normalizedChecks.push(c);
+      } else {
+        normalizedChecks.push(c);
       }
     }
     const id = randomUUID();
@@ -324,7 +331,7 @@ export class EvalBenchService {
       (input.acceptance ?? '').trim(),
       acceptanceKind,
       JSON.stringify(scopedPaths),
-      JSON.stringify(checks),
+      JSON.stringify(normalizedChecks),
       ts,
     );
     return this.core.storage.db.prepare('SELECT * FROM eval_cases WHERE id = ?').get(id) as unknown as EvalCaseRow;
@@ -545,24 +552,28 @@ export class EvalBenchService {
    * Atomically cancels a running Eval Batch inside a single SQLite transaction first
    * (transitioning `eval_batches.state = 'cancelled'`, marking pending items `'error'`, cancelling
    * queued/parked runs, rejecting pending approvals, and releasing suspended locks), and only
-   * then signals active in-memory abort handles post-commit so a mid-way error can never leave
-   * "runs stopped while batch stays running".
+   * then signals active in-memory abort handles & emits `eval.batch_cancelled` post-commit.
+   * Distinguishes `stoppedRuns` (already cancelled in DB) from `abortingRuns` (in-flight runs
+   * signalled to abort asynchronously).
    */
-  cancelBatch(batchId: string, decidedBy = 'owner'): { batch: EvalBatchRow; stoppedRuns: number } {
+  cancelBatch(
+    batchId: string,
+    decidedBy = 'owner',
+  ): { batch: EvalBatchRow; stoppedRuns: number; abortingRuns: number } {
     const existing = this.getBatch(batchId);
     if (existing.state !== 'running') {
-      return { batch: existing, stoppedRuns: 0 };
+      return { batch: existing, stoppedRuns: 0, abortingRuns: 0 };
     }
 
     const ts = this.now();
-    const { stoppedRuns, runIdsToAbort } = this.core.storage.transaction(() => {
+    const { cancelled, stoppedRuns, abortingRuns, runIdsToAbort } = this.core.storage.transaction(() => {
       const transitioned = this.core.storage.db.prepare(`
         UPDATE eval_batches
         SET state = 'cancelled', completed_at = ?
         WHERE id = ? AND state = 'running'
       `).run(ts, existing.id);
       if (Number(transitioned.changes) !== 1) {
-        return { stoppedRuns: 0, runIdsToAbort: [] as string[] };
+        return { cancelled: false, stoppedRuns: 0, abortingRuns: 0, runIdsToAbort: [] as string[] };
       }
 
       const pendingItems = this.core.storage.db.prepare(`
@@ -570,11 +581,15 @@ export class EvalBenchService {
         WHERE batch_id = ? AND grade_state = 'pending'
       `).all(existing.id) as unknown as EvalBatchItemRow[];
 
-      let count = 0;
+      let stopped = 0;
+      let aborting = 0;
       const toAbort: string[] = [];
       for (const item of pendingItems) {
-        if (this.core.cancelRunInTx(item.run_id, ts, `owner:cancel_batch:${decidedBy}`)) {
-          count += 1;
+        const outcome = this.core.cancelRunInTx(item.run_id, ts, `owner:cancel_batch:${decidedBy}`);
+        if (outcome === 'cancelled') {
+          stopped += 1;
+        } else if (outcome === 'aborting') {
+          aborting += 1;
           toAbort.push(item.run_id);
         }
         this.core.storage.db.prepare(`
@@ -588,20 +603,21 @@ export class EvalBenchService {
         );
       }
 
+      return { cancelled: true, stoppedRuns: stopped, abortingRuns: aborting, runIdsToAbort: toAbort };
+    });
+
+    if (cancelled) {
+      if (runIdsToAbort.length > 0) {
+        this.core.abortActiveRunHandles(runIdsToAbort);
+      }
       this.core.events.emit({
         type: 'eval.batch_cancelled',
         projectId: existing.project_id,
-        payload: { batchId: existing.id, suiteId: existing.suite_id, stoppedRuns: count, decidedBy },
+        payload: { batchId: existing.id, suiteId: existing.suite_id, stoppedRuns, abortingRuns, decidedBy },
       });
-
-      return { stoppedRuns: count, runIdsToAbort: toAbort };
-    });
-
-    if (runIdsToAbort.length > 0) {
-      this.core.abortActiveRunHandles(runIdsToAbort);
     }
 
-    return { batch: this.getBatch(batchId), stoppedRuns };
+    return { batch: this.getBatch(batchId), stoppedRuns, abortingRuns };
   }
 
   /**

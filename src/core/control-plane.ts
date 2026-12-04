@@ -1255,13 +1255,15 @@ export class ControlPlane {
   }
 
   /**
-   * Cancels a run inside an active SQLite transaction (caller must hold `storage.transaction`),
-   * returning true if the run was non-terminal and cancelled or flagged for post-commit abort.
+   * Cancels a run inside an active SQLite transaction (caller must hold `storage.transaction`):
+   * - `'cancelled'`: immediately transitioned to `cancelled` in DB (queued or parked without active exec)
+   * - `'aborting'`: flagged `stop_requested = 1` and awaiting post-commit `abortActiveRunHandles`
+   * - `'none'`: already terminal
    */
-  cancelRunInTx(runId: string, ts: number, decidedBy = 'owner:stop'): boolean {
+  cancelRunInTx(runId: string, ts: number, decidedBy = 'owner:stop'): 'none' | 'cancelled' | 'aborting' {
     const run = this.getRun(runId);
     if (!['queued', 'starting', 'running', 'waiting_approval'].includes(run.state)) {
-      return false;
+      return 'none';
     }
     const hasActiveExec = this.executions.has(runId);
     this.storage.db.prepare('UPDATE task_runs SET stop_requested = 1 WHERE id = ?').run(runId);
@@ -1276,8 +1278,9 @@ export class ControlPlane {
       ).run(ts, runId);
       this.storage.db.prepare("UPDATE tasks SET state = 'cancelled', version = version + 1 WHERE id = ?").run(run.task_id);
       this.locks.releaseAllForRun(runId);
+      return 'cancelled';
     }
-    return true;
+    return 'aborting';
   }
 
   /**
