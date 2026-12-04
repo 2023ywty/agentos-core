@@ -61,6 +61,7 @@ const Schemas = {
     versionId: z.string().trim().min(1).max(128),
     env: z.enum(ENV_PLATFORMS),
     fsDelegate: z.boolean(),
+    directDiskWriteBypass: z.boolean().optional(),
     terminalDelegate: z.boolean(),
     sessionLoad: z.boolean(),
     sessionResume: z.boolean(),

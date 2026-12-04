@@ -47,7 +47,13 @@ const HARNESS_PRESETS = [
     binOrUrl: '.tools/node_modules/.bin/dsh.cmd',
     args: ['acp'],
     envRefs: ['DEEPSEEK_API_KEY'],
-    policy: { model: 'deepseek-flash', autoApproveInWorktree: true, externalEffectDefault: 'ask', checkpointEveryToolCalls: 3 },
+    policy: {
+      model: 'deepseek-flash',
+      autoApproveInWorktree: true,
+      allowDirectDiskWrite: true,
+      externalEffectDefault: 'ask',
+      checkpointEveryToolCalls: 3,
+    },
   },
   {
     label: 'Tencent CodeBuddy (hy4flash-free)',
@@ -162,9 +168,42 @@ function formatDuration(ms) {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
-function formatTokens(inTok, outTok) {
-  if (inTok === null && outTok === null) return '—';
-  return `${inTok ?? 0} in / ${outTok ?? 0} out`;
+function evaluateTokenComparison(runs) {
+  const sources = [...new Set(runs.map((r) => r.token_source).filter((s) => Boolean(s)))];
+  if (sources.length === 1 && sources[0] !== 'mixed') {
+    return { comparable: true, source: sources[0], sources };
+  }
+  return { comparable: false, source: null, sources };
+}
+
+function formatRunTokens(run) {
+  if (run.token_in === null && run.token_out === null) return '—';
+  if (run.token_source === 'context-delta') {
+    return `${run.token_in ?? 0} ctx-Δ`;
+  }
+  return `${run.token_in ?? 0} in / ${run.token_out ?? 0} out`;
+}
+
+function tokenSourceBadge(source) {
+  if (!source) return null;
+  if (source === 'provider-usage') {
+    return el('span', { class: 'badge badge-ok mono', text: 'provider-usage' });
+  }
+  if (source === 'context-delta') {
+    return el('span', { class: 'badge badge-warn mono', text: 'context-delta (窗口增量)' });
+  }
+  return el('span', { class: 'badge badge-danger mono', text: 'mixed (混合口径)' });
+}
+
+function writeEnforcementBadge(mode) {
+  if (!mode) return null;
+  if (mode === 'client-fenced') {
+    return el('span', { class: 'badge badge-ok', text: 'client-fenced · 宿主写围栏' });
+  }
+  if (mode === 'readonly-proposal') {
+    return el('span', { class: 'badge badge-info', text: 'readonly-proposal · 审批前零写盘' });
+  }
+  return el('span', { class: 'badge badge-danger', text: 'worktree-only-unverified · 绕过写围栏' });
 }
 
 function formatCountdown(expiresAt) {
@@ -238,9 +277,10 @@ function toast(message, tone = 'default') {
   const cls = tone === 'ok' ? 'toast toast-ok' : tone === 'danger' ? 'toast toast-danger' : 'toast';
   const item = el('div', { class: cls, text: message });
   stack.appendChild(item);
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     item.remove();
   }, 4200);
+  if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref();
 }
 
 function openModal(title, contentNode) {
@@ -763,22 +803,23 @@ function renderTaskDetail() {
       const groupRuns = runs
         .filter((r) => r.experiment_group_id === group.id)
         .sort((a, b) => a.attempt_no - b.attempt_no);
+      const tokenCmp = evaluateTokenComparison(groupRuns);
 
-      const table = el('table', { class: 'data-table' }, [
+      const table = el('table', { class: 'data-table', dataset: { experimentGroup: group.id } }, [
         el('thead', {}, [
           el('tr', {}, [
             el('th', { text: '变体' }),
             el('th', { text: 'Harness' }),
             el('th', { text: '状态' }),
             el('th', { text: '耗时' }),
-            el('th', { text: 'Tokens' }),
+            el('th', { text: tokenCmp.comparable ? `Tokens (${tokenCmp.source})` : 'Tokens (跨口径不可比)' }),
             el('th', { text: 'Tree SHA' }),
             el('th', { text: '操作' }),
           ]),
         ]),
         el('tbody', {}, groupRuns.map((r) => {
           const isWinner = group.winning_run_id === r.id;
-          return el('tr', {}, [
+          return el('tr', { dataset: { runId: r.id } }, [
             el('td', { class: 'mono' }, [
               el('span', { text: `#${r.attempt_no}` }),
               isWinner ? el('span', { class: 'badge badge-ok', text: '胜出' }) : null,
@@ -786,10 +827,18 @@ function renderTaskDetail() {
             el('td', {}, [
               el('div', { class: 'mono', text: `${r.harness_id}@v${r.harness_version}` }),
               el('div', { class: 'text-sm muted mono', text: r.harness_bin_version }),
+              r.write_enforcement === 'worktree-only-unverified'
+                ? el('span', { class: 'badge badge-danger', text: '绕过写围栏' })
+                : null,
             ]),
             el('td', {}, [stateBadge(r.state)]),
             el('td', { class: 'mono', text: formatDuration(r.duration_ms) }),
-            el('td', { class: 'mono', text: formatTokens(r.token_in, r.token_out) }),
+            el('td', { class: 'mono', dataset: { col: 'tokens' } }, [
+              el('div', { text: tokenCmp.comparable ? formatRunTokens(r) : '—' }),
+              !tokenCmp.comparable && r.token_source
+                ? el('div', { class: 'text-sm muted', text: `口径: ${r.token_source}` })
+                : null,
+            ]),
             el('td', { class: 'mono', text: shortSha(r.result_tree_sha) }),
             el('td', {}, [
               el('div', { class: 'row' }, [
@@ -821,6 +870,9 @@ function renderTaskDetail() {
           group.winning_run_id
             ? el('span', { class: 'badge badge-ok', text: `已决出胜出 Run ${group.winning_run_id.slice(0, 8)}` })
             : el('span', { class: 'badge badge-neutral', text: '待择优' }),
+          !tokenCmp.comparable && tokenCmp.sources.length > 0
+            ? el('span', { class: 'badge badge-warn', text: `Token 口径不同 (${tokenCmp.sources.join(' vs ')})，对决列已置为 —` })
+            : null,
         ]),
         el('div', { class: 'table-wrap' }, [table]),
       ]));
@@ -850,7 +902,9 @@ function renderTaskDetail() {
       el('span', { class: 'mono', text: `Run: ${activeRun.id.slice(0, 8)}` }),
       el('span', { class: 'mono', text: `Harness: ${activeRun.harness_id}@v${activeRun.harness_version} (${activeRun.harness_bin_version})` }),
       el('span', { class: 'mono', text: `耗时: ${formatDuration(activeRun.duration_ms)}` }),
-      el('span', { class: 'mono', text: `Tokens: ${formatTokens(activeRun.token_in, activeRun.token_out)}` }),
+      el('span', { class: 'mono', text: `Tokens: ${formatRunTokens(activeRun)}` }),
+      tokenSourceBadge(activeRun.token_source),
+      writeEnforcementBadge(activeRun.write_enforcement),
       activeRun.fork_from_tree
         ? el('span', { class: 'badge badge-info', text: `分叉自 tree ${shortSha(activeRun.fork_from_tree)}` })
         : null,
@@ -957,6 +1011,14 @@ function renderDiffSection(run) {
     ]) : null,
   ]);
   sec.appendChild(headerRow);
+
+  const enforcement = diffData?.writeEnforcement ?? run.write_enforcement;
+  if (enforcement === 'worktree-only-unverified') {
+    sec.appendChild(el('div', { class: 'banner banner-warn', role: 'alert', dataset: { alert: 'write-bypass' } }, [
+      el('strong', { text: '提示：该 Harness 绕过客户端写围栏（direct_disk_write_bypass=1 / 仅 Worktree 隔离）' }),
+      el('p', { text: '文件写盘未经单步客户端权限拦截，请勿假设单步修改曾经过审批，务必直接审阅下方最终树快照 Diff。' }),
+    ]));
+  }
 
   if (diffData && diffData.ignoredTouched && diffData.ignoredTouched.length > 0) {
     sec.appendChild(el('div', { class: 'banner banner-danger', role: 'alert' }, [
@@ -1260,6 +1322,13 @@ function renderHarnessesView() {
     ? el('span', { class: 'badge badge-ok mono', text: '1' })
     : el('span', { class: 'badge badge-neutral mono', text: '0' });
 
+  const bypassBadge = (c) => {
+    if (!c.measured) return el('span', { class: 'badge badge-warn mono', text: '1 (fail-closed)' });
+    return c.directDiskWriteBypass
+      ? el('span', { class: 'badge badge-danger mono', text: '1 (绕过)' })
+      : el('span', { class: 'badge badge-ok mono', text: '0 (无绕过)' });
+  };
+
   capWrap.appendChild(el('table', { class: 'data-table' }, [
     el('thead', {}, [
       el('tr', {}, [
@@ -1268,6 +1337,7 @@ function renderHarnessesView() {
         el('th', { text: '平台 env' }),
         el('th', { text: '状态' }),
         el('th', { text: 'fs_delegate' }),
+        el('th', { text: 'direct_disk_write_bypass' }),
         el('th', { text: 'terminal_delegate' }),
         el('th', { text: 'session_load' }),
         el('th', { text: 'session_resume' }),
@@ -1283,10 +1353,11 @@ function renderHarnessesView() {
           ? el('span', { class: 'badge badge-ok', text: 'measured' })
           : el('span', { class: 'badge badge-warn', text: 'unmeasured (fail-closed)' }),
       ]),
-      el('td', {}, [c.measured ? boolBadge(c.fsDelegate) : el('span', { class: 'muted', text: 'false' })]),
-      el('td', {}, [c.measured ? boolBadge(c.terminalDelegate) : el('span', { class: 'muted', text: 'false' })]),
-      el('td', {}, [c.measured ? boolBadge(c.sessionLoad) : el('span', { class: 'muted', text: 'false' })]),
-      el('td', {}, [c.measured ? boolBadge(c.sessionResume) : el('span', { class: 'muted', text: 'false' })]),
+      el('td', {}, [c.measured ? boolBadge(c.fsDelegate) : el('span', { class: 'muted', text: '0' })]),
+      el('td', {}, [bypassBadge(c)]),
+      el('td', {}, [c.measured ? boolBadge(c.terminalDelegate) : el('span', { class: 'muted', text: '0' })]),
+      el('td', {}, [c.measured ? boolBadge(c.sessionLoad) : el('span', { class: 'muted', text: '0' })]),
+      el('td', {}, [c.measured ? boolBadge(c.sessionResume) : el('span', { class: 'muted', text: '0' })]),
       el('td', { class: 'mono text-sm', text: c.evidenceRef ?? '未探针实测' }),
     ]))),
   ]));
@@ -1948,6 +2019,10 @@ function openRecordCapabilityModal() {
   const envSel = el('select', {}, ['win32', 'linux', 'darwin'].map((e) => el('option', { value: e, text: e })));
   envSel.value = state.overview.info.env;
   const fsCheck = el('input', { type: 'checkbox' });
+  const bypassCheck = el('input', { type: 'checkbox', checked: true });
+  fsCheck.addEventListener('change', () => {
+    bypassCheck.checked = !fsCheck.checked;
+  });
   const termCheck = el('input', { type: 'checkbox' });
   const loadCheck = el('input', { type: 'checkbox' });
   const resumeCheck = el('input', { type: 'checkbox' });
@@ -1964,6 +2039,7 @@ function openRecordCapabilityModal() {
             versionId: verInput.value.trim(),
             env: envSel.value,
             fsDelegate: fsCheck.checked,
+            directDiskWriteBypass: bypassCheck.checked,
             terminalDelegate: termCheck.checked,
             sessionLoad: loadCheck.checked,
             sessionResume: resumeCheck.checked,
@@ -1985,6 +2061,7 @@ function openRecordCapabilityModal() {
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '二进制版本号 (versionId)' }), verInput]),
     el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'checkbox-row' }, [fsCheck, el('span', { text: 'fs_delegate（文件委托）' })]),
+      el('label', { class: 'checkbox-row' }, [bypassCheck, el('span', { text: 'direct_disk_write_bypass（绕过客户端直写）' })]),
       el('label', { class: 'checkbox-row' }, [termCheck, el('span', { text: 'terminal_delegate（终端委托）' })]),
       el('label', { class: 'checkbox-row' }, [loadCheck, el('span', { text: 'session_load（会话加载）' })]),
       el('label', { class: 'checkbox-row' }, [resumeCheck, el('span', { text: 'session_resume（会话恢复）' })]),
@@ -2404,6 +2481,7 @@ function wireEvents() {
   $('sidebar-backdrop').addEventListener('click', closeMobileSidebar);
 
   // Live approval expiry countdown ticker
+  if (state.countdownTimer) clearInterval(state.countdownTimer);
   state.countdownTimer = setInterval(() => {
     if (state.view !== 'decisions') return;
     for (const node of document.querySelectorAll('[data-expires-at]')) {
@@ -2411,10 +2489,45 @@ function wireEvents() {
       node.textContent = `剩余 ${formatCountdown(ts)}`;
     }
   }, 1000);
+  if (typeof state.countdownTimer === 'object' && typeof state.countdownTimer.unref === 'function') {
+    state.countdownTimer.unref();
+  }
+}
+
+let eventsWired = false;
+
+function resetForTest() {
+  closeWebSocket();
+  if (state.refreshDebounceTimer) {
+    clearTimeout(state.refreshDebounceTimer);
+    state.refreshDebounceTimer = null;
+  }
+  if (state.countdownTimer) {
+    clearInterval(state.countdownTimer);
+    state.countdownTimer = null;
+  }
+  eventsWired = false;
+  state.authenticated = false;
+  state.view = 'workbench';
+  state.projectFilter = '';
+  state.taskFilter = 'all';
+  state.overview = null;
+  state.selectedTaskId = null;
+  state.selectedRunId = null;
+  state.taskDetail = null;
+  state.runDiff = null;
+  state.runEvents = [];
+  state.auditEntries = [];
+  state.cursor = 0;
+  state.wsStatus = 'connecting';
+  state.wsBackoffMs = 1000;
 }
 
 async function boot() {
-  wireEvents();
+  if (!eventsWired) {
+    wireEvents();
+    eventsWired = true;
+  }
   const fragmentToken = extractHashToken();
   if (fragmentToken) {
     await loginWithToken(fragmentToken);
@@ -2432,4 +2545,20 @@ async function boot() {
   }
 }
 
-boot();
+export {
+  state,
+  boot,
+  switchView,
+  loadOverview,
+  loadTaskDetail,
+  evaluateTokenComparison,
+  formatRunTokens,
+  extractHashToken,
+  inferAcceptance,
+  closeWebSocket,
+  resetForTest,
+};
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined' && !globalThis.__AGENTOS_UI_MANUAL_BOOT__) {
+  boot();
+}

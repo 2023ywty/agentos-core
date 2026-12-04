@@ -17,7 +17,7 @@ describe('Schema v1 invariants & canonical digest', () => {
   it('enforces STRICT tables, partial unique indexes, lock CHECKs, composite experiment FK, and fail-closed capabilities', () => {
     const storage = openMemoryStorage();
     try {
-      assert.equal(assertStorageSchema(storage.db), 1);
+      assert.equal(assertStorageSchema(storage.db), 2);
       const countRow = storage.db
         .prepare("SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .get() as { cnt: number };
@@ -28,10 +28,11 @@ describe('Schema v1 invariants & canonical digest', () => {
       const proj = projects.register('/repo/demo', 'demo');
       const h1 = harnesses.create({ id: 'h1', adapterKind: 'fake', name: 'H1', binOrUrl: 'fake' });
 
-      // Capabilities fail-closed when missing, isolated by env
+      // Capabilities fail-closed when missing (directDiskWriteBypass=true!), isolated by env
       const unmeasured = harnesses.lookupCapabilities(h1.harnessId, '1.0.0', 'win32');
       assert.equal(unmeasured.measured, false);
       assert.equal(unmeasured.fsDelegate, false);
+      assert.equal(unmeasured.directDiskWriteBypass, true);
       assert.equal(unmeasured.sessionLoad, false);
 
       harnesses.recordCapabilities({
@@ -39,13 +40,17 @@ describe('Schema v1 invariants & canonical digest', () => {
         versionId: '1.0.0',
         env: 'linux',
         fsDelegate: true,
+        directDiskWriteBypass: false,
         terminalDelegate: true,
         sessionLoad: true,
         sessionResume: false,
         evidenceRef: 'probes/artifacts/linux.jsonl',
       });
-      assert.equal(harnesses.lookupCapabilities(h1.harnessId, '1.0.0', 'linux').fsDelegate, true);
+      const linuxCaps = harnesses.lookupCapabilities(h1.harnessId, '1.0.0', 'linux');
+      assert.equal(linuxCaps.fsDelegate, true);
+      assert.equal(linuxCaps.directDiskWriteBypass, false);
       assert.equal(harnesses.lookupCapabilities(h1.harnessId, '1.0.0', 'win32').measured, false);
+      assert.equal(harnesses.lookupCapabilities(h1.harnessId, '1.0.0', 'win32').directDiskWriteBypass, true);
 
       // Setup two runs & two experiment groups
       const ts = Date.now();

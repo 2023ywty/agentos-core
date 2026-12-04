@@ -310,6 +310,19 @@ export const migrations: readonly string[] = [
     updated_at INTEGER NOT NULL
   ) STRICT;
   `,
+  `
+  ALTER TABLE harness_capabilities
+    ADD COLUMN direct_disk_write_bypass INTEGER NOT NULL DEFAULT 1
+    CHECK (direct_disk_write_bypass IN (0, 1));
+
+  ALTER TABLE task_runs
+    ADD COLUMN token_source TEXT
+    CHECK (token_source IS NULL OR token_source IN ('provider-usage', 'context-delta', 'mixed'));
+
+  ALTER TABLE task_runs
+    ADD COLUMN write_enforcement TEXT
+    CHECK (write_enforcement IS NULL OR write_enforcement IN ('client-fenced', 'worktree-only-unverified', 'readonly-proposal'));
+  `,
 ];
 
 export const SCHEMA_VERSION = migrations.length;

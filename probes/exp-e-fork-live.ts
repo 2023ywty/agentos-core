@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config as loadEnv } from 'dotenv';
-import { ControlPlane } from '../src/core/control-plane.js';
+import { ControlPlane, evaluateTokenComparison } from '../src/core/control-plane.js';
 import { AcpAdapter } from '../src/runtime/acp-adapter.js';
 import { RuntimeAdapterRegistry } from '../src/runtime/adapter.js';
 import { openStorage } from '../src/storage/database.js';
@@ -56,6 +56,7 @@ async function main(): Promise<void> {
         model: 'deepseek-flash',
         timeoutMs: 90_000,
         autoApproveInWorktree: true,
+        allowDirectDiskWrite: true,
         externalEffectDefault: 'deny',
       },
     });
@@ -64,6 +65,7 @@ async function main(): Promise<void> {
       versionId: '0.2.2-rc.5',
       env: 'win32',
       fsDelegate: false,
+      directDiskWriteBypass: true,
       terminalDelegate: false,
       sessionLoad: false,
       sessionResume: true,
@@ -89,6 +91,7 @@ async function main(): Promise<void> {
       versionId: '2.189.0',
       env: 'win32',
       fsDelegate: true,
+      directDiskWriteBypass: false,
       terminalDelegate: false,
       sessionLoad: true,
       sessionResume: false,
@@ -148,6 +151,8 @@ async function main(): Promise<void> {
           durationMs: run.duration_ms,
           tokenIn: run.token_in,
           tokenOut: run.token_out,
+          tokenSource: run.token_source,
+          writeEnforcement: run.write_enforcement,
           evidenceSummary: diff.evidenceSummary,
           changedFiles: diff.changedFiles,
           diff: diff.diff,
@@ -169,11 +174,13 @@ async function main(): Promise<void> {
     // Source repo main working tree stays 100% untouched!
     assert.match(readFileSync(join(repo, 'calc.ts'), 'utf8'), /return a \+ b;/);
 
+    const tokenComparison = evaluateTokenComparison(results.map((r) => ({ token_source: r.tokenSource })));
     console.log(JSON.stringify({
       ok: true,
       experimentGroupId: exp.groupId,
       winnerRunId: winner.runId,
       appliedBranch: applied.branchName,
+      tokenComparison,
       variants: results,
     }, null, 2));
   } finally {

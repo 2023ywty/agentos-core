@@ -13,6 +13,12 @@ export type EffectClass = typeof EFFECT_CLASSES[number];
 export const EVIDENCE_SOURCES = ['client-executed', 'agent-claimed'] as const;
 export type EvidenceSource = typeof EVIDENCE_SOURCES[number];
 
+export const TOKEN_USAGE_SOURCES = ['provider-usage', 'context-delta', 'mixed'] as const;
+export type TokenUsageSource = typeof TOKEN_USAGE_SOURCES[number];
+
+export const WRITE_ENFORCEMENT_MODES = ['client-fenced', 'worktree-only-unverified', 'readonly-proposal'] as const;
+export type WriteEnforcementMode = typeof WRITE_ENFORCEMENT_MODES[number];
+
 export const APPROVAL_KINDS = ['proposal_write', 'tool_call', 'delivery_accept'] as const;
 export type ApprovalKind = typeof APPROVAL_KINDS[number];
 
@@ -95,6 +101,12 @@ export interface HarnessPolicy {
   externalEffectDefault?: 'deny' | 'ask';
   verificationCommand?: string[];
   checkpointEveryToolCalls?: number;
+  /** Explicit opt-in to run a harness with direct_disk_write_bypass=1 or fs_delegate=0 in worktree-only evidence-review mode. */
+  allowDirectDiskWrite?: boolean;
+  /** Explicit opt-in to run an unmeasured external harness (overrides fail-closed unmeasured block for evidence-review only). */
+  allowUnmeasured?: boolean;
+  /** Require host-fenced fs_delegate=1 && direct_disk_write_bypass=0 even when Agent.requireApproval is false. */
+  requireClientWriteFence?: boolean;
 }
 
 export interface HarnessRevision {
@@ -116,6 +128,7 @@ export interface MeasuredCapabilities {
   env: EnvPlatform;
   measured: boolean;
   fsDelegate: boolean;
+  directDiskWriteBypass: boolean;
   terminalDelegate: boolean;
   sessionLoad: boolean;
   sessionResume: boolean;
@@ -185,7 +198,9 @@ export interface TaskRunRow {
   duration_ms: number | null;
   token_in: number | null;
   token_out: number | null;
+  token_source: TokenUsageSource | null;
   cost_micro_usd: number | null;
+  write_enforcement: WriteEnforcementMode | null;
 }
 
 export interface TaskRunEventRow {

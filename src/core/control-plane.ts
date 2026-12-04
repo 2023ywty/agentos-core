@@ -1,20 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { extname, join } from 'node:path';
 import { canonicalDigest } from '../domain/canonical-json.js';
-import { CoreError } from '../domain/errors.js';
+import { CoreError, type DenialReason } from '../domain/errors.js';
 import { sessionResourceKey, worktreeResourceKey } from '../domain/resource-key.js';
 import {
   currentEnvPlatform,
   type AcceptanceKind,
+  type AdapterKind,
   type ApprovalRow,
   type EffectClass,
   type EvidenceSource,
   type ExperimentGroupRow,
+  type HarnessPolicy,
+  type MeasuredCapabilities,
   type RunEventKind,
   type SessionRow,
   type TaskRow,
   type TaskRunEventRow,
   type TaskRunRow,
+  type TokenUsageSource,
+  type WriteEnforcementMode,
 } from '../domain/types.js';
 import type { PermissionBridge, ProposedEdit, RuntimeAdapterRegistry, RuntimeStreamEvent } from '../runtime/adapter.js';
 import { EventLedger, SecurityAudit } from '../storage/audit.js';
@@ -79,6 +84,115 @@ export function inferAcceptanceKind(paths: string[] | undefined): AcceptanceKind
     return 'byte-review';
   }
   return 'evidence-review';
+}
+
+export type CapabilityGateResult =
+  | { allowed: true; writeEnforcement: WriteEnforcementMode }
+  | { allowed: false; denial: DenialReason; reason: string };
+
+/**
+ * Enforces `harness_capabilities` as a real fail-closed execution gate before spawning any external harness.
+ * - `byte-review` requires structurally read-only ProposalAdapter OR a measured client-fenced harness (`fs_delegate=1 && direct_disk_write_bypass=0`).
+ * - `evidence-review` with `agentRequireApproval` or `requireClientWriteFence` requires a measured client-fenced harness.
+ * - Unmeasured external harnesses are blocked fail-closed unless `policy.allowUnmeasured=true` (evidence-review only).
+ * - Measured bypassing harnesses (`fs_delegate=0` or `direct_disk_write_bypass=1`) are blocked fail-closed unless `policy.allowDirectDiskWrite=true`
+ *   (evidence-review only, explicitly tagged `write_enforcement='worktree-only-unverified'`).
+ */
+export function evaluateCapabilityGate(input: {
+  adapterKind: AdapterKind;
+  acceptanceKind: AcceptanceKind;
+  capabilities: MeasuredCapabilities;
+  harnessPolicy: HarnessPolicy;
+  agentRequireApproval: boolean;
+}): CapabilityGateResult {
+  const { adapterKind, acceptanceKind, capabilities: caps, harnessPolicy, agentRequireApproval } = input;
+  if (adapterKind === 'proposal') {
+    return { allowed: true, writeEnforcement: 'readonly-proposal' };
+  }
+  if (adapterKind === 'fake') {
+    return {
+      allowed: true,
+      writeEnforcement: acceptanceKind === 'byte-review' ? 'readonly-proposal' : 'client-fenced',
+    };
+  }
+
+  const label = `${caps.harnessId}@${caps.versionId} (${caps.env})`;
+  const clientFenced = caps.measured && caps.fsDelegate && !caps.directDiskWriteBypass;
+
+  if (acceptanceKind === 'byte-review') {
+    if (!caps.measured) {
+      return {
+        allowed: false,
+        denial: 'capability_unmeasured',
+        reason: `Capability gate blocked byte-review on unmeasured harness ${label}: run Experiment A probe or use ProposalAdapter.`,
+      };
+    }
+    if (!clientFenced) {
+      return {
+        allowed: false,
+        denial: 'capability_gate_blocked',
+        reason: `Capability gate blocked byte-review on ${label}: requires fs_delegate=1 and direct_disk_write_bypass=0 (got fs_delegate=${caps.fsDelegate ? 1 : 0}, direct_disk_write_bypass=${caps.directDiskWriteBypass ? 1 : 0}). Route to ProposalAdapter instead.`,
+      };
+    }
+    return { allowed: true, writeEnforcement: 'readonly-proposal' };
+  }
+
+  if (agentRequireApproval || harnessPolicy.requireClientWriteFence === true) {
+    if (!caps.measured) {
+      return {
+        allowed: false,
+        denial: 'capability_unmeasured',
+        reason: `Capability gate blocked fenced execution on unmeasured harness ${label}: requireApproval/requireClientWriteFence demands measured fs_delegate=1 and direct_disk_write_bypass=0.`,
+      };
+    }
+    if (!clientFenced) {
+      return {
+        allowed: false,
+        denial: 'capability_gate_blocked',
+        reason: `Capability gate blocked fenced execution on ${label}: direct disk writes bypass client approval (fs_delegate=${caps.fsDelegate ? 1 : 0}, direct_disk_write_bypass=${caps.directDiskWriteBypass ? 1 : 0}).`,
+      };
+    }
+    return { allowed: true, writeEnforcement: 'client-fenced' };
+  }
+
+  if (!caps.measured) {
+    if (harnessPolicy.allowUnmeasured === true) {
+      return { allowed: true, writeEnforcement: 'worktree-only-unverified' };
+    }
+    return {
+      allowed: false,
+      denial: 'capability_unmeasured',
+      reason: `Capability gate blocked unmeasured external harness ${label}: record harness_capabilities via Experiment A first (or explicitly set policy.allowUnmeasured=true for worktree-only execution).`,
+    };
+  }
+
+  if (clientFenced) {
+    return { allowed: true, writeEnforcement: 'client-fenced' };
+  }
+
+  if (harnessPolicy.allowDirectDiskWrite === true) {
+    return { allowed: true, writeEnforcement: 'worktree-only-unverified' };
+  }
+
+  return {
+    allowed: false,
+    denial: 'capability_gate_blocked',
+    reason: `Capability gate blocked ${label}: harness bypasses client write fencing (fs_delegate=${caps.fsDelegate ? 1 : 0}, direct_disk_write_bypass=${caps.directDiskWriteBypass ? 1 : 0}). Explicitly set policy.allowDirectDiskWrite=true to acknowledge worktree-only isolation without per-write client fencing.`,
+  };
+}
+
+/**
+ * Checks whether runs in an experiment group share one uniform token accounting source.
+ * Cross-source comparisons (e.g. `provider-usage` vs `context-delta` or `mixed`) are marked non-comparable.
+ */
+export function evaluateTokenComparison(
+  runs: ReadonlyArray<{ token_source: TokenUsageSource | null }>,
+): { comparable: boolean; source: 'provider-usage' | 'context-delta' | null; sources: TokenUsageSource[] } {
+  const sources = [...new Set(runs.map((r) => r.token_source).filter((s): s is TokenUsageSource => s !== null))];
+  if (sources.length === 1 && sources[0] !== 'mixed') {
+    return { comparable: true, source: sources[0]!, sources };
+  }
+  return { comparable: false, source: null, sources };
 }
 
 export class ControlPlane {
@@ -706,6 +820,8 @@ export class ControlPlane {
     changedFiles: string[];
     ignoredTouched: string[];
     evidenceSummary: { clientExecuted: number; agentClaimed: number };
+    writeEnforcement: WriteEnforcementMode | null;
+    tokenSource: TokenUsageSource | null;
   }> {
     const run = this.getRun(runId);
     const project = this.projects.get(run.project_id);
@@ -739,6 +855,8 @@ export class ControlPlane {
       changedFiles,
       ignoredTouched: [...ignoredSet].sort(),
       evidenceSummary: { clientExecuted, agentClaimed },
+      writeEnforcement: run.write_enforcement,
+      tokenSource: run.token_source,
     };
   }
 
@@ -845,7 +963,8 @@ export class ControlPlane {
       SELECT t.id, t.project_id, p.name AS project_name, t.title, t.state, t.acceptance_kind,
              t.approval_base, t.version, t.created_at,
              r.id AS latest_run_id, r.state AS latest_run_state, r.harness_id, r.harness_version,
-             r.duration_ms, r.token_in, r.token_out, r.cost_micro_usd, r.result_tree_sha,
+             r.duration_ms, r.token_in, r.token_out, r.token_source, r.cost_micro_usd,
+             r.write_enforcement, r.result_tree_sha,
              (SELECT COUNT(*) FROM task_runs tr WHERE tr.task_id = t.id) AS run_count,
              (SELECT COUNT(*) FROM experiment_groups eg WHERE eg.task_id = t.id) AS experiment_count
       FROM tasks t
@@ -1184,17 +1303,34 @@ export class ControlPlane {
       await this.ledger.ensureWorktree(project.workspace_root, session.worktree_path, run.run_base);
       const baselineIgnored = await this.ledger.listIgnoredFiles(session.worktree_path);
 
-      // 3. Probe harness binary version & fail-closed capability lookup
+      // 3. Probe harness binary version, fail-closed capability lookup, and active capability gate
       const adapter = this.adapters.get(harness.adapterKind);
       const binVersion = await adapter.probeBinaryVersion(harness);
       const caps = this.harnesses.lookupCapabilities(harness.harnessId, binVersion, currentEnvPlatform());
 
       this.storage.db.prepare(
-        "UPDATE task_runs SET state = 'running', harness_bin_version = ? WHERE id = ?",
+        'UPDATE task_runs SET harness_bin_version = ? WHERE id = ?',
       ).run(binVersion, run.id);
+
+      const gate = evaluateCapabilityGate({
+        adapterKind: harness.adapterKind,
+        acceptanceKind: task.acceptance_kind,
+        capabilities: caps,
+        harnessPolicy: harness.policy,
+        agentRequireApproval: agent?.requireApproval ?? false,
+      });
+      if (!gate.allowed) {
+        throw new CoreError(409, gate.reason, gate.denial);
+      }
+      const writeEnforcement = gate.writeEnforcement;
+
+      this.storage.db.prepare(
+        "UPDATE task_runs SET state = 'running', write_enforcement = ? WHERE id = ?",
+      ).run(writeEnforcement, run.id);
 
       let tokenIn = 0;
       let tokenOut = 0;
+      let tokenSource: TokenUsageSource | null = null;
       let costMicroUsd = 0;
       let toolCallCounter = 0;
       let prevCkptCommit = run.run_base;
@@ -1292,7 +1428,13 @@ export class ControlPlane {
           if (ev.nativeSessionId) {
             this.storage.db.prepare('UPDATE sessions SET native_session_id = ? WHERE id = ?').run(ev.nativeSessionId, session.id);
           }
-          this.appendRunEvent(run.id, 'started', 'client-executed', { nativeSessionId: ev.nativeSessionId ?? null, measuredCapabilities: caps.measured });
+          this.appendRunEvent(run.id, 'started', 'client-executed', {
+            nativeSessionId: ev.nativeSessionId ?? null,
+            measuredCapabilities: caps.measured,
+            fsDelegate: caps.fsDelegate,
+            directDiskWriteBypass: caps.directDiskWriteBypass,
+            writeEnforcement,
+          });
         } else if (ev.kind === 'message') {
           this.appendRunEvent(run.id, 'message', ev.evidenceSource ?? 'agent-claimed', { text: ev.textDelta });
         } else if (ev.kind === 'tool_call') {
@@ -1340,6 +1482,11 @@ export class ControlPlane {
           tokenIn += ev.tokenIn;
           tokenOut += ev.tokenOut;
           costMicroUsd += ev.costMicroUsd ?? 0;
+          if (tokenSource === null) {
+            tokenSource = ev.source;
+          } else if (tokenSource !== ev.source) {
+            tokenSource = 'mixed';
+          }
         }
       };
 
@@ -1405,9 +1552,9 @@ export class ControlPlane {
           );
           this.storage.db.prepare(`
             UPDATE task_runs
-            SET state = 'waiting_approval', summary = ?, token_in = ?, token_out = ?, cost_micro_usd = ?
+            SET state = 'waiting_approval', summary = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
             WHERE id = ?
-          `).run(output.summary, tokenIn, tokenOut, costMicroUsd, run.id);
+          `).run(output.summary, tokenIn, tokenOut, tokenSource, costMicroUsd, run.id);
           this.storage.db.prepare("UPDATE tasks SET state = 'waiting_approval', version = version + 1 WHERE id = ?").run(task.id);
           this.locks.suspend(sessKey, run.id, sessToken, this.approvalTtlMs + 60_000);
           this.locks.suspend(wtKey, run.id, wtToken, this.approvalTtlMs + 60_000);
@@ -1453,9 +1600,9 @@ export class ControlPlane {
         this.storage.db.prepare(`
           UPDATE task_runs
           SET state = 'succeeded', result_tree_sha = ?, summary = ?,
-              ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, cost_micro_usd = ?
+              ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
           WHERE id = ?
-        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, tokenIn, tokenOut, costMicroUsd, run.id);
+        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, tokenIn, tokenOut, tokenSource, costMicroUsd, run.id);
         this.storage.db.prepare(
           "UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?",
         ).run(task.id);

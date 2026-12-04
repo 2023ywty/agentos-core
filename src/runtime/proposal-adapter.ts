@@ -160,6 +160,7 @@ export class ProposalAdapter implements RuntimeAdapter {
         kind: 'usage',
         tokenIn: Number(usage.input_tokens ?? usage.prompt_tokens ?? 0),
         tokenOut: Number(usage.output_tokens ?? usage.completion_tokens ?? 0),
+        source: 'provider-usage',
       });
     }
 

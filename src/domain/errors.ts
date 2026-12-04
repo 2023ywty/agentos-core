@@ -12,7 +12,8 @@ export type DenialReason =
   | 'skill_scope'
   | 'lock_fenced'
   | 'external_effect_denied'
-  | 'capability_unmeasured';
+  | 'capability_unmeasured'
+  | 'capability_gate_blocked';
 
 export class CoreError extends Error {
   constructor(

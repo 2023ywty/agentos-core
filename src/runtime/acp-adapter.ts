@@ -129,6 +129,16 @@ export class AcpAdapter implements RuntimeAdapter {
 
   async run(input: RuntimeRunInput): Promise<RuntimeRunOutput> {
     input.signal.throwIfAborted();
+    if (
+      input.acceptanceKind === 'byte-review' &&
+      (!input.capabilities.measured || !input.capabilities.fsDelegate || input.capabilities.directDiskWriteBypass)
+    ) {
+      throw new CoreError(
+        409,
+        `ACP capability gate blocked byte-review on ${input.harnessRevision.harnessId}@${input.capabilities.versionId} (${input.capabilities.env}): requires measured=1, fs_delegate=1, and direct_disk_write_bypass=0.`,
+        !input.capabilities.measured ? 'capability_unmeasured' : 'capability_gate_blocked',
+      );
+    }
     const env = buildChildEnv(input.harnessRevision.envRefs);
     env.CODEBUDDY_SKIP_GIT_BASH_CHECK = '1';
     const timeoutMs = input.harnessRevision.policy.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -525,16 +535,22 @@ export class AcpAdapter implements RuntimeAdapter {
             kind: 'usage',
             tokenIn: Number(metaUsage.prompt_tokens ?? 0),
             tokenOut: Number(metaUsage.completion_tokens ?? 0),
+            source: 'provider-usage',
           });
         } else if (update.inputTokens !== undefined || update.tokenIn !== undefined) {
           const tokenIn = Number(update.inputTokens ?? update.tokenIn ?? 0);
           const tokenOut = Number(update.outputTokens ?? update.tokenOut ?? 0);
           const costMicroUsd = update.costMicroUsd !== undefined ? Number(update.costMicroUsd) : undefined;
-          input.onEvent({ kind: 'usage', tokenIn, tokenOut, costMicroUsd });
-        } else if (typeof update.used === 'number' && update.used > lastContextUsed) {
-          const delta = update.used - lastContextUsed;
-          lastContextUsed = update.used;
-          input.onEvent({ kind: 'usage', tokenIn: delta, tokenOut: 0 });
+          input.onEvent({ kind: 'usage', tokenIn, tokenOut, costMicroUsd, source: 'provider-usage' });
+        } else if (typeof update.used === 'number') {
+          if (update.used < lastContextUsed) {
+            // Context window compacted; reset occupancy baseline so future deltas are not lost or negative
+            lastContextUsed = update.used;
+          } else if (update.used > lastContextUsed) {
+            const delta = update.used - lastContextUsed;
+            lastContextUsed = update.used;
+            input.onEvent({ kind: 'usage', tokenIn: delta, tokenOut: 0, source: 'context-delta' });
+          }
         }
       }
     };

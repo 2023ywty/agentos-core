@@ -8,7 +8,7 @@ export type FakeStep =
   | { op: 'proposal'; edits: ProposedEdit[]; summary: string }
   | { op: 'tool_approval'; toolName: string; args: unknown; effectClass: EffectClass; onDeny?: 'abort' | 'continue' }
   | { op: 'verification'; command: string; exitCode: number; output: string; evidenceSource: EvidenceSource }
-  | { op: 'usage'; tokenIn: number; tokenOut: number; costMicroUsd?: number }
+  | { op: 'usage'; tokenIn: number; tokenOut: number; costMicroUsd?: number; source?: 'provider-usage' | 'context-delta' }
   | { op: 'delay'; ms: number }
   | { op: 'fail'; message: string };
 
@@ -114,6 +114,7 @@ export class FakeDeterministicAdapter implements RuntimeAdapter {
             tokenIn: step.tokenIn,
             tokenOut: step.tokenOut,
             costMicroUsd: step.costMicroUsd,
+            source: step.source ?? 'provider-usage',
           });
           break;
         case 'delay':

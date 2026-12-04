@@ -35,7 +35,7 @@ export type RuntimeStreamEvent =
       evidenceSource: EvidenceSource;
     }
   | { kind: 'verification'; command: string; exitCode: number; outputSummary: string; evidenceSource: EvidenceSource }
-  | { kind: 'usage'; tokenIn: number; tokenOut: number; costMicroUsd?: number }
+  | { kind: 'usage'; tokenIn: number; tokenOut: number; costMicroUsd?: number; source: 'provider-usage' | 'context-delta' }
   | { kind: 'proposal'; edits: ProposedEdit[]; summary: string };
 
 export interface PermissionBridge {

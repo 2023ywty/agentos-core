@@ -98,6 +98,7 @@ export interface RecordCapabilityInput {
   versionId: string;
   env: EnvPlatform;
   fsDelegate: boolean;
+  directDiskWriteBypass?: boolean;
   terminalDelegate: boolean;
   sessionLoad: boolean;
   sessionResume: boolean;
@@ -236,15 +237,17 @@ export class HarnessRegistry {
 
   recordCapabilities(input: RecordCapabilityInput): MeasuredCapabilities {
     const measuredAt = input.measuredAt ?? this.now();
+    const directDiskWriteBypass = input.directDiskWriteBypass ?? !input.fsDelegate;
     this.storage.transaction(() => {
       this.current(input.harnessId);
       this.storage.db.prepare(`
         INSERT INTO harness_capabilities (
-          harness_id, version_id, env, fs_delegate, terminal_delegate,
+          harness_id, version_id, env, fs_delegate, direct_disk_write_bypass, terminal_delegate,
           session_load, session_resume, measured_at, evidence_ref
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(harness_id, version_id, env) DO UPDATE SET
           fs_delegate = excluded.fs_delegate,
+          direct_disk_write_bypass = excluded.direct_disk_write_bypass,
           terminal_delegate = excluded.terminal_delegate,
           session_load = excluded.session_load,
           session_resume = excluded.session_resume,
@@ -255,6 +258,7 @@ export class HarnessRegistry {
         input.versionId,
         input.env,
         input.fsDelegate ? 1 : 0,
+        directDiskWriteBypass ? 1 : 0,
         input.terminalDelegate ? 1 : 0,
         input.sessionLoad ? 1 : 0,
         input.sessionResume ? 1 : 0,
@@ -267,7 +271,7 @@ export class HarnessRegistry {
 
   /**
    * Fail-closed capability lookup:
-   * Missing row != full capabilities. Returns all false + measured=false.
+   * Missing row != full capabilities. Returns all false, directDiskWriteBypass=true, and measured=false.
    */
   lookupCapabilities(
     harnessId: string,
@@ -275,11 +279,12 @@ export class HarnessRegistry {
     env: EnvPlatform = currentEnvPlatform(),
   ): MeasuredCapabilities {
     const row = this.storage.db.prepare(`
-      SELECT fs_delegate, terminal_delegate, session_load, session_resume, measured_at, evidence_ref
+      SELECT fs_delegate, direct_disk_write_bypass, terminal_delegate, session_load, session_resume, measured_at, evidence_ref
       FROM harness_capabilities
       WHERE harness_id = ? AND version_id = ? AND env = ?
     `).get(harnessId, versionId, env) as {
       fs_delegate: number;
+      direct_disk_write_bypass: number;
       terminal_delegate: number;
       session_load: number;
       session_resume: number;
@@ -293,6 +298,7 @@ export class HarnessRegistry {
         env,
         measured: false,
         fsDelegate: false,
+        directDiskWriteBypass: true,
         terminalDelegate: false,
         sessionLoad: false,
         sessionResume: false,
@@ -306,6 +312,7 @@ export class HarnessRegistry {
       env,
       measured: true,
       fsDelegate: Boolean(row.fs_delegate),
+      directDiskWriteBypass: Boolean(row.direct_disk_write_bypass),
       terminalDelegate: Boolean(row.terminal_delegate),
       sessionLoad: Boolean(row.session_load),
       sessionResume: Boolean(row.session_resume),
@@ -316,7 +323,7 @@ export class HarnessRegistry {
 
   listCapabilities(harnessId?: string): MeasuredCapabilities[] {
     const rows = this.storage.db.prepare(`
-      SELECT harness_id, version_id, env, fs_delegate, terminal_delegate,
+      SELECT harness_id, version_id, env, fs_delegate, direct_disk_write_bypass, terminal_delegate,
              session_load, session_resume, measured_at, evidence_ref
       FROM harness_capabilities
       WHERE (? IS NULL OR harness_id = ?)
@@ -326,6 +333,7 @@ export class HarnessRegistry {
       version_id: string;
       env: EnvPlatform;
       fs_delegate: number;
+      direct_disk_write_bypass: number;
       terminal_delegate: number;
       session_load: number;
       session_resume: number;
@@ -338,6 +346,7 @@ export class HarnessRegistry {
       env: row.env,
       measured: true,
       fsDelegate: Boolean(row.fs_delegate),
+      directDiskWriteBypass: Boolean(row.direct_disk_write_bypass),
       terminalDelegate: Boolean(row.terminal_delegate),
       sessionLoad: Boolean(row.session_load),
       sessionResume: Boolean(row.session_resume),

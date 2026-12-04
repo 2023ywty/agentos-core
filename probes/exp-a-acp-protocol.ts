@@ -194,8 +194,8 @@ async function runAcpProbe(
 
   const ts = Date.now();
   const sqlInsert = [
-    'INSERT INTO harness_capabilities (harness_id, version_id, env, fs_delegate, terminal_delegate, session_load, session_resume, measured_at, evidence_ref)',
-    `VALUES ('${harnessId}', '${versionId.replace(/'/g, "''")}', '${envPlatform}', ${fsDelegate ? 1 : 0}, ${terminalDelegate ? 1 : 0}, ${sessionLoadVerified ? 1 : 0}, ${sessionResumeDeclared ? 1 : 0}, ${ts}, '${artifactPath.replace(/'/g, "''")}');`,
+    'INSERT INTO harness_capabilities (harness_id, version_id, env, fs_delegate, direct_disk_write_bypass, terminal_delegate, session_load, session_resume, measured_at, evidence_ref)',
+    `VALUES ('${harnessId}', '${versionId.replace(/'/g, "''")}', '${envPlatform}', ${fsDelegate ? 1 : 0}, ${directDiskWriteBypass ? 1 : 0}, ${terminalDelegate ? 1 : 0}, ${sessionLoadVerified ? 1 : 0}, ${sessionResumeDeclared ? 1 : 0}, ${ts}, '${artifactPath.replace(/'/g, "''")}');`,
   ].join('\n');
 
   return {
