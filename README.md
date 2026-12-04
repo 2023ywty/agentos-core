@@ -1,49 +1,50 @@
 # agentos-core
 
-Local-first Control Plane for editing and scheduling Agents and Harnesses (v0.1 foundation).
+Local-first Control Plane for editing, governing, and evaluating Agents and Harnesses (v0.1).
+
+> **完整中文使用说明（含零基础安装、国产工具链配置、Windows 常驻/托盘、Web Workbench、Eval Bench 实战、飞书长连接接入与 FAQ）**：请阅读 [**docs/USER_GUIDE.md**](docs/USER_GUIDE.md)。
 
 ## Quick Start
 
 ```powershell
-# Typecheck
+# 1. Install dependencies, typecheck & run all 14 automated test suites
+& npm.cmd ci
 & npm.cmd run typecheck
-
-# Build & run all contract and E2E tests
 & npm.cmd test
 
-# Run Experiment B (Windows platform capability verification)
-& npm.cmd run probe:win32
+# 2. Configure environment variables (optional DeepSeek API / Feishu LongConn)
+Copy-Item .env.example .env
 
-# Run Experiment A (ACP protocol capability probe -> emits SQL INSERT)
-& npm.cmd run probe:acp -- --harness dsh-acp --cmd .tools\node_modules\.bin\dsh.cmd --args acp --env-refs DEEPSEEK_API_KEY --model deepseek-flash
+# 3. Optional: install domestic ACP CLIs locally into .tools/ (gitignored)
+New-Item -ItemType Directory -Path .tools -Force | Out-Null
+& npm.cmd --prefix .tools install @deepseek-ai/dsh @tencent-ai/codebuddy-code
 
-# Run live E2E probes (requires .env with DEEPSEEK_API_KEY)
-& npm.cmd run probe:proposal
-& npm.cmd run probe:dsh
-& npm.cmd run probe:fork
-& npm.cmd run probe:feishu
+# 4. Start as a windowless Windows resident daemon + system tray + auto-open Workbench
+& npm.cmd run daemon:start -- --allow D:\Projects --tray --open
 
-# Initialize domestic Windows Harness presets (optional --probe runs real live probes & writes harness_capabilities)
-& npm.cmd run init-presets
-& npm.cmd run init-presets -- --probe
+# Or run in foreground on 127.0.0.1:8765
+& npm.cmd start -- --allow D:\Projects
 
-# Start local authenticated Control Plane + Web Workbench UI in foreground (127.0.0.1:8765)
-& npm.cmd start -- --allow D:\AiSpace\Development
-# Opens at: http://127.0.0.1:8765/#access=<one-time-token>
-
-# Or run as a windowless Windows resident background daemon (with rotating logs, tray icon & optional logon autostart)
-& npm.cmd run daemon:start -- --allow D:\AiSpace\Development --tray
+# 5. Manage daemon & seamlessly run business CLI commands (auto-proxies to running daemon, zero SQLite lock conflict)
 & npm.cmd run daemon:status
 & npm.cmd run daemon:logs -- --lines 100 --follow
-& npm.cmd run daemon:open
-& npm.cmd run daemon:autostart -- enable
+& npm.cmd run daemon:autostart -- enable --allow D:\Projects
 & npm.cmd run daemon:stop
 
-# Business CLI commands automatically proxy over verified loopback HTTP to a running daemon (zero SQLite lock conflict)
+& npm.cmd run agentos -- init-presets --probe
+& npm.cmd run agentos -- project add D:\Projects\my-app --name "My App"
 & npm.cmd run agentos -- status
 & npm.cmd run agentos -- worktree status
 & npm.cmd run agentos -- worktree config --retention-hours 24 --auto on
 & npm.cmd run agentos -- worktree gc --dry-run
+
+# 6. Platform & live protocol probes (requires .env)
+& npm.cmd run probe:win32
+& npm.cmd run probe:acp -- --harness dsh-acp --cmd .tools\node_modules\.bin\dsh.cmd --args acp --env-refs DEEPSEEK_API_KEY --model deepseek-flash
+& npm.cmd run probe:proposal
+& npm.cmd run probe:dsh
+& npm.cmd run probe:fork
+& npm.cmd run probe:feishu
 ```
 
 ## Windows Resident Mode (`src/runtime/daemon.ts`, `src/runtime/log-rotator.ts`, `scripts/agentos-tray.ps1`)
