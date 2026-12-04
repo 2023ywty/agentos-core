@@ -100,7 +100,7 @@ async function main(): Promise<void> {
   if (cmd === 'serve') {
     const port = values.port ? Number(values.port) : 8765;
     const handle = await startServer(core, { port });
-    console.log(`AgentOS Core listening at ${handle.origin}`);
+    console.log(`AgentOS Workbench: ${handle.origin}/#access=${handle.token}`);
     console.log(`Access Token: ${handle.token}`);
     console.log(`Data Dir: ${storage.directory}`);
     let closing = false;

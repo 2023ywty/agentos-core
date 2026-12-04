@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
 import type { ControlPlane } from '../core/control-plane.js';
@@ -7,8 +8,23 @@ import { ACCEPTANCE_KINDS, ADAPTER_KINDS, AGENT_ROLES, ENV_PLATFORMS } from '../
 import { attachRealtime } from './realtime.js';
 
 const MAX_BODY_BYTES = 128 * 1024;
+const SESSION_COOKIE_NAME = 'agentos_session';
+
+const ScheduleRuleSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('once'), runAt: z.string().min(1).max(64) }).strict(),
+  z.object({ kind: z.literal('interval'), everyMs: z.number().int().min(60_000).max(86_400_000) }).strict(),
+  z.object({ kind: z.literal('cron'), expression: z.string().min(1).max(120), timezone: z.string().min(1).max(64).default('Asia/Shanghai') }).strict(),
+]);
+
+const SkillSchema = z.object({
+  name: z.string().min(1).max(64),
+  source: z.string().min(1).max(64),
+  blobSha: z.string().min(1).max(64),
+  content: z.string().max(16 * 1024),
+}).strict();
 
 const Schemas = {
+  login: z.object({ token: z.string().min(1).max(256) }).strict(),
   projectCreate: z.object({
     path: z.string().trim().min(1).max(4096),
     name: z.string().trim().min(1).max(120).optional(),
@@ -16,6 +32,11 @@ const Schemas = {
   projectRename: z.object({
     version: z.number().int().positive(),
     name: z.string().trim().min(1).max(120),
+  }).strict(),
+  skillRead: z.object({
+    name: z.string().min(1).max(64),
+    source: z.string().min(1).max(64),
+    blobSha: z.string().min(1).max(64),
   }).strict(),
   harnessCreate: z.object({
     id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/).optional(),
@@ -53,12 +74,16 @@ const Schemas = {
     instructions: z.string().max(8000).default(''),
     requireApproval: z.boolean().default(false),
     enabled: z.boolean().default(true),
-    skills: z.array(z.object({
-      name: z.string().min(1).max(64),
-      source: z.string().min(1).max(64),
-      blobSha: z.string().min(1).max(64),
-      content: z.string().max(16 * 1024),
-    }).strict()).max(12).default([]),
+    skills: z.array(SkillSchema).max(12).default([]),
+  }).strict(),
+  agentUpdate: z.object({
+    version: z.number().int().positive(),
+    name: z.string().trim().min(1).max(120),
+    defaultHarnessId: z.string().min(1).max(64),
+    instructions: z.string().max(8000).default(''),
+    requireApproval: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    skills: z.array(SkillSchema).max(12).optional(),
   }).strict(),
   taskCreate: z.object({
     projectId: z.string().uuid(),
@@ -106,6 +131,23 @@ const Schemas = {
     autoAccept: z.boolean().default(false),
     decidedBy: z.string().trim().min(1).max(120).default('owner'),
   }).strict(),
+  scheduleCreate: z.object({
+    template: z.object({
+      projectId: z.string().uuid(),
+      title: z.string().trim().min(1).max(160),
+      description: z.string().trim().min(1).max(16_000),
+      acceptance: z.string().max(8_000).default(''),
+      acceptanceKind: z.enum(ACCEPTANCE_KINDS).optional(),
+      paths: z.array(z.string().trim().min(1).max(260)).max(64).optional(),
+      agentId: z.string().uuid().optional(),
+      agentVersion: z.number().int().positive().optional(),
+      harnessId: z.string().min(1).max(64).optional(),
+    }).strict(),
+    rule: ScheduleRuleSchema,
+  }).strict(),
+  scheduleAction: z.object({
+    action: z.enum(['pause', 'resume', 'run']),
+  }).strict(),
 };
 
 function safeEquals(candidate: string | undefined, expected: string): boolean {
@@ -113,6 +155,19 @@ function safeEquals(candidate: string | undefined, expected: string): boolean {
   const a = Buffer.from(candidate, 'utf8');
   const b = Buffer.from(expected, 'utf8');
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function readCookie(req: IncomingMessage, name: string): string | undefined {
+  const header = req.headers.cookie;
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return undefined;
 }
 
 async function readJsonBody<T>(req: IncomingMessage, schema: z.ZodType<T>): Promise<T> {
@@ -141,11 +196,19 @@ async function readJsonBody<T>(req: IncomingMessage, schema: z.ZodType<T>): Prom
   return parsed.data;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, requestId: string): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  requestId: string,
+  extraHeaders: Record<string, string> = {},
+): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'X-Request-Id': requestId,
+    'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(JSON.stringify(body));
 }
@@ -156,6 +219,21 @@ function requireIdempotencyKey(req: IncomingMessage): string {
     throw new CoreError(400, 'Missing or invalid Idempotency-Key header');
   }
   return key;
+}
+
+async function loadStaticAsset(filename: string): Promise<Buffer | null> {
+  const candidates = [
+    new URL(`./public/${filename}`, import.meta.url),
+    new URL(`../../../src/api/public/${filename}`, import.meta.url),
+  ];
+  for (const url of candidates) {
+    try {
+      return await readFile(url);
+    } catch {
+      // Try next fallback location
+    }
+  }
+  return null;
 }
 
 export interface ServerHandle {
@@ -172,15 +250,24 @@ export async function startServer(
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8765;
   const token = options.token ?? randomBytes(32).toString('base64url');
+  const sessionSecret = randomBytes(32).toString('base64url');
   let origin = '';
 
+  const staticRoutes: Record<string, { file: string; mime: string }> = {
+    '/': { file: 'index.html', mime: 'text/html; charset=utf-8' },
+    '/index.html': { file: 'index.html', mime: 'text/html; charset=utf-8' },
+    '/style.css': { file: 'style.css', mime: 'text/css; charset=utf-8' },
+    '/app.js': { file: 'app.js', mime: 'text/javascript; charset=utf-8' },
+  };
+
   const isAuthorized = (req: IncomingMessage): boolean => {
-    const authHeader = req.headers.authorization;
-    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
-    if (!safeEquals(bearer, token)) return false;
     const reqOrigin = req.headers.origin;
     if (reqOrigin && reqOrigin !== origin) return false;
-    return true;
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+    if (safeEquals(bearer, token)) return true;
+    const cookieVal = readCookie(req, SESSION_COOKIE_NAME);
+    return safeEquals(cookieVal, sessionSecret);
   };
 
   const server = createServer(async (req, res) => {
@@ -190,8 +277,60 @@ export async function startServer(
     const method = req.method ?? 'GET';
 
     try {
+      // Static Web Workbench UI assets
+      if (method === 'GET' && path in staticRoutes) {
+        const spec = staticRoutes[path]!;
+        const bytes = await loadStaticAsset(spec.file);
+        if (!bytes) {
+          sendJson(res, 404, { error: 'Workbench UI assets not found', requestId }, requestId);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': spec.mime,
+          'Content-Security-Policy': "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; frame-ancestors 'none'",
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+        });
+        res.end(bytes);
+        return;
+      }
+
+      if (method === 'GET' && path === '/favicon.ico') {
+        res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+        res.end();
+        return;
+      }
+
       if (method === 'GET' && path === '/api/v1/health') {
         sendJson(res, 200, { ok: true, version: '0.1.0' }, requestId);
+        return;
+      }
+
+      // Browser cookie login & logout
+      if (method === 'POST' && path === '/api/v1/login') {
+        const reqOrigin = req.headers.origin;
+        if (reqOrigin && reqOrigin !== origin) {
+          core.audit.denied('http', path, 'untrusted_origin', { requestId });
+          sendJson(res, 403, { error: 'Untrusted origin', requestId }, requestId);
+          return;
+        }
+        const input = await readJsonBody(req, Schemas.login);
+        if (!safeEquals(input.token, token)) {
+          core.audit.denied('http', path, 'invalid_access_code', { requestId });
+          sendJson(res, 401, { error: 'Invalid access token', requestId }, requestId);
+          return;
+        }
+        sendJson(res, 200, { ok: true }, requestId, {
+          'Set-Cookie': `${SESSION_COOKIE_NAME}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/`,
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/api/v1/logout') {
+        sendJson(res, 200, { ok: true }, requestId, {
+          'Set-Cookie': `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+        });
         return;
       }
 
@@ -203,10 +342,14 @@ export async function startServer(
 
       if (method === 'GET' && path === '/api/v1/overview') {
         sendJson(res, 200, {
+          info: core.runtimeInfo(),
           projects: core.projects.list(),
           harnesses: core.harnesses.list(),
+          capabilities: core.harnesses.listCapabilities(),
           agents: core.agents.list(),
+          tasks: core.listTasks(),
           pendingTodos: core.listPendingTodos(),
+          schedules: core.scheduler.list(),
           cursor: core.events.bounds().latest,
         }, requestId);
         return;
@@ -229,7 +372,25 @@ export async function startServer(
         sendJson(res, 200, { project }, requestId);
         return;
       }
+      match = /^\/api\/v1\/projects\/([^/]+)\/skills\/read$/.exec(path);
+      if (method === 'POST' && match) {
+        const ref = await readJsonBody(req, Schemas.skillRead);
+        const skill = await core.readProjectSkill(match[1]!, ref);
+        sendJson(res, 200, { skill }, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/projects\/([^/]+)\/skills$/.exec(path);
+      if (method === 'GET' && match) {
+        const skills = await core.listProjectSkills(match[1]!);
+        sendJson(res, 200, { skills }, requestId);
+        return;
+      }
 
+      if (method === 'GET' && path === '/api/v1/harnesses/capabilities') {
+        const harnessId = url.searchParams.get('harness') ?? undefined;
+        sendJson(res, 200, { capabilities: core.harnesses.listCapabilities(harnessId) }, requestId);
+        return;
+      }
       if (method === 'GET' && path === '/api/v1/harnesses') {
         sendJson(res, 200, { harnesses: core.harnesses.list() }, requestId);
         return;
@@ -266,7 +427,19 @@ export async function startServer(
         sendJson(res, 201, { agent }, requestId);
         return;
       }
+      match = /^\/api\/v1\/agents\/([^/]+)$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.agentUpdate);
+        const agent = core.agents.update(match[1]!, input.version, input);
+        sendJson(res, 200, { agent }, requestId);
+        return;
+      }
 
+      if (method === 'GET' && path === '/api/v1/tasks') {
+        const projectId = url.searchParams.get('project') ?? undefined;
+        sendJson(res, 200, { tasks: core.listTasks(projectId) }, requestId);
+        return;
+      }
       if (method === 'POST' && path === '/api/v1/tasks') {
         const key = requireIdempotencyKey(req);
         const input = await readJsonBody(req, Schemas.taskCreate);
@@ -290,7 +463,7 @@ export async function startServer(
       }
       match = /^\/api\/v1\/tasks\/([^/]+)$/.exec(path);
       if (method === 'GET' && match) {
-        sendJson(res, 200, { task: core.getTask(match[1]!) }, requestId);
+        sendJson(res, 200, core.getTaskDetail(match[1]!), requestId);
         return;
       }
 
@@ -358,6 +531,25 @@ export async function startServer(
         const input = await readJsonBody(req, Schemas.decideApproval);
         const approval = core.decideApproval(match[1]!, input.digest, input.decision, input.decidedBy, input.feedbackTag);
         sendJson(res, 200, { approval }, requestId);
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/schedules') {
+        sendJson(res, 200, { schedules: core.scheduler.list() }, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/schedules') {
+        const key = requireIdempotencyKey(req);
+        const input = await readJsonBody(req, Schemas.scheduleCreate);
+        const created = core.scheduler.create(input.template, input.rule, key);
+        sendJson(res, 201, created, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/schedules\/([^/]+)\/action$/.exec(path);
+      if (method === 'POST' && match) {
+        const key = requireIdempotencyKey(req);
+        const input = await readJsonBody(req, Schemas.scheduleAction);
+        sendJson(res, 200, core.scheduler.action(match[1]!, input.action, key), requestId);
         return;
       }
 

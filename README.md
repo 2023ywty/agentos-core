@@ -22,9 +22,20 @@ Local-first Control Plane for editing and scheduling Agents and Harnesses (v0.1 
 & npm.cmd run probe:dsh
 & npm.cmd run probe:fork
 
-# Start local authenticated Control Plane server (127.0.0.1:8765)
+# Start local authenticated Control Plane + Web Workbench UI (127.0.0.1:8765)
 & npm.cmd start -- --allow D:\AiSpace\Development
+# Opens at: http://127.0.0.1:8765/#access=<one-time-token>
 ```
+
+## Web Workbench UI (`src/api/public/`)
+
+Zero-build, strict-CSP (`default-src 'self'; script-src 'self'; style-src 'self'`) local workbench served directly by `agentos-core` with `HttpOnly; SameSite=Strict` cookie login (`POST /api/v1/login`) and live WebSocket cursor sync (`/api/v1/ws`):
+
+- **工作台 (Workbench)**: Create tasks (with auto-inferred `byte-review` / `evidence-review` and task-level Harness routing override), review colored unified diffs (`run_base..tree_sha`), verify `client-executed` vs `agent-claimed` trust evidence, spot `.gitignore` `ignoredTouched` warnings, inspect C4 write-side timelines, fork from any Checkpoint, launch/compare multi-Harness Fork-Run experiments, download `.patch`, and atomically apply accepted snapshots to a new Git branch (`apply-branch`).
+- **决策中心 (Decision Center)**: Review pending `proposal_write` and `tool_call` approvals showing both `kind` and `acceptance_kind`, highlighted `external-effect` warnings, live expiry countdowns, optional `feedback_tag`, and exact `subject_digest` verification.
+- **Harness Studio**: Manage versioned Harnesses (with domestic presets for `dsh-acp`, `codebuddy-acp`, and `deepseek-proposal` referencing env var names only) and inspect the `harness_capabilities` matrix with explicit `unmeasured (fail-closed)` badges.
+- **Agent Studio**: Create and version project-scoped Agents, preview and bind Git-committed Skills (`.agents/skills/<name>/SKILL.md` pinned by `blobSha`).
+- **项目与定时 / 审计与状态**: Register authorized Git repos (optimistic-lock rename), manage Cron/Interval/Once schedules (`pause`/`resume`/`run`), and view runtime slots and `security_audit` denial logs.
 
 ## Measured Windows (`env='win32'`) Adapter Capability Matrix
 

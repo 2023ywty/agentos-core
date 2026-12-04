@@ -313,6 +313,38 @@ export class HarnessRegistry {
       evidenceRef: row.evidence_ref,
     };
   }
+
+  listCapabilities(harnessId?: string): MeasuredCapabilities[] {
+    const rows = this.storage.db.prepare(`
+      SELECT harness_id, version_id, env, fs_delegate, terminal_delegate,
+             session_load, session_resume, measured_at, evidence_ref
+      FROM harness_capabilities
+      WHERE (? IS NULL OR harness_id = ?)
+      ORDER BY measured_at DESC, harness_id ASC
+    `).all(harnessId ?? null, harnessId ?? null) as Array<{
+      harness_id: string;
+      version_id: string;
+      env: EnvPlatform;
+      fs_delegate: number;
+      terminal_delegate: number;
+      session_load: number;
+      session_resume: number;
+      measured_at: number;
+      evidence_ref: string;
+    }>;
+    return rows.map((row) => ({
+      harnessId: row.harness_id,
+      versionId: row.version_id,
+      env: row.env,
+      measured: true,
+      fsDelegate: Boolean(row.fs_delegate),
+      terminalDelegate: Boolean(row.terminal_delegate),
+      sessionLoad: Boolean(row.session_load),
+      sessionResume: Boolean(row.session_resume),
+      measuredAt: row.measured_at,
+      evidenceRef: row.evidence_ref,
+    }));
+  }
 }
 
 export interface AgentInput {

@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AgentOS Core — Agent &amp; Harness 控制面</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- Auth Gate -->
+  <main id="auth-screen" class="auth-screen hidden" aria-label="登录控制面">
+    <section class="auth-card">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">AO</span>
+        <div>
+          <h1>AgentOS Core</h1>
+          <p class="muted">本地优先 Agent &amp; Harness 控制面</p>
+        </div>
+      </div>
+      <p class="auth-hint">请输入启动日志中打印的一次性访问令牌，或直接通过 <code>/#access=&lt;token&gt;</code> 链接进入。</p>
+      <form id="login-form" class="stack-md">
+        <label class="field">
+          <span class="field-label">Access Token</span>
+          <input id="login-token" type="password" autocomplete="off" placeholder="粘贴访问令牌..." required>
+        </label>
+        <p id="login-error" class="inline-error hidden" role="alert"></p>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">进入控制面</button>
+      </form>
+      <div class="auth-footnote">
+        <span>Session 通过 <code>HttpOnly; SameSite=Strict</code> Cookie 保持，URL 中的令牌将在登录后自动擦除。</span>
+      </div>
+    </section>
+  </main>
+
+  <!-- Main Workbench Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Mobile top header -->
+    <header class="mobile-bar">
+      <button id="mobile-nav-toggle" type="button" class="btn btn-ghost btn-sm" aria-label="切换导航菜单">菜单</button>
+      <span class="mobile-title">AgentOS Core</span>
+      <span id="mobile-ws-pill" class="status-pill status-warn">连接中</span>
+    </header>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <span class="brand-mark" aria-hidden="true">AO</span>
+          <div class="brand-meta">
+            <div class="brand-title">AgentOS Core</div>
+            <div class="brand-sub">
+              <span class="mono">v0.1</span>
+              <span id="env-badge" class="badge badge-neutral">win32</span>
+            </div>
+          </div>
+        </div>
+
+        <label class="field project-filter-field">
+          <span class="field-label">项目范围</span>
+          <select id="global-project-filter"></select>
+        </label>
+
+        <nav class="nav-list" aria-label="控制面视图">
+          <button type="button" class="nav-item active" data-view="workbench">
+            <span>工作台</span>
+            <span id="nav-tasks-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="decisions">
+            <span>决策中心</span>
+            <span id="nav-decisions-count" class="nav-count nav-count-alert hidden">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="harnesses">
+            <span>Harness Studio</span>
+            <span id="nav-harnesses-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="agents">
+            <span>Agent Studio</span>
+            <span id="nav-agents-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="projects">
+            <span>项目与定时</span>
+            <span id="nav-projects-count" class="nav-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="audit">
+            <span>审计与状态</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="runtime-mini">
+          <div class="runtime-mini-row">
+            <span class="muted">事件流</span>
+            <span id="ws-status-pill" class="status-pill status-warn">连接中</span>
+          </div>
+          <div class="runtime-mini-row">
+            <span class="muted">全局并发槽</span>
+            <span id="slot-usage" class="mono">0 / 3</span>
+          </div>
+          <div class="runtime-mini-row">
+            <span class="muted">事件游标</span>
+            <span id="event-cursor" class="mono">#0</span>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button id="btn-refresh" type="button" class="btn btn-secondary btn-sm">刷新</button>
+          <button id="btn-logout" type="button" class="btn btn-ghost btn-sm">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <header class="workspace-header">
+        <div>
+          <h2 id="view-title">工作台</h2>
+          <p id="view-subtitle" class="muted">按任务审阅交付 Diff、宿主实证时间线、Checkpoint 分叉与多 Harness 对比实验</p>
+        </div>
+        <div id="view-actions" class="header-actions"></div>
+      </header>
+
+      <main class="workspace-body">
+        <!-- View 1: Workbench -->
+        <section id="view-workbench" class="view-pane">
+          <div class="workbench-grid">
+            <div class="panel task-list-panel">
+              <div class="panel-header">
+                <div class="filter-tabs" id="task-state-filters" role="tablist" aria-label="任务状态过滤">
+                  <button type="button" class="chip-btn active" data-filter="all">全部</button>
+                  <button type="button" class="chip-btn" data-filter="attention">待处理</button>
+                  <button type="button" class="chip-btn" data-filter="active">运行中</button>
+                  <button type="button" class="chip-btn" data-filter="done">已完成</button>
+                </div>
+              </div>
+              <div id="task-list" class="task-list"></div>
+            </div>
+
+            <div id="task-detail-panel" class="panel task-detail-panel">
+              <div class="empty-state">
+                <h3>选择一个任务</h3>
+                <p class="muted">从左侧列表点击任务以查看 Diff、证据来源、Checkpoint 时间线和交付操作，或点击右上角「新建任务」。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Decision Center -->
+        <section id="view-decisions" class="view-pane hidden">
+          <div id="decisions-container" class="stack-md"></div>
+        </section>
+
+        <!-- View 3: Harness Studio -->
+        <section id="view-harnesses" class="view-pane hidden">
+          <div class="stack-lg">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>已注册 Harness（版本化配置）</h3>
+                  <p class="muted">所有配置仅引用环境变量名，绝不明文落盘密钥；修改会生成新版本。</p>
+                </div>
+              </div>
+              <div id="harnesses-list" class="panel-body"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>实测能力矩阵（harness_capabilities）</h3>
+                  <p class="muted">缺失实测记录的 Harness 在当前平台下强制视为 unmeasured（fail-closed），禁止假设委托或续跑能力。</p>
+                </div>
+                <button id="btn-record-cap" type="button" class="btn btn-secondary btn-sm">录入实测能力</button>
+              </div>
+              <div id="capabilities-matrix" class="panel-body table-wrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 4: Agent Studio -->
+        <section id="view-agents" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>版本化 Agent 配置</h3>
+                <p class="muted">每个 Agent 归属单一授权项目，可绑定默认 Harness 及已提交至 Git 仓库的 Skills。</p>
+              </div>
+            </div>
+            <div id="agents-list" class="panel-body"></div>
+          </div>
+        </section>
+
+        <!-- View 5: Projects & Schedules -->
+        <section id="view-projects" class="view-pane hidden">
+          <div class="stack-lg">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>已授权 Git 项目</h3>
+                  <p class="muted">只有位于允许根目录内的 Git 仓库才可注册，且所有变更先隔离在独立 worktree 中。</p>
+                </div>
+                <button id="btn-new-project" type="button" class="btn btn-primary btn-sm">+ 注册项目</button>
+              </div>
+              <div id="projects-list" class="panel-body"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>定时调度（Cron / Interval / Once）</h3>
+                  <p class="muted">支持暂停、恢复、手动立即触发；所有触发记录保留幂等键与历史原因。</p>
+                </div>
+                <button id="btn-new-schedule" type="button" class="btn btn-secondary btn-sm">+ 新建定时任务</button>
+              </div>
+              <div id="schedules-list" class="panel-body"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 6: Audit & Status -->
+        <section id="view-audit" class="view-pane hidden">
+          <div class="stack-lg">
+            <div id="runtime-status-grid" class="stats-grid"></div>
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>安全拒绝审计日志（security_audit）</h3>
+                  <p class="muted">记录所有被拒绝的鉴权、越权路径、围栏冲突与范围校验事件。</p>
+                </div>
+                <button id="btn-refresh-audit" type="button" class="btn btn-secondary btn-sm">刷新审计</button>
+              </div>
+              <div id="audit-table-wrap" class="panel-body table-wrap"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Reusable Modal -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title">操作</h3>
+        <button id="modal-close" type="button" class="btn btn-ghost btn-sm" aria-label="关闭弹窗">关闭</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

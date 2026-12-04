@@ -827,15 +827,91 @@ export class ControlPlane {
   listPendingTodos(projectId?: string) {
     // Iron Law: always JOIN tasks to return acceptance_kind alongside approval.kind
     return this.storage.db.prepare(`
-      SELECT a.id, a.run_id, a.kind, a.seq, a.subject_digest, a.effect_class, a.expires_at,
-             t.id AS task_id, t.project_id, t.title, t.acceptance_kind, t.state AS task_state
+      SELECT a.id, a.run_id, a.kind, a.seq, a.subject_digest, a.effect_class, a.expires_at, a.proposal_json,
+             t.id AS task_id, t.project_id, t.title, t.acceptance_kind, t.state AS task_state,
+             p.name AS project_name
       FROM approvals a
       JOIN task_runs r ON r.id = a.run_id
       JOIN tasks t ON t.id = r.task_id
+      JOIN projects p ON p.id = t.project_id
       WHERE a.state = 'pending' AND a.expires_at > ?
         AND (? IS NULL OR t.project_id = ?)
       ORDER BY a.expires_at ASC, a.id ASC
     `).all(this.now(), projectId ?? null, projectId ?? null);
+  }
+
+  listTasks(projectId?: string) {
+    return this.storage.db.prepare(`
+      SELECT t.id, t.project_id, p.name AS project_name, t.title, t.state, t.acceptance_kind,
+             t.approval_base, t.version, t.created_at,
+             r.id AS latest_run_id, r.state AS latest_run_state, r.harness_id, r.harness_version,
+             r.duration_ms, r.token_in, r.token_out, r.cost_micro_usd, r.result_tree_sha,
+             (SELECT COUNT(*) FROM task_runs tr WHERE tr.task_id = t.id) AS run_count,
+             (SELECT COUNT(*) FROM experiment_groups eg WHERE eg.task_id = t.id) AS experiment_count
+      FROM tasks t
+      JOIN projects p ON p.id = t.project_id
+      LEFT JOIN task_runs r ON r.id = (
+        SELECT id FROM task_runs WHERE task_id = t.id ORDER BY attempt_no DESC LIMIT 1
+      )
+      WHERE (? IS NULL OR t.project_id = ?)
+      ORDER BY
+        CASE t.state
+          WHEN 'waiting_approval' THEN 0
+          WHEN 'review_required' THEN 0
+          WHEN 'blocked' THEN 0
+          WHEN 'running' THEN 1
+          WHEN 'queued' THEN 1
+          ELSE 2
+        END,
+        t.created_at DESC, t.id DESC
+      LIMIT 150
+    `).all(projectId ?? null, projectId ?? null);
+  }
+
+  getTaskDetail(taskId: string) {
+    const task = this.getTask(taskId);
+    const project = this.projects.get(task.project_id);
+    const scopeRow = this.storage.db
+      .prepare('SELECT paths_json FROM task_scope WHERE task_id = ?')
+      .get(task.id) as { paths_json: string } | undefined;
+    const scopePaths = scopeRow ? (JSON.parse(scopeRow.paths_json) as string[]) : [];
+    const runs = this.storage.db
+      .prepare('SELECT * FROM task_runs WHERE task_id = ? ORDER BY attempt_no DESC')
+      .all(task.id) as unknown as TaskRunRow[];
+    const approvals = this.storage.db.prepare(`
+      SELECT a.* FROM approvals a
+      JOIN task_runs r ON r.id = a.run_id
+      WHERE r.task_id = ?
+      ORDER BY a.expires_at DESC, a.seq DESC
+    `).all(task.id) as unknown as ApprovalRow[];
+    const experimentGroups = this.storage.db
+      .prepare('SELECT * FROM experiment_groups WHERE task_id = ? ORDER BY created_at DESC')
+      .all(task.id) as unknown as ExperimentGroupRow[];
+    const artifacts = this.storage.db
+      .prepare('SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at DESC')
+      .all(task.id);
+    return { task, project, scopePaths, runs, approvals, experimentGroups, artifacts };
+  }
+
+  async listProjectSkills(projectId: string) {
+    const project = this.projects.get(projectId);
+    return this.ledger.listRepoSkills(project.workspace_root);
+  }
+
+  async readProjectSkill(projectId: string, ref: { name: string; source: string; blobSha: string }) {
+    const project = this.projects.get(projectId);
+    return this.ledger.readRepoSkill(project.workspace_root, ref);
+  }
+
+  runtimeInfo() {
+    return {
+      env: currentEnvPlatform(),
+      allowedRoots: this.allowedRoots,
+      maxConcurrentRuns: this.maxConcurrentRuns,
+      activeGlobalSlots: this.activeGlobalSlotCount(),
+      adapters: this.adapters.listKinds(),
+      dataDir: this.storage.directory,
+    };
   }
 
   getTask(id: string): TaskRow {
