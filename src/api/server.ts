@@ -327,18 +327,29 @@ export interface ServerHandle {
   server: Server;
   origin: string;
   token: string;
+  instanceId: string;
   close: () => Promise<void>;
 }
 
 export async function startServer(
   core: ControlPlane,
-  options: { port?: number; host?: string; token?: string; feishu?: FeishuChannelService; toolsRoot?: string } = {},
+  options: {
+    port?: number;
+    host?: string;
+    token?: string;
+    instanceId?: string;
+    feishu?: FeishuChannelService;
+    toolsRoot?: string;
+    onShutdownRequested?: () => Promise<void> | void;
+  } = {},
 ): Promise<ServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8765;
   const token = options.token ?? randomBytes(32).toString('base64url');
+  const instanceId = options.instanceId ?? randomUUID();
   const feishu = options.feishu;
   const toolsRoot = options.toolsRoot ?? process.cwd();
+  const onShutdownRequested = options.onShutdownRequested;
   const sessionSecret = randomBytes(32).toString('base64url');
   let origin = '';
 
@@ -392,7 +403,7 @@ export async function startServer(
       }
 
       if (method === 'GET' && path === '/api/v1/health') {
-        sendJson(res, 200, { ok: true, version: '0.1.0' }, requestId);
+        sendJson(res, 200, { ok: true, version: '0.1.0', instanceId }, requestId);
         return;
       }
 
@@ -442,6 +453,18 @@ export async function startServer(
       if (!isAuthorized(req)) {
         core.audit.denied('http', path, 'auth_required', { requestId });
         sendJson(res, 401, { error: 'Unauthorized', requestId }, requestId);
+        return;
+      }
+
+      if (method === 'POST' && path === '/api/v1/system/shutdown') {
+        if (!onShutdownRequested) {
+          sendJson(res, 409, { error: 'Graceful remote shutdown is not enabled for this server instance', requestId }, requestId);
+          return;
+        }
+        sendJson(res, 202, { ok: true, shuttingDown: true, instanceId }, requestId);
+        setImmediate(() => {
+          void Promise.resolve(onShutdownRequested()).catch(() => {});
+        });
         return;
       }
 
@@ -796,6 +819,7 @@ export async function startServer(
     server,
     origin,
     token,
+    instanceId,
     close: async () => {
       closeRealtime();
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));

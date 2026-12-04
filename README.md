@@ -27,10 +27,27 @@ Local-first Control Plane for editing and scheduling Agents and Harnesses (v0.1 
 & npm.cmd run init-presets
 & npm.cmd run init-presets -- --probe
 
-# Start local authenticated Control Plane + Web Workbench UI (127.0.0.1:8765)
+# Start local authenticated Control Plane + Web Workbench UI in foreground (127.0.0.1:8765)
 & npm.cmd start -- --allow D:\AiSpace\Development
 # Opens at: http://127.0.0.1:8765/#access=<one-time-token>
+
+# Or run as a windowless Windows resident background daemon (with rotating logs, tray icon & optional logon autostart)
+& npm.cmd run daemon:start -- --allow D:\AiSpace\Development --tray
+& npm.cmd run daemon:status
+& npm.cmd run daemon:logs -- --lines 100 --follow
+& npm.cmd run daemon:open
+& npm.cmd run daemon:autostart -- enable
+& npm.cmd run daemon:stop
 ```
+
+## Windows Resident Mode (`src/runtime/daemon.ts`, `src/runtime/log-rotator.ts`, `scripts/agentos-tray.ps1`)
+
+Zero-dependency background service wrapper tailored for local Windows 24/7 operation (Feishu LongConn + Cron schedules):
+
+- **Windowless Background Lifecycle**: `daemon start|stop|restart|status|url|open|logs` runs `serve --daemon-worker` detached (`windowsHide: true`, `stdio: 'ignore'`) without locking out CLI control commands.
+- **Graceful Shutdown & PID-Reuse Guard**: `GET /api/v1/health` exposes a per-boot `instanceId` (no OS PID or paths leaked); `daemon stop` invokes authenticated `POST /api/v1/system/shutdown` so Feishu WS, active runs, and SQLite WAL close cleanly before falling back to `taskkill /T /F` only on verified instances (refusing to kill unverified recycled PIDs unless `--force`).
+- **In-Process Rotating Logs & Secret Redaction**: Writes timestamped logs to `<dataDir>/logs/agentos.log` (5 MiB × 5 archives, closed in-process before rename to avoid Win32 `EBUSY` handle locks) and automatically redacts `#access=`, `Bearer`, `sk-`, and secret JSON fields; the access token lives solely in `<dataDir>/daemon.token` (`0600`), never in `daemon-state.json` or logs.
+- **No-Admin Logon Autostart & System Tray**: `daemon autostart enable|disable|status` manages a windowless `AgentOS-Core.vbs` launcher in the user's Windows Startup folder (persisting non-secret options in `daemon-config.json`); `daemon tray` launches a zero-dependency PowerShell `.NET NotifyIcon` tray icon with live health badge, double-click Workbench open, log viewer, and restart/stop actions.
 
 ## Web Workbench UI (`src/api/public/`)
 
@@ -67,6 +84,6 @@ Zero-dependency Feishu Open API client + native `pbbp2` (proto2) WebSocket Long 
 - `src/domain/`: Pure domain types, canonical sorted-key JSON SHA-256 digest, cross-platform resource key normalization (`realpath` + Win32 case folding), structured `CoreError`.
 - `src/storage/`: Cross-platform SQLite `STRICT` + `WAL` + exclusive `storage-lock.sqlite` (28-table v4 schema with `direct_disk_write_bypass`, `token_source`, `write_enforcement`, and Eval Bench tables including `grading_claimed_at` CAS lease column), monotonic `resource_epochs` + `resource_locks` fencing manager, versioned `Project` / `Agent` / `Harness` registries with fail-closed `harness_capabilities` lookup, sanitized `security_audit`, transactional `events` + `outbox`, persistent `runtime_state`.
 - `src/workspace/`: Hardened `git` executor, `GitLedger` (`worktree add`, `write-tree`, parented `commit-tree -p` checkpoints under `refs/agentos/ckpt/`, `.gitignore` `ignored_touched` detection, `merge-base --is-ancestor` vs strict equality base lineage checks, L2 `read-tree --reset -u` replay, read-only tree reads & detached-worktree grader checkouts with safe `linkDirs` NTFS junction teardown), and `scope-guard`.
-- `src/runtime/`: Protocol-agnostic `RuntimeAdapter`, cross-platform `ProcessSupervisor` (Win32 `.cmd` shim & `taskkill /T /F` tree kill / POSIX process groups), `AcpAdapter` (JSON-RPC stdio + `fs/*`, `terminal/*`, `session/request_permission` bridge + explicit `provider-usage` vs `context-delta` token source tagging), shared online `capability-prober`, read-only HTTP `ProposalAdapter`, and `FakeDeterministicAdapter`.
+- `src/runtime/`: Protocol-agnostic `RuntimeAdapter`, cross-platform `ProcessSupervisor` (Win32 `.cmd` shim & `taskkill /T /F` tree kill / POSIX process groups), `AcpAdapter` (JSON-RPC stdio + `fs/*`, `terminal/*`, `session/request_permission` bridge + explicit `provider-usage` vs `context-delta` token source tagging), shared online `capability-prober`, read-only HTTP `ProposalAdapter`, `FakeDeterministicAdapter`, in-process `RotatingFileLogger`, and `DaemonManager` (plus zero-dependency Win32 `scripts/agentos-tray.ps1`).
 - `src/core/`: `SchedulingPolicy` (task-level routing override, experiment-group slot quota, approval suspension yielding global slot while retaining session/worktree lock, Proposal path intersection mutex), `evaluateCapabilityGate` fail-closed execution gate, `evaluateTokenComparison` cross-source guard, `EvalBenchService`, deterministic L1/L2 recovery, `CronScheduler`, and `ControlPlane`.
-- `src/api/`, `src/channels/feishu/`, `src/cli/`, & `test/`: Authenticated `127.0.0.1` REST + Cookie/WebSocket server, zero-build Web Workbench UI, Feishu `pbbp2` Long Connection + Outbox approval channel, local CLI (`init-presets`, `harness probe`, `feishu`, `eval` / `eval cancel`), and 12 automated test suites (26 tests, including real `index.html` + `app.js` DOM assertions).
+- `src/api/`, `src/channels/feishu/`, `src/cli/`, & `test/`: Authenticated `127.0.0.1` REST + Cookie/WebSocket server (including `POST /api/v1/system/shutdown`), zero-build Web Workbench UI, Feishu `pbbp2` Long Connection + Outbox approval channel, local CLI (`daemon`, `init-presets`, `harness probe`, `feishu`, `eval` / `eval cancel`), and 13 automated test suites (30 tests, including real `index.html` + `app.js` DOM assertions and live Windows detached daemon E2E).

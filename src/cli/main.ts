@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { config as loadEnv } from 'dotenv';
 import { startServer } from '../api/server.js';
@@ -12,7 +12,9 @@ import { initDomesticPresets } from '../core/presets.js';
 import type { AcceptanceKind, AdapterKind } from '../domain/types.js';
 import { AcpAdapter } from '../runtime/acp-adapter.js';
 import { RuntimeAdapterRegistry } from '../runtime/adapter.js';
+import { DaemonManager } from '../runtime/daemon.js';
 import { FakeDeterministicAdapter } from '../runtime/fake-adapter.js';
+import { RotatingFileLogger } from '../runtime/log-rotator.js';
 import { ProposalAdapter } from '../runtime/proposal-adapter.js';
 import { openStorage } from '../storage/database.js';
 
@@ -34,6 +36,15 @@ function printHelp(): void {
     '',
     'Commands:',
     '  serve [--allow <root> ...] [--data-dir <dir>] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu]',
+    '  daemon start [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu] [--open] [--tray] [--data-dir <dir>]',
+    '  daemon stop [--force] [--data-dir <dir>]',
+    '  daemon restart [--allow <root> ...] [--port 8765] [--env-file .env] [--no-feishu] [--data-dir <dir>]',
+    '  daemon status [--data-dir <dir>]',
+    '  daemon logs [--lines 100] [--follow] [--data-dir <dir>]',
+    '  daemon url [--data-dir <dir>]',
+    '  daemon open [--data-dir <dir>]',
+    '  daemon tray [--data-dir <dir>]',
+    '  daemon autostart [status|enable|disable] [--allow <root> ...] [--port 8765] [--env-file .env] [--no-feishu] [--data-dir <dir>]',
     '  status [--data-dir <dir>]',
     '  init-presets [--force] [--probe] [--only id1,id2] [--data-dir <dir>] [--env-file .env]',
     '  feishu status [--env-file .env] [--data-dir <dir>]',
@@ -95,6 +106,13 @@ async function main(): Promise<void> {
       variants: { type: 'string' },
       'max-slots': { type: 'string' },
       wait: { type: 'boolean' },
+      'daemon-worker': { type: 'boolean' },
+      'instance-id': { type: 'string' },
+      lines: { type: 'string' },
+      follow: { type: 'boolean' },
+      open: { type: 'boolean' },
+      tray: { type: 'boolean' },
+      'startup-dir': { type: 'string' },
     },
   });
 
@@ -103,25 +121,216 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (values['env-file']) {
-    const res = loadEnv({ path: values['env-file'], quiet: true });
-    if (res.error) throw res.error;
-  } else {
-    const defaultEnv = join(process.cwd(), '.env');
-    if (existsSync(defaultEnv)) loadEnv({ path: defaultEnv, quiet: true });
-  }
-
   const dataDir = values['data-dir'] ?? defaultDataDir();
   const allowedRoots = values.allow ?? [];
   const cmd = positionals[0];
   const sub = positionals[1];
 
-  const storage = openStorage(dataDir);
-  const core = new ControlPlane(storage, createDefaultRegistry(), {
-    allowedRoots,
-    maxConcurrentRuns: values['max-concurrent-runs'] ? Number(values['max-concurrent-runs']) : 3,
-    autoStartTimer: cmd === 'serve',
-  });
+  // Handle `daemon` management commands BEFORE opening SQLite so CLI never contends with the daemon's exclusive lock!
+  if (cmd === 'daemon') {
+    const daemon = new DaemonManager({
+      dataDir,
+      toolsRoot: process.cwd(),
+      startupDir: values['startup-dir'],
+    });
+
+    const configOverrides = {
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+      ...(allowedRoots.length > 0 ? { allow: allowedRoots } : {}),
+      ...(values['max-concurrent-runs'] !== undefined ? { maxConcurrentRuns: Number(values['max-concurrent-runs']) } : {}),
+      ...(values['env-file'] ? { envFile: resolve(values['env-file']) } : {}),
+      ...(values['no-feishu'] !== undefined ? { noFeishu: Boolean(values['no-feishu']) } : {}),
+    };
+
+    if (sub === 'start') {
+      const res = await daemon.start(configOverrides);
+      console.log(JSON.stringify({
+        alreadyRunning: res.alreadyRunning,
+        pid: res.status.state?.pid ?? null,
+        origin: res.status.state?.origin ?? null,
+        logFile: res.status.logFile,
+        feishuEnabled: res.status.state?.feishuEnabled ?? false,
+        overview: res.status.overview,
+      }, null, 2));
+      if (res.workbenchUrl) {
+        console.log(`AgentOS Workbench: ${res.workbenchUrl}`);
+      }
+      if (values.open) {
+        await daemon.openWorkbench();
+      }
+      if (values.tray) {
+        const trayRes = daemon.launchTray();
+        console.log(`Windows System Tray launched (pid=${trayRes.pid ?? 'detached'})`);
+      }
+      return;
+    }
+
+    if (sub === 'stop') {
+      const res = await daemon.stop({ force: Boolean(values.force) });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (sub === 'restart') {
+      const res = await daemon.restart(configOverrides);
+      console.log(JSON.stringify({
+        stop: res.stop,
+        pid: res.start.status.state?.pid ?? null,
+        origin: res.start.status.state?.origin ?? null,
+        logFile: res.start.status.logFile,
+        overview: res.start.status.overview,
+      }, null, 2));
+      if (res.start.workbenchUrl) {
+        console.log(`AgentOS Workbench: ${res.start.workbenchUrl}`);
+      }
+      return;
+    }
+
+    if (sub === 'status' || !sub) {
+      const st = await daemon.getStatus({ includeOverview: true });
+      console.log(JSON.stringify(st, null, 2));
+      if (!st.running) process.exitCode = 1;
+      return;
+    }
+
+    if (sub === 'url') {
+      const res = await daemon.getWorkbenchUrl();
+      console.log(res.url);
+      return;
+    }
+
+    if (sub === 'open') {
+      const res = await daemon.openWorkbench();
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (sub === 'tray') {
+      const res = daemon.launchTray();
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (sub === 'autostart') {
+      const action = positionals[2] ?? 'status';
+      if (action === 'enable') {
+        console.log(JSON.stringify(daemon.enableAutostart(configOverrides), null, 2));
+        return;
+      }
+      if (action === 'disable') {
+        console.log(JSON.stringify(daemon.disableAutostart(), null, 2));
+        return;
+      }
+      if (action === 'status') {
+        console.log(JSON.stringify(daemon.autostartStatus(), null, 2));
+        return;
+      }
+      throw new Error('Usage: daemon autostart [status|enable|disable]');
+    }
+
+    if (sub === 'logs') {
+      const lineCount = values.lines !== undefined ? Number(values.lines) : 100;
+      const tail = daemon.readLogs(lineCount);
+      if (tail.length > 0) {
+        console.log(tail.join('\n'));
+      } else {
+        console.log(`(no log lines yet at ${daemon.logFile})`);
+      }
+      if (!values.follow) return;
+
+      let offset = existsSync(daemon.logFile) ? statSync(daemon.logFile).size : 0;
+      const poll = setInterval(() => {
+        try {
+          if (!existsSync(daemon.logFile)) {
+            offset = 0;
+            return;
+          }
+          const size = statSync(daemon.logFile).size;
+          if (size < offset) offset = 0; // Rotated
+          if (size > offset) {
+            const len = size - offset;
+            const buf = Buffer.alloc(len);
+            const fd = openSync(daemon.logFile, 'r');
+            try {
+              const read = readSync(fd, buf, 0, len, offset);
+              if (read > 0) {
+                process.stdout.write(buf.subarray(0, read).toString('utf8'));
+                offset += read;
+              }
+            } finally {
+              closeSync(fd);
+            }
+          }
+        } catch {
+          // Ignore transient rotation read race
+        }
+      }, 400);
+      await new Promise<void>((resolveWait) => {
+        const finish = () => {
+          clearInterval(poll);
+          resolveWait();
+        };
+        process.once('SIGINT', finish);
+        process.once('SIGTERM', finish);
+      });
+      return;
+    }
+
+    throw new Error(`Unknown daemon subcommand: ${sub}`);
+  }
+
+  const isDaemonWorker = cmd === 'serve' && Boolean(values['daemon-worker']);
+  const daemonManager = isDaemonWorker ? new DaemonManager({ dataDir, toolsRoot: process.cwd() }) : null;
+  let daemonLogger: RotatingFileLogger | null = null;
+  let restoreStreams: (() => void) | null = null;
+
+  if (isDaemonWorker && daemonManager) {
+    const maxBytes = process.env.AGENTOS_LOG_MAX_BYTES ? Number(process.env.AGENTOS_LOG_MAX_BYTES) : undefined;
+    const maxFiles = process.env.AGENTOS_LOG_MAX_FILES ? Number(process.env.AGENTOS_LOG_MAX_FILES) : undefined;
+    daemonLogger = new RotatingFileLogger({
+      filePath: daemonManager.logFile,
+      maxBytes: maxBytes && Number.isFinite(maxBytes) ? maxBytes : undefined,
+      maxFiles: maxFiles && Number.isFinite(maxFiles) ? maxFiles : undefined,
+    });
+    restoreStreams = daemonLogger.captureProcessStreams();
+    process.on('uncaughtException', (err) => {
+      daemonLogger?.writeLine('ERR', `Uncaught exception: ${err.stack ?? err.message}`);
+    });
+    process.on('unhandledRejection', (reason) => {
+      daemonLogger?.writeLine('ERR', `Unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`);
+    });
+  }
+
+  let resolvedEnvFile: string | null = null;
+  if (values['env-file']) {
+    resolvedEnvFile = resolve(values['env-file']);
+    const res = loadEnv({ path: resolvedEnvFile, quiet: true });
+    if (res.error) throw res.error;
+  } else {
+    const defaultEnv = join(process.cwd(), '.env');
+    if (existsSync(defaultEnv)) {
+      resolvedEnvFile = defaultEnv;
+      loadEnv({ path: defaultEnv, quiet: true });
+    }
+  }
+
+  let storage: ReturnType<typeof openStorage>;
+  let core: ControlPlane;
+  try {
+    storage = openStorage(dataDir);
+    core = new ControlPlane(storage, createDefaultRegistry(), {
+      allowedRoots,
+      maxConcurrentRuns: values['max-concurrent-runs'] ? Number(values['max-concurrent-runs']) : 3,
+      autoStartTimer: cmd === 'serve',
+    });
+  } catch (err) {
+    if (daemonLogger) {
+      daemonLogger.writeLine('ERR', `Startup failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+      restoreStreams?.();
+      daemonLogger.close();
+    }
+    throw err;
+  }
 
   const createFeishuFromEnv = (enableLongConn: boolean): FeishuChannelService | undefined => {
     if (values['no-feishu']) return undefined;
@@ -141,30 +350,90 @@ async function main(): Promise<void> {
   };
 
   if (cmd === 'serve') {
-    const port = values.port ? Number(values.port) : 8765;
-    const feishu = createFeishuFromEnv(true);
-    if (feishu) {
-      await feishu.start();
+    const port = values.port !== undefined ? Number(values.port) : 8765;
+    let feishu: FeishuChannelService | undefined;
+    let handle: Awaited<ReturnType<typeof startServer>> | undefined;
+    let closing = false;
+
+    const shutdown = async (reason = 'signal') => {
+      if (closing) return;
+      closing = true;
+      if (isDaemonWorker) {
+        console.log(`Shutting down AgentOS daemon (reason=${reason})...`);
+      }
+      try {
+        feishu?.stop();
+        if (handle) await handle.close();
+        await core.shutdown();
+        storage.close();
+      } finally {
+        if (daemonManager && handle) {
+          daemonManager.cleanupRuntimeFiles(handle.instanceId);
+        }
+        restoreStreams?.();
+        daemonLogger?.close();
+        if (isDaemonWorker) {
+          process.exit(0);
+        }
+      }
+    };
+
+    try {
+      feishu = createFeishuFromEnv(true);
+      if (feishu) {
+        await feishu.start();
+      }
+      handle = await startServer(core, {
+        port,
+        feishu,
+        instanceId: values['instance-id'],
+        onShutdownRequested: () => shutdown('http_shutdown'),
+      });
+    } catch (err) {
+      if (daemonLogger) {
+        daemonLogger.writeLine('ERR', `Server startup failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+      }
+      feishu?.stop();
+      await core.shutdown();
+      storage.close();
+      restoreStreams?.();
+      daemonLogger?.close();
+      throw err;
     }
-    const handle = await startServer(core, { port, feishu });
-    console.log(`AgentOS Workbench: ${handle.origin}/#access=${handle.token}`);
-    console.log(`Access Token: ${handle.token}`);
-    console.log(`Data Dir: ${storage.directory}`);
+
+    if (isDaemonWorker && daemonManager) {
+      const actualPort = Number(new URL(handle.origin).port) || port;
+      daemonManager.writeRuntimeFiles(
+        {
+          pid: process.pid,
+          instanceId: handle.instanceId,
+          origin: handle.origin,
+          port: actualPort,
+          startedAt: Date.now(),
+          dataDir: storage.directory,
+          allowedRoots,
+          envFile: resolvedEnvFile,
+          feishuEnabled: Boolean(feishu),
+          logFile: daemonManager.logFile,
+          nodeVersion: process.version,
+          appVersion: '0.1.0',
+        },
+        handle.token,
+      );
+      // Token is intentionally NEVER logged to disk (stored solely in daemon.token)
+      console.log(`AgentOS daemon listening at ${handle.origin} (pid=${process.pid}, instance=${handle.instanceId.slice(0, 8)}, dataDir=${storage.directory})`);
+    } else {
+      console.log(`AgentOS Workbench: ${handle.origin}/#access=${handle.token}`);
+      console.log(`Access Token: ${handle.token}`);
+      console.log(`Data Dir: ${storage.directory}`);
+    }
+
     if (feishu) {
       const st = feishu.getStatus();
       console.log(`Feishu Channel: ${st.bot?.appName ?? 'configured'} | LongConn=${st.longConn.state} | Target=${st.target ? `${st.target.receiveIdType}:${st.target.receiveId}` : 'unbound (send /bind to bot)'}`);
     }
-    let closing = false;
-    const shutdown = async () => {
-      if (closing) return;
-      closing = true;
-      feishu?.stop();
-      await handle.close();
-      await core.shutdown();
-      storage.close();
-    };
-    process.once('SIGINT', () => { void shutdown(); });
-    process.once('SIGTERM', () => { void shutdown(); });
+    process.once('SIGINT', () => { void shutdown('SIGINT'); });
+    process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
     return;
   }
 
