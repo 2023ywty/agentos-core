@@ -17,6 +17,8 @@ import { FakeDeterministicAdapter } from '../runtime/fake-adapter.js';
 import { RotatingFileLogger } from '../runtime/log-rotator.js';
 import { ProposalAdapter } from '../runtime/proposal-adapter.js';
 import { openStorage } from '../storage/database.js';
+import { detectVerifiedDaemon } from './daemon-client.js';
+import { dispatchViaDaemon, parseWorktreeConfigPatch } from './daemon-proxy.js';
 
 function createDefaultRegistry(): RuntimeAdapterRegistry {
   const registry = new RuntimeAdapterRegistry();
@@ -63,6 +65,14 @@ function printHelp(): void {
     '  eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--data-dir <dir>]',
     '  eval report <batchId> [--data-dir <dir>]',
     '  eval cancel <batchId> [--data-dir <dir>]',
+    '  worktree status [--data-dir <dir>]',
+    '  worktree gc [--dry-run] [--all] [--include-review] [--data-dir <dir>]',
+    '  worktree config [--auto on|off] [--retention-hours <h>] [--interval-minutes <m>] [--orphan-cooldown <m>] [--warn-disk-mb <mb>] [--data-dir <dir>]',
+    '',
+    'Daemon Proxy Flags (all business commands):',
+    '  Auto-forwards to running daemon when verified healthy on loopback (no SQLite lock conflict).',
+    '  --local            Force direct local SQLite access (skip daemon auto-proxy)',
+    '  --require-daemon   Fail fast if no verified daemon is running for --data-dir',
   ].join('\n'));
 }
 
@@ -113,6 +123,16 @@ async function main(): Promise<void> {
       open: { type: 'boolean' },
       tray: { type: 'boolean' },
       'startup-dir': { type: 'string' },
+      local: { type: 'boolean' },
+      'require-daemon': { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+      all: { type: 'boolean' },
+      'include-review': { type: 'boolean' },
+      auto: { type: 'string' },
+      'retention-hours': { type: 'string' },
+      'interval-minutes': { type: 'string' },
+      'orphan-cooldown': { type: 'string' },
+      'warn-disk-mb': { type: 'string' },
     },
   });
 
@@ -277,6 +297,22 @@ async function main(): Promise<void> {
     }
 
     throw new Error(`Unknown daemon subcommand: ${sub}`);
+  }
+
+  // Auto-proxy business commands to a verified running daemon BEFORE opening SQLite
+  if (cmd !== 'serve') {
+    if (values.local && values['require-daemon']) {
+      throw new Error('Cannot combine --local and --require-daemon');
+    }
+    if (!values.local) {
+      const daemonClient = await detectVerifiedDaemon(dataDir);
+      if (daemonClient) {
+        const handled = await dispatchViaDaemon(daemonClient, positionals, values);
+        if (handled) return;
+      } else if (values['require-daemon']) {
+        throw new Error(`No verified healthy AgentOS daemon is running for ${dataDir}. Run "daemon start" first or omit --require-daemon.`);
+      }
+    }
   }
 
   const isDaemonWorker = cmd === 'serve' && Boolean(values['daemon-worker']);
@@ -649,6 +685,31 @@ async function main(): Promise<void> {
       const batchId = positionals[2];
       if (!batchId) throw new Error('Usage: eval cancel <batchId>');
       console.log(JSON.stringify(core.evals.cancelBatch(batchId, 'cli-owner'), null, 2));
+      return;
+    }
+
+    if (cmd === 'worktree' && (sub === 'status' || !sub)) {
+      console.log(JSON.stringify(core.worktrees.inspect(), null, 2));
+      return;
+    }
+
+    if (cmd === 'worktree' && sub === 'gc') {
+      const result = await core.worktrees.gc({
+        dryRun: Boolean(values['dry-run']),
+        includeRetentionWindow: Boolean(values.all),
+        includeReviewRequired: Boolean(values['include-review']),
+        trigger: 'manual',
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+
+    if (cmd === 'worktree' && sub === 'config') {
+      const patch = parseWorktreeConfigPatch(values);
+      const config = Object.keys(patch).length > 0
+        ? core.worktrees.updateConfig(patch)
+        : core.worktrees.getConfig();
+      console.log(JSON.stringify({ config }, null, 2));
       return;
     }
 

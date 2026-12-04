@@ -1,0 +1,404 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { FeishuReceiveIdType } from '../channels/feishu/client.js';
+import type { AcceptanceKind, AdapterKind } from '../domain/types.js';
+import type { WorktreeGcConfig } from '../core/worktree-gc.js';
+import type { DaemonClient } from './daemon-client.js';
+
+export interface CliParsedValues {
+  allow?: string[];
+  id?: string;
+  kind?: string;
+  name?: string;
+  bin?: string;
+  args?: string;
+  'env-refs'?: string;
+  project?: string;
+  harness?: string;
+  agent?: string;
+  instructions?: string;
+  title?: string;
+  desc?: string;
+  paths?: string;
+  'acceptance-kind'?: string;
+  feedback?: string;
+  out?: string;
+  branch?: string;
+  'auto-accept'?: boolean;
+  'id-type'?: string;
+  owner?: string;
+  test?: boolean;
+  force?: boolean;
+  probe?: boolean;
+  only?: string;
+  timeout?: string;
+  file?: string;
+  variants?: string;
+  'max-slots'?: string;
+  wait?: boolean;
+  'dry-run'?: boolean;
+  all?: boolean;
+  'include-review'?: boolean;
+  auto?: string;
+  'retention-hours'?: string;
+  'interval-minutes'?: string;
+  'orphan-cooldown'?: string;
+  'warn-disk-mb'?: string;
+}
+
+export function parseWorktreeConfigPatch(values: CliParsedValues): Partial<WorktreeGcConfig> {
+  const patch: Partial<WorktreeGcConfig> = {};
+  if (values.auto !== undefined) {
+    const v = values.auto.trim().toLowerCase();
+    if (v === 'on' || v === 'true' || v === '1') patch.autoEnabled = true;
+    else if (v === 'off' || v === 'false' || v === '0') patch.autoEnabled = false;
+    else throw new Error('Invalid --auto value; expected on|off (or true|false)');
+  }
+  if (values['retention-hours'] !== undefined) patch.retentionHours = Number(values['retention-hours']);
+  if (values['interval-minutes'] !== undefined) patch.intervalMinutes = Number(values['interval-minutes']);
+  if (values['orphan-cooldown'] !== undefined) patch.orphanCooldownMinutes = Number(values['orphan-cooldown']);
+  if (values['warn-disk-mb'] !== undefined) patch.warnDiskMb = Number(values['warn-disk-mb']);
+  return patch;
+}
+
+/**
+ * Executes a business CLI command by forwarding it over authenticated loopback HTTP
+ * to the verified running AgentOS daemon, avoiding SQLite exclusive-lock contention.
+ */
+export async function dispatchViaDaemon(
+  client: DaemonClient,
+  positionals: string[],
+  values: CliParsedValues,
+): Promise<boolean> {
+  const cmd = positionals[0];
+  const sub = positionals[1];
+
+  if (cmd === 'status') {
+    const ov = await client.getJson<{
+      info: { dataDir: string };
+      projects: unknown[];
+      harnesses: unknown[];
+      agents: unknown[];
+      pendingTodos: unknown[];
+      feishu: unknown;
+    }>('/api/v1/overview');
+    console.log(JSON.stringify({
+      via: 'daemon',
+      origin: client.origin,
+      pid: client.state.pid,
+      dataDir: ov.info.dataDir,
+      projects: ov.projects,
+      harnesses: ov.harnesses,
+      agents: ov.agents,
+      pendingApprovals: ov.pendingTodos,
+      feishu: ov.feishu,
+    }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'init-presets') {
+    const onlyIds = values.only ? values.only.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+    const probeTimeout = values.timeout ? Number(values.timeout) : undefined;
+    const reqTimeoutMs = values.probe ? Math.max(180_000, (probeTimeout ?? 60_000) * 4) : 60_000;
+    const res = await client.postJson<{ items: unknown[]; harnesses: unknown[]; capabilities: unknown[] }>(
+      '/api/v1/harnesses/init-presets',
+      {
+        forceUpdate: Boolean(values.force),
+        runProbes: Boolean(values.probe),
+        onlyIds,
+        ...(probeTimeout !== undefined ? { timeoutMs: probeTimeout } : {}),
+      },
+      { timeoutMs: reqTimeoutMs },
+    );
+    console.log(JSON.stringify({ via: 'daemon', items: res.items }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'feishu' && sub === 'status') {
+    const st = await client.getJson<{ feishu: { configured: boolean; bot?: unknown; [k: string]: unknown } }>(
+      '/api/v1/channels/feishu/status',
+    );
+    if (!st.feishu?.configured) {
+      throw new Error('Feishu channel is not configured on the running daemon');
+    }
+    const chatsRes = await client.getJson<{ chats: unknown[] }>('/api/v1/channels/feishu/chats');
+    console.log(JSON.stringify({ via: 'daemon', ...st.feishu, chats: chatsRes.chats }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'feishu' && sub === 'bind') {
+    const receiveId = positionals[2];
+    if (!receiveId) {
+      throw new Error('Usage: feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test]');
+    }
+    const receiveIdType = (values['id-type'] as FeishuReceiveIdType | undefined)
+      ?? (receiveId.startsWith('ou_') ? 'open_id' : 'chat_id');
+    const res = await client.postJson<Record<string, unknown>>('/api/v1/channels/feishu/target', {
+      receiveId,
+      receiveIdType,
+      ownerOpenId: values.owner,
+      testSend: Boolean(values.test),
+    });
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'project' && sub === 'add') {
+    const target = positionals[2];
+    if (!target) throw new Error('Usage: project add <absPath> [--name <name>]');
+    if (values.allow && values.allow.length > 0) {
+      console.error(
+        `Note: forwarding to running daemon (${client.origin}); project authorization uses the daemon's configured allowedRoots. Restart daemon with --allow if you need to add a new root.`,
+      );
+    }
+    const res = await client.postJson<{ project: unknown }>('/api/v1/projects', {
+      path: resolve(target),
+      ...(values.name ? { name: values.name } : {}),
+    });
+    console.log(JSON.stringify(res.project, null, 2));
+    return true;
+  }
+
+  if (cmd === 'harness' && sub === 'add') {
+    if (!values.kind || !values.name || !values.bin) {
+      throw new Error('Usage: harness add --kind <acp|proposal|fake> --name <name> --bin <binOrUrl>');
+    }
+    const res = await client.postJson<{ harness: unknown }>('/api/v1/harnesses', {
+      ...(values.id ? { id: values.id } : {}),
+      adapterKind: values.kind as AdapterKind,
+      name: values.name,
+      binOrUrl: values.bin,
+      args: values.args ? values.args.split(',').filter(Boolean) : [],
+      envRefs: values['env-refs'] ? values['env-refs'].split(',').filter(Boolean) : [],
+    });
+    console.log(JSON.stringify(res.harness, null, 2));
+    return true;
+  }
+
+  if (cmd === 'harness' && sub === 'probe') {
+    const harnessId = positionals[2];
+    if (!harnessId) throw new Error('Usage: harness probe <harnessId> [--timeout <ms>]');
+    const timeoutMs = values.timeout ? Number(values.timeout) : undefined;
+    const res = await client.postJson<{ ok: boolean; report: { ok: boolean }; capabilities: unknown }>(
+      `/api/v1/harnesses/${encodeURIComponent(harnessId)}/probe`,
+      timeoutMs !== undefined ? { timeoutMs } : {},
+      { timeoutMs: Math.max(150_000, (timeoutMs ?? 60_000) + 30_000) },
+    );
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.report?.ok) process.exitCode = 1;
+    return true;
+  }
+
+  if (cmd === 'agent' && sub === 'add') {
+    if (!values.project || !values.name || !values.harness) {
+      throw new Error('Usage: agent add --project <id> --name <name> --harness <id>');
+    }
+    const res = await client.postJson<{ agent: unknown }>('/api/v1/agents', {
+      projectId: values.project,
+      name: values.name,
+      defaultHarnessId: values.harness,
+      instructions: values.instructions ?? '',
+    });
+    console.log(JSON.stringify(res.agent, null, 2));
+    return true;
+  }
+
+  if (cmd === 'task' && sub === 'submit') {
+    if (!values.project || !values.title || !values.desc) {
+      throw new Error('Usage: task submit --project <id> --title <t> --desc <d>');
+    }
+    const res = await client.postJson<Record<string, unknown>>(
+      '/api/v1/tasks',
+      {
+        projectId: values.project,
+        title: values.title,
+        description: values.desc,
+        ...(values.harness ? { harnessId: values.harness } : {}),
+        ...(values.agent ? { agentId: values.agent } : {}),
+        ...(values.paths ? { paths: values.paths.split(',').filter(Boolean) } : {}),
+        ...(values['acceptance-kind'] ? { acceptanceKind: values['acceptance-kind'] as AcceptanceKind } : {}),
+      },
+      { idempotencyKey: `cli-${randomUUID()}` },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'approval' && sub === 'list') {
+    const res = await client.getJson<{ approvals: unknown[] }>('/api/v1/approvals');
+    console.log(JSON.stringify(res.approvals, null, 2));
+    return true;
+  }
+
+  if (cmd === 'approval' && sub === 'decide') {
+    const [id, digest, decision] = [positionals[2], positionals[3], positionals[4]];
+    if (!id || !digest || (decision !== 'approve' && decision !== 'reject')) {
+      throw new Error('Usage: approval decide <id> <digest> <approve|reject>');
+    }
+    const res = await client.postJson<{ approval: unknown }>(
+      `/api/v1/approvals/${encodeURIComponent(id)}/decide`,
+      {
+        digest,
+        decision,
+        decidedBy: 'cli-owner',
+        ...(values.feedback ? { feedbackTag: values.feedback } : {}),
+      },
+    );
+    console.log(JSON.stringify(res.approval, null, 2));
+    return true;
+  }
+
+  if (cmd === 'run' && sub === 'diff') {
+    const runId = positionals[2];
+    if (!runId) throw new Error('Usage: run diff <runId>');
+    const diff = await client.getJson<unknown>(`/api/v1/runs/${encodeURIComponent(runId)}/diff`);
+    console.log(JSON.stringify(diff, null, 2));
+    return true;
+  }
+
+  if (cmd === 'run' && sub === 'patch') {
+    const runId = positionals[2];
+    if (!runId) throw new Error('Usage: run patch <runId> [--out <file>]');
+    const { text, headers } = await client.getTextWithHeaders(`/api/v1/runs/${encodeURIComponent(runId)}/patch`);
+    if (values.out) {
+      writeFileSync(values.out, text, 'utf8');
+      console.log(JSON.stringify({
+        via: 'daemon',
+        written: values.out,
+        runBase: headers.get('x-run-base'),
+        treeSha: headers.get('x-tree-sha'),
+      }, null, 2));
+    } else {
+      process.stdout.write(text);
+    }
+    return true;
+  }
+
+  if (cmd === 'run' && sub === 'apply-branch') {
+    const runId = positionals[2];
+    if (!runId) throw new Error('Usage: run apply-branch <runId> [--branch <name>] [--auto-accept]');
+    const applied = await client.postJson<unknown>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/apply-branch`,
+      {
+        ...(values.branch ? { branchName: values.branch } : {}),
+        autoAccept: Boolean(values['auto-accept']),
+        decidedBy: 'cli-owner',
+      },
+    );
+    console.log(JSON.stringify(applied, null, 2));
+    return true;
+  }
+
+  if (cmd === 'eval' && sub === 'suite-create') {
+    if (!values.project || !values.name || !values.file) {
+      throw new Error('Usage: eval suite-create --project <id> --name <name> --file <cases.json>');
+    }
+    const parsed = JSON.parse(readFileSync(values.file, 'utf8')) as { description?: string; cases: unknown[] } | unknown[];
+    const cases = Array.isArray(parsed) ? parsed : parsed.cases;
+    const description = Array.isArray(parsed) ? '' : (parsed.description ?? '');
+    const created = await client.postJson<unknown>('/api/v1/evals/suites', {
+      projectId: values.project,
+      name: values.name,
+      description,
+      cases,
+    });
+    console.log(JSON.stringify(created, null, 2));
+    return true;
+  }
+
+  if (cmd === 'eval' && sub === 'run') {
+    const suiteId = positionals[2];
+    if (!suiteId || !values.variants) {
+      throw new Error('Usage: eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait]');
+    }
+    const variants = values.variants
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((harnessId) => ({ label: harnessId, harnessId }));
+    const started = await client.postJson<{ batch: { id: string } }>(
+      `/api/v1/evals/suites/${encodeURIComponent(suiteId)}/run`,
+      {
+        variants,
+        maxSlots: values['max-slots'] ? Number(values['max-slots']) : 1,
+        createdBy: 'cli-owner',
+      },
+      { timeoutMs: 120_000 },
+    );
+    if (!values.wait) {
+      console.log(JSON.stringify({ via: 'daemon', ...started }, null, 2));
+      return true;
+    }
+
+    const waitTimeoutMs = values.timeout ? Number(values.timeout) : 15 * 60_000;
+    const deadline = Date.now() + waitTimeoutMs;
+    while (true) {
+      const report = await client.getJson<{ batch: { state: string } }>(
+        `/api/v1/evals/batches/${encodeURIComponent(started.batch.id)}`,
+        { timeoutMs: 12 * 60_000 },
+      );
+      if (report.batch.state !== 'running') {
+        console.log(JSON.stringify(report, null, 2));
+        return true;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for eval batch ${started.batch.id} after ${waitTimeoutMs}ms`);
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+
+  if (cmd === 'eval' && sub === 'report') {
+    const batchId = positionals[2];
+    if (!batchId) throw new Error('Usage: eval report <batchId>');
+    const report = await client.getJson<unknown>(
+      `/api/v1/evals/batches/${encodeURIComponent(batchId)}`,
+      { timeoutMs: 12 * 60_000 },
+    );
+    console.log(JSON.stringify(report, null, 2));
+    return true;
+  }
+
+  if (cmd === 'eval' && sub === 'cancel') {
+    const batchId = positionals[2];
+    if (!batchId) throw new Error('Usage: eval cancel <batchId>');
+    const res = await client.postJson<unknown>(`/api/v1/evals/batches/${encodeURIComponent(batchId)}/cancel`, {});
+    console.log(JSON.stringify(res, null, 2));
+    return true;
+  }
+
+  if (cmd === 'worktree' && (sub === 'status' || !sub)) {
+    const res = await client.getJson<{ storage: unknown }>('/api/v1/system/storage');
+    console.log(JSON.stringify({ via: 'daemon', ...((res.storage ?? {}) as object) }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'worktree' && sub === 'gc') {
+    const res = await client.postJson<{ result: unknown; storage: unknown }>(
+      '/api/v1/system/worktrees/gc',
+      {
+        dryRun: Boolean(values['dry-run']),
+        includeRetentionWindow: Boolean(values.all),
+        includeReviewRequired: Boolean(values['include-review']),
+      },
+      { timeoutMs: 120_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...((res.result ?? {}) as object) }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'worktree' && sub === 'config') {
+    const patch = parseWorktreeConfigPatch(values);
+    if (Object.keys(patch).length === 0) {
+      const res = await client.getJson<{ storage: { config: unknown } }>('/api/v1/system/storage');
+      console.log(JSON.stringify({ via: 'daemon', config: res.storage.config }, null, 2));
+    } else {
+      const res = await client.postJson<{ config: unknown }>('/api/v1/system/worktrees/config', patch);
+      console.log(JSON.stringify({ via: 'daemon', config: res.config }, null, 2));
+    }
+    return true;
+  }
+
+  return false;
+}

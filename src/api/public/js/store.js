@@ -112,11 +112,26 @@ export async function downloadRunPatch(runId) {
   }
 }
 
+export async function loadStorage(options = {}) {
+  try {
+    const res = await api('/api/v1/system/storage');
+    if (!state.authenticated) return;
+    state.storageOverview = res.storage ?? null;
+    if (state.view === 'audit') hooks.renderAuditView();
+  } catch (err) {
+    if (!options.quiet && state.authenticated) toast(err.message || '加载存储水位失败', 'danger');
+  }
+}
+
 export async function loadAudit(options = {}) {
   try {
-    const res = await api('/api/v1/audit?limit=100');
+    const [auditRes, storageRes] = await Promise.all([
+      api('/api/v1/audit?limit=100'),
+      api('/api/v1/system/storage').catch(() => null),
+    ]);
     if (!state.authenticated) return;
-    state.auditEntries = res.entries ?? [];
+    state.auditEntries = auditRes.entries ?? [];
+    if (storageRes?.storage) state.storageOverview = storageRes.storage;
     if (state.view === 'audit') hooks.renderAuditView();
   } catch (err) {
     if (!options.quiet && state.authenticated) toast(err.message || '加载审计日志失败', 'danger');

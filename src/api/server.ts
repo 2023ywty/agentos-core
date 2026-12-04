@@ -196,6 +196,7 @@ const Schemas = {
     forceUpdate: z.boolean().default(false),
     runProbes: z.boolean().default(false),
     onlyIds: z.array(z.string().min(1).max(64)).max(10).optional(),
+    timeoutMs: z.number().int().min(5_000).max(120_000).optional(),
   }).strict(),
   probeHarness: z.object({
     timeoutMs: z.number().int().min(5_000).max(120_000).optional(),
@@ -222,6 +223,18 @@ const Schemas = {
       agentId: z.string().uuid().optional(),
       agentVersion: z.number().int().positive().optional(),
     }).strict()).min(1).max(8),
+  }).strict(),
+  worktreeGc: z.object({
+    dryRun: z.boolean().default(false),
+    includeRetentionWindow: z.boolean().default(false),
+    includeReviewRequired: z.boolean().default(false),
+  }).strict(),
+  worktreeGcConfig: z.object({
+    autoEnabled: z.boolean().optional(),
+    retentionHours: z.number().min(0).max(8760).optional(),
+    intervalMinutes: z.number().min(5).max(1440).optional(),
+    orphanCooldownMinutes: z.number().min(0).max(1440).optional(),
+    warnDiskMb: z.number().min(1).max(1_048_576).optional(),
   }).strict(),
 };
 
@@ -445,6 +458,23 @@ export async function startServer(
         setImmediate(() => {
           void Promise.resolve(onShutdownRequested()).catch(() => {});
         });
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/system/storage') {
+        sendJson(res, 200, { storage: core.worktrees.inspect() }, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/system/worktrees/gc') {
+        const input = await readJsonBody(req, Schemas.worktreeGc);
+        const result = await core.worktrees.gc({ ...input, trigger: 'manual' });
+        sendJson(res, 200, { result, storage: core.worktrees.inspect() }, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/system/worktrees/config') {
+        const input = await readJsonBody(req, Schemas.worktreeGcConfig);
+        const config = core.worktrees.updateConfig(input);
+        sendJson(res, 200, { config, storage: core.worktrees.inspect() }, requestId);
         return;
       }
 

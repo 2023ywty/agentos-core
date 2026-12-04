@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalDigest } from '../domain/canonical-json.js';
@@ -35,6 +36,7 @@ import { SchedulingPolicy } from './policy.js';
 import { buildDeterministicRunSummary, reconcileOnBoot } from './recovery.js';
 import { RunExecutor } from './run-executor.js';
 import { CronScheduler, type ScheduleTaskTemplate } from './scheduler.js';
+import { WorktreeGcService, type WorktreeGcConfig } from './worktree-gc.js';
 
 export {
   evaluateCapabilityGate,
@@ -53,6 +55,7 @@ export interface ControlPlaneOptions {
   approvalTtlMs?: number;
   lockLeaseMs?: number;
   autoStartTimer?: boolean;
+  worktreeGc?: Partial<WorktreeGcConfig>;
 }
 
 export interface SubmitTaskInput {
@@ -86,6 +89,7 @@ export class ControlPlane {
   readonly scheduler: CronScheduler;
   readonly policy: SchedulingPolicy;
   readonly evals: EvalBenchService;
+  readonly worktrees: WorktreeGcService;
 
   private readonly delivery: DeliveryService;
   private readonly executor: RunExecutor;
@@ -152,6 +156,16 @@ export class ControlPlane {
       this.now,
     );
     this.evals = new EvalBenchService(this, this.now);
+    this.worktrees = new WorktreeGcService({
+      storage: this.storage,
+      projects: this.projects,
+      locks: this.locks,
+      events: this.events,
+      ledger: this.ledger,
+      now: this.now,
+      worktreesRoot: () => this.worktreesRootDir(),
+      initialConfig: options.worktreeGc,
+    });
 
     reconcileOnBoot(this.storage, this.locks, this.events, this.now);
     if (options.autoStartTimer) this.start();
@@ -175,6 +189,7 @@ export class ControlPlane {
     this.expireApprovals();
     this.scheduler.tick(restarting);
     this.locks.gcFreeLocks();
+    this.worktrees.maybeAutoSweep(restarting);
     this.kick();
   }
 
@@ -184,6 +199,7 @@ export class ControlPlane {
       this.timer = undefined;
     }
     await this.executor.shutdown();
+    await this.worktrees.waitForIdle();
   }
 
   async registerProject(inputPath: string, name?: string) {
@@ -666,8 +682,8 @@ export class ControlPlane {
     const session = this.storage.db.prepare('SELECT * FROM sessions WHERE id = ?').get(run.session_id) as unknown as SessionRow;
     const caps = this.harnesses.lookupCapabilities(run.harness_id, run.harness_bin_version, currentEnvPlatform());
 
-    if (caps.sessionLoad && session.native_session_id) {
-      // L1: in-place native session/load continuation
+    if (caps.sessionLoad && session.native_session_id && existsSync(session.worktree_path)) {
+      // L1: in-place native session/load continuation (falls back to L2 if worktree was manually GC'd)
       const newRunId = this.storage.transaction(() => {
         const ts = this.now();
         const attemptRow = this.storage.db
@@ -1061,10 +1077,13 @@ export class ControlPlane {
     this.executor.kick();
   }
 
-  private worktreePathForSession(sessionId: string): string {
-    const baseDir = this.storage.directory === ':memory:'
+  private worktreesRootDir(): string {
+    return this.storage.directory === ':memory:'
       ? join(process.cwd(), '.agentos-mem-worktrees')
       : join(this.storage.directory, 'worktrees');
-    return join(baseDir, sessionId);
+  }
+
+  private worktreePathForSession(sessionId: string): string {
+    return join(this.worktreesRootDir(), sessionId);
   }
 }

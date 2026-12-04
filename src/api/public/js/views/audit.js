@@ -3,7 +3,34 @@
 import { api } from '../api.js';
 import { $, clear, closeModal, el, formatTime, openModal, toast } from '../dom.js';
 import { state } from '../state.js';
-import { loadOverview } from '../store.js';
+import { loadOverview, loadStorage } from '../store.js';
+
+function formatBytes(bytes) {
+  const n = Number(bytes ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function formatAge(ms) {
+  const sec = Math.max(0, Math.floor(Number(ms ?? 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${(sec / 3600).toFixed(1)}h`;
+  return `${(sec / 86400).toFixed(1)}d`;
+}
+
+const WORKTREE_CATEGORY_META = {
+  active: { label: '活跃占用', cls: 'badge-info' },
+  review_required: { label: '待验收保留', cls: 'badge-warn' },
+  interrupted: { label: '中断保护(L1)', cls: 'badge-warn' },
+  retention: { label: '保留期内', cls: 'badge-neutral' },
+  reclaimable: { label: '可安全回收', cls: 'badge-ok' },
+  orphan: { label: '孤儿可回收', cls: 'badge-danger' },
+  orphan_cooling: { label: '孤儿冷静期', cls: 'badge-neutral' },
+};
 
 export function renderAuditView() {
   const ov = state.overview;
@@ -24,6 +51,7 @@ export function renderAuditView() {
   }
 
   renderFeishuChannelPanel(ov.feishu);
+  renderStoragePanel(state.storageOverview);
 
   const wrap = $('audit-table-wrap');
   clear(wrap);
@@ -207,4 +235,232 @@ function openFeishuBindModal(feishu) {
   ]);
 
   openModal('绑定飞书接收目标', form);
+}
+
+function renderStoragePanel(storage) {
+  const actionsEl = $('storage-panel-actions');
+  const bodyEl = $('storage-status-body');
+  if (!actionsEl || !bodyEl) return;
+  clear(actionsEl);
+  clear(bodyEl);
+
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-sm',
+    text: '刷新水位',
+    onClick: () => { void loadStorage(); },
+  }));
+
+  if (!storage) {
+    bodyEl.appendChild(el('p', { class: 'muted text-sm', text: '正在加载磁盘与 Worktree 统计...' }));
+    return;
+  }
+
+  const wt = storage.worktrees;
+  const cfg = storage.config;
+
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-sm',
+    text: '保留策略设置',
+    onClick: () => openStorageConfigModal(cfg),
+  }));
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-sm',
+    text: '高级清理 / 预览',
+    onClick: () => openAdvancedGcModal(),
+  }));
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-primary btn-sm',
+    text: `一键清理可回收 (${wt.reclaimableCount})`,
+    disabled: wt.reclaimableCount === 0,
+    onClick: async () => {
+      try {
+        const res = await api('/api/v1/system/worktrees/gc', {
+          method: 'POST',
+          body: { dryRun: false, includeRetentionWindow: false, includeReviewRequired: false },
+        });
+        state.storageOverview = res.storage;
+        toast(
+          `Worktree GC 完成：回收 ${res.result.removedCount} 个目录，释放 ${formatBytes(res.result.reclaimedBytes)}`,
+          res.result.errors.length > 0 ? 'danger' : 'ok',
+        );
+        renderStoragePanel(state.storageOverview);
+      } catch (err) {
+        toast(err.message || '清理失败', 'danger');
+      }
+    },
+  }));
+
+  const summary = el('div', { class: 'stack-sm' }, [
+    storage.warning
+      ? el('div', {
+        class: 'banner banner-danger text-sm',
+        text: `磁盘水位告警：当前 Worktree 总占用 ${formatBytes(wt.totalBytes)} 已达到阈值 ${cfg.warnDiskMb} MiB，建议执行清理。`,
+      })
+      : null,
+    el('div', { class: 'row' }, [
+      el('span', {
+        class: `badge ${storage.warning ? 'badge-danger' : 'badge-info'} mono`,
+        text: `Worktree: ${wt.totalCount} 个 · ${formatBytes(wt.totalBytes)}`,
+      }),
+      el('span', { class: 'badge badge-ok mono', text: `可立即回收: ${wt.reclaimableCount} 个 (${formatBytes(wt.reclaimableBytes)})` }),
+      el('span', { class: 'badge badge-neutral mono', text: `活跃: ${wt.activeCount} · 待验收: ${wt.reviewRequiredCount} · 保留期内: ${wt.retentionCount}` }),
+      el('span', { class: 'badge badge-neutral mono', text: `DB: ${formatBytes(storage.databaseBytes)} · 日志: ${formatBytes(storage.logsBytes)}` }),
+    ]),
+    el('div', { class: 'row text-sm muted mono' }, [
+      el('span', { text: `自动 GC: ${cfg.autoEnabled ? '开启' : '关闭'}` }),
+      el('span', { text: '·' }),
+      el('span', { text: `终态保留: ${cfg.retentionHours}h` }),
+      el('span', { text: '·' }),
+      el('span', { text: `巡检间隔: ${cfg.intervalMinutes}m` }),
+      el('span', { text: '·' }),
+      el('span', { text: `告警阈值: ${cfg.warnDiskMb} MiB` }),
+      storage.lastGc
+        ? el('span', {
+          text: `· 最近清理(${storage.lastGc.trigger}): ${formatTime(storage.lastGc.ranAt)} 回收 ${storage.lastGc.removedCount} 个 (${formatBytes(storage.lastGc.reclaimedBytes)})`,
+        })
+        : el('span', { text: '· 尚未执行过 Worktree GC' }),
+    ]),
+  ]);
+  bodyEl.appendChild(summary);
+
+  if (wt.entries.length === 0) {
+    bodyEl.appendChild(el('p', { class: 'muted text-sm', text: '当前数据目录下无残留会话 Worktree。' }));
+    return;
+  }
+
+  const visibleEntries = wt.entries.slice(0, 20);
+  bodyEl.appendChild(el('div', { class: 'table-wrap' }, [
+    el('table', { class: 'data-table' }, [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: '目录 / Session' }),
+          el('th', { text: '项目' }),
+          el('th', { text: '分类' }),
+          el('th', { text: '占用' }),
+          el('th', { text: '闲置时长' }),
+          el('th', { text: '说明' }),
+        ]),
+      ]),
+      el('tbody', {}, visibleEntries.map((entry) => {
+        const meta = WORKTREE_CATEGORY_META[entry.category] ?? { label: entry.category, cls: 'badge-neutral' };
+        return el('tr', {}, [
+          el('td', { class: 'mono text-sm', text: entry.dirName.slice(0, 14) }),
+          el('td', { class: 'text-sm', text: entry.projectName ?? '—' }),
+          el('td', {}, [el('span', { class: `badge ${meta.cls}`, text: meta.label })]),
+          el('td', { class: 'mono text-sm', text: formatBytes(entry.bytes) }),
+          el('td', { class: 'mono text-sm', text: formatAge(entry.ageMs) }),
+          el('td', { class: 'text-sm muted', text: entry.reason }),
+        ]);
+      })),
+    ]),
+  ]));
+  if (wt.entries.length > visibleEntries.length) {
+    bodyEl.appendChild(el('p', {
+      class: 'muted text-sm',
+      text: `仅展示占用最大的前 ${visibleEntries.length} 条（共 ${wt.entries.length} 个 Worktree）。`,
+    }));
+  }
+}
+
+function openStorageConfigModal(cfg) {
+  const autoCheck = el('input', { type: 'checkbox', checked: Boolean(cfg.autoEnabled) });
+  const retentionInput = el('input', { type: 'number', min: '0', max: '8760', step: '1', required: true, value: String(cfg.retentionHours) });
+  const intervalInput = el('input', { type: 'number', min: '5', max: '1440', step: '1', required: true, value: String(cfg.intervalMinutes) });
+  const orphanInput = el('input', { type: 'number', min: '0', max: '1440', step: '1', required: true, value: String(cfg.orphanCooldownMinutes) });
+  const warnInput = el('input', { type: 'number', min: '1', max: '1048576', step: '64', required: true, value: String(cfg.warnDiskMb) });
+
+  const form = el('form', {
+    class: 'stack-md',
+    onSubmit: async (evt) => {
+      evt.preventDefault();
+      try {
+        const res = await api('/api/v1/system/worktrees/config', {
+          method: 'POST',
+          body: {
+            autoEnabled: autoCheck.checked,
+            retentionHours: Number(retentionInput.value),
+            intervalMinutes: Number(intervalInput.value),
+            orphanCooldownMinutes: Number(orphanInput.value),
+            warnDiskMb: Number(warnInput.value),
+          },
+        });
+        state.storageOverview = res.storage;
+        closeModal();
+        toast('Worktree 自动 GC 保留策略已保存', 'ok');
+        renderStoragePanel(state.storageOverview);
+      } catch (err) {
+        toast(err.message || '保存配置失败', 'danger');
+      }
+    },
+  }, [
+    el('label', { class: 'checkbox-row' }, [autoCheck, el('span', { text: '在常驻 Daemon / serve 模式下启用后台自动 GC' })]),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '终态保留时长（小时，默认 24）' }), retentionInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '后台巡检间隔（分钟，默认 30）' }), intervalInput]),
+    ]),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '孤儿目录冷静期（分钟，默认 10）' }), orphanInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '磁盘水位告警阈值（MiB，默认 1024）' }), warnInput]),
+    ]),
+    el('p', { class: 'muted text-sm', text: '说明：活跃任务、持有资源锁及待验收（review_required）任务默认绝不会被自动 GC 删除。' }),
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+      el('button', { type: 'submit', class: 'btn btn-primary', text: '保存策略' }),
+    ]),
+  ]);
+
+  openModal('配置 Worktree 自动 GC 保留策略', form);
+}
+
+function openAdvancedGcModal() {
+  const includeRetention = el('input', { type: 'checkbox', checked: true });
+  const includeReview = el('input', { type: 'checkbox', checked: false });
+  const previewBox = el('div', { class: 'text-sm muted', text: '点击「预览可释放空间」先执行 dry-run，不会删除任何文件。' });
+
+  const runGc = async (dryRun) => {
+    try {
+      const res = await api('/api/v1/system/worktrees/gc', {
+        method: 'POST',
+        body: {
+          dryRun,
+          includeRetentionWindow: includeRetention.checked,
+          includeReviewRequired: includeReview.checked,
+        },
+      });
+      if (dryRun) {
+        previewBox.textContent = `预览结果：将清理 ${res.result.candidateCount} 个 Worktree，预计释放 ${formatBytes(res.result.reclaimedBytes)}（跳过受保护项 ${res.result.skippedCount} 个）。`;
+      } else {
+        state.storageOverview = res.storage;
+        closeModal();
+        toast(`高级清理完成：回收 ${res.result.removedCount} 个目录，释放 ${formatBytes(res.result.reclaimedBytes)}`, 'ok');
+        renderStoragePanel(state.storageOverview);
+      }
+    } catch (err) {
+      toast(err.message || '执行清理失败', 'danger');
+    }
+  };
+
+  const body = el('div', { class: 'stack-md' }, [
+    el('label', { class: 'checkbox-row' }, [
+      includeRetention,
+      el('span', { text: '包含仍在保留期内的已完成 / 已失败 / 已取消 Worktree（推荐用于快速腾出空间）' }),
+    ]),
+    el('label', { class: 'checkbox-row' }, [
+      includeReview,
+      el('span', { text: '同时包含待验收（review_required）与中断（interrupted）Worktree（Diff/Patch 仍保留，L1 续跑将自动降级 L2 重放）' }),
+    ]),
+    el('p', { class: 'muted text-sm', text: '安全保障：运行中 / 排队中 / 审批中及持有活跃锁的 Worktree 永远不会被清理。' }),
+    previewBox,
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+      el('button', { type: 'button', class: 'btn btn-secondary', text: '预览可释放空间', onClick: () => { void runGc(true); } }),
+      el('button', { type: 'button', class: 'btn btn-primary', text: '确认执行清理', onClick: () => { void runGc(false); } }),
+    ]),
+  ]);
+
+  openModal('高级 Worktree 清理', body);
 }

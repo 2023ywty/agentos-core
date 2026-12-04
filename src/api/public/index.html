@@ -256,6 +256,16 @@
             <div class="panel">
               <div class="panel-header">
                 <div>
+                  <h3>存储与 Worktree 运维（自动 GC / 磁盘水位）</h3>
+                  <p class="muted">自动回收已终态且过保留期的会话 Worktree 释放磁盘；所有历史 Diff、Patch 与 Checkpoint 均保留在源仓 Git 对象中。</p>
+                </div>
+                <div id="storage-panel-actions" class="row"></div>
+              </div>
+              <div id="storage-status-body" class="panel-body"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <div>
                   <h3>安全拒绝审计日志（security_audit）</h3>
                   <p class="muted">记录所有被拒绝的鉴权、越权路径、围栏冲突与范围校验事件。</p>
                 </div>

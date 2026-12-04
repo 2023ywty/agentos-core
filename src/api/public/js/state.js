@@ -12,6 +12,7 @@ export const state = {
   runDiff: null,
   runEvents: [],
   auditEntries: [],
+  storageOverview: null,
   selectedSuiteId: null,
   suiteDetail: null,
   selectedBatchId: null,
@@ -62,6 +63,7 @@ export function resetState() {
   state.runDiff = null;
   state.runEvents = [];
   state.auditEntries = [];
+  state.storageOverview = null;
   state.selectedSuiteId = null;
   state.suiteDetail = null;
   state.selectedBatchId = null;
