@@ -1,5 +1,4 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
 import type { FeishuChannelService } from '../channels/feishu/service.js';
@@ -8,6 +7,7 @@ import { initDomesticPresets } from '../core/presets.js';
 import { CoreError } from '../domain/errors.js';
 import { ACCEPTANCE_KINDS, ADAPTER_KINDS, AGENT_ROLES, ENV_PLATFORMS } from '../domain/types.js';
 import { attachRealtime } from './realtime.js';
+import { loadStaticAsset, resolveStaticRoute, STATIC_SECURITY_HEADERS } from './static-assets.js';
 
 const MAX_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE_NAME = 'agentos_session';
@@ -308,21 +308,6 @@ function requireIdempotencyKey(req: IncomingMessage): string {
   return key;
 }
 
-async function loadStaticAsset(filename: string): Promise<Buffer | null> {
-  const candidates = [
-    new URL(`./public/${filename}`, import.meta.url),
-    new URL(`../../../src/api/public/${filename}`, import.meta.url),
-  ];
-  for (const url of candidates) {
-    try {
-      return await readFile(url);
-    } catch {
-      // Try next fallback location
-    }
-  }
-  return null;
-}
-
 export interface ServerHandle {
   server: Server;
   origin: string;
@@ -353,13 +338,6 @@ export async function startServer(
   const sessionSecret = randomBytes(32).toString('base64url');
   let origin = '';
 
-  const staticRoutes: Record<string, { file: string; mime: string }> = {
-    '/': { file: 'index.html', mime: 'text/html; charset=utf-8' },
-    '/index.html': { file: 'index.html', mime: 'text/html; charset=utf-8' },
-    '/style.css': { file: 'style.css', mime: 'text/css; charset=utf-8' },
-    '/app.js': { file: 'app.js', mime: 'text/javascript; charset=utf-8' },
-  };
-
   const isAuthorized = (req: IncomingMessage): boolean => {
     const reqOrigin = req.headers.origin;
     if (reqOrigin && reqOrigin !== origin) return false;
@@ -377,20 +355,17 @@ export async function startServer(
     const method = req.method ?? 'GET';
 
     try {
-      // Static Web Workbench UI assets
-      if (method === 'GET' && path in staticRoutes) {
-        const spec = staticRoutes[path]!;
-        const bytes = await loadStaticAsset(spec.file);
+      // Static Web Workbench UI assets (explicit allowlist manifest + strict CSP)
+      const staticSpec = method === 'GET' ? resolveStaticRoute(path) : undefined;
+      if (staticSpec) {
+        const bytes = await loadStaticAsset(staticSpec.file);
         if (!bytes) {
           sendJson(res, 404, { error: 'Workbench UI assets not found', requestId }, requestId);
           return;
         }
         res.writeHead(200, {
-          'Content-Type': spec.mime,
-          'Content-Security-Policy': "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; frame-ancestors 'none'",
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-          'Cache-Control': 'no-store',
+          'Content-Type': staticSpec.mime,
+          ...STATIC_SECURITY_HEADERS,
         });
         res.end(bytes);
         return;
@@ -399,6 +374,11 @@ export async function startServer(
       if (method === 'GET' && path === '/favicon.ico') {
         res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
         res.end();
+        return;
+      }
+
+      if (!path.startsWith('/api/')) {
+        sendJson(res, 404, { error: 'Not found', requestId }, requestId);
         return;
       }
 

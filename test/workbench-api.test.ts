@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 import { startServer } from '../src/api/server.js';
+import { STATIC_JS_MODULES } from '../src/api/static-assets.js';
 import { ControlPlane } from '../src/core/control-plane.js';
 import { RuntimeAdapterRegistry } from '../src/runtime/adapter.js';
 import { FakeDeterministicAdapter } from '../src/runtime/fake-adapter.js';
@@ -47,25 +48,41 @@ describe('Web Workbench API, Cookie Auth, Static Assets & Skills/Schedule Contra
     const http = await startServer(core, { port: 0 });
 
     try {
-      // 1. Static UI assets & strict CSP enforcement
-      for (const [route, expectedMime] of [
+      // 1. Static UI assets (including every allowlisted ES module) & strict CSP enforcement
+      const staticChecks: Array<readonly [string, string]> = [
         ['/', 'text/html'],
         ['/index.html', 'text/html'],
         ['/style.css', 'text/css'],
-        ['/app.js', 'text/javascript'],
-      ] as const) {
+        ...STATIC_JS_MODULES.map((route) => [route, 'text/javascript'] as const),
+      ];
+      for (const [route, expectedMime] of staticChecks) {
         const res = await fetch(`${http.origin}${route}`);
         assert.equal(res.status, 200, `GET ${route} should succeed`);
         assert.ok(res.headers.get('content-type')?.includes(expectedMime), `MIME for ${route}`);
         assert.ok(res.headers.get('content-security-policy')?.includes("script-src 'self'"));
         assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
         assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+        const body = await res.text();
         if (route === '/') {
-          const html = await res.text();
-          assert.ok(html.includes('AgentOS Core'));
-          assert.ok(!/\sonclick=/i.test(html), 'HTML must not contain inline onclick handlers');
-          assert.ok(!/\sstyle=/i.test(html), 'HTML must not contain inline style attributes');
+          assert.ok(body.includes('AgentOS Core'));
+          assert.ok(!/\sonclick=/i.test(body), 'HTML must not contain inline onclick handlers');
+          assert.ok(!/\sstyle=/i.test(body), 'HTML must not contain inline style attributes');
+        } else if (expectedMime === 'text/javascript') {
+          assert.ok(!/\bfrom\s+['"]\/js\//.test(body), `${route} must use relative ESM imports, not root-absolute /js/`);
         }
+      }
+
+      // Fail-closed allowlist: unlisted & traversal static paths must return 404
+      for (const badRoute of [
+        '/js/unknown.js',
+        '/js/views/nonexistent.js',
+        '/js/../server.ts',
+        '/js/%2e%2e/server.js',
+        '/../package.json',
+      ]) {
+        const badRes = await fetch(`${http.origin}${badRoute}`);
+        assert.equal(badRes.status, 404, `GET ${badRoute} must be rejected with 404`);
       }
 
       // 2. Cookie Login security checks

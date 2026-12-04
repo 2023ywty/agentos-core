@@ -1,0 +1,235 @@
+import { randomUUID } from 'node:crypto';
+import { canonicalDigest } from '../domain/canonical-json.js';
+import { CoreError } from '../domain/errors.js';
+import type {
+  EvidenceSource,
+  TaskRow,
+  TaskRunRow,
+  TokenUsageSource,
+  WriteEnforcementMode,
+} from '../domain/types.js';
+import type { EventLedger } from '../storage/audit.js';
+import type { StorageDatabase } from '../storage/database.js';
+import type { ProjectRegistry } from '../storage/registries.js';
+import type { GitLedger } from '../workspace/git-ledger.js';
+
+export interface DeliveryServiceDeps {
+  storage: StorageDatabase;
+  projects: ProjectRegistry;
+  ledger: GitLedger;
+  events: EventLedger;
+  now: () => number;
+  approvalTtlMs: number;
+  getTask: (id: string) => TaskRow;
+  getRun: (id: string) => TaskRunRow;
+}
+
+/**
+ * Owns delivery acceptance, diff inspection, `.patch` export, atomic branch creation,
+ * and Git HEAD Skill discovery without depending on live in-memory run execution handles.
+ */
+export class DeliveryService {
+  constructor(private readonly deps: DeliveryServiceDeps) {}
+
+  acceptDelivery(
+    taskId: string,
+    runId: string,
+    decidedBy: string,
+    feedbackTag?: string,
+  ): { taskId: string; runId: string; experimentGroupId: string | null } {
+    const { storage, events, now, approvalTtlMs, getTask, getRun } = this.deps;
+    return storage.transaction(() => {
+      const task = getTask(taskId);
+      const run = getRun(runId);
+      if (run.task_id !== task.id) {
+        throw new CoreError(422, 'Run does not belong to specified task', 'approval_scope');
+      }
+      if (run.state !== 'succeeded') {
+        throw new CoreError(409, `Cannot accept run in state: ${run.state}`, 'approval_scope');
+      }
+      const ts = now();
+      const digest = canonicalDigest({ taskId, runId, treeSha: run.result_tree_sha, runBase: run.run_base });
+      const approvalId = randomUUID();
+
+      storage.db.prepare(`
+        INSERT INTO approvals (
+          id, run_id, kind, seq, subject_digest, approval_base, proposal_json,
+          effect_class, state, expires_at, decided_at, decided_by, feedback_tag
+        ) VALUES (?, ?, 'delivery_accept', 1, ?, ?, NULL, 'in-worktree', 'consumed', ?, ?, ?, ?)
+      `).run(approvalId, run.id, digest, task.approval_base, ts + approvalTtlMs, ts, decidedBy, feedbackTag ?? null);
+
+      if (run.experiment_group_id) {
+        storage.db.prepare(`
+          UPDATE experiment_groups
+          SET winning_run_id = ?, decided_at = ?
+          WHERE id = ?
+            AND EXISTS (SELECT 1 FROM task_runs WHERE id = ? AND experiment_group_id = ?)
+        `).run(run.id, ts, run.experiment_group_id, run.id, run.experiment_group_id);
+
+        events.emit({
+          type: 'experiment.decided',
+          projectId: task.project_id,
+          taskId: task.id,
+          runId: run.id,
+          payload: { experimentGroupId: run.experiment_group_id, winningRunId: run.id },
+        });
+      }
+
+      storage.db.prepare(
+        "UPDATE tasks SET state = 'completed', version = version + 1 WHERE id = ?",
+      ).run(task.id);
+
+      events.emit({
+        type: 'task.completed',
+        projectId: task.project_id,
+        taskId: task.id,
+        runId: run.id,
+        payload: { decidedBy, feedbackTag: feedbackTag ?? null },
+      });
+
+      return { taskId: task.id, runId: run.id, experimentGroupId: run.experiment_group_id };
+    });
+  }
+
+  async getRunDiff(runId: string): Promise<{
+    runId: string;
+    runBase: string;
+    treeSha: string | null;
+    diff: string;
+    changedFiles: string[];
+    ignoredTouched: string[];
+    evidenceSummary: { clientExecuted: number; agentClaimed: number };
+    writeEnforcement: WriteEnforcementMode | null;
+    tokenSource: TokenUsageSource | null;
+  }> {
+    const { storage, projects, ledger, getRun } = this.deps;
+    const run = getRun(runId);
+    const project = projects.get(run.project_id);
+    const diff = run.result_tree_sha
+      ? await ledger.diffFromRunBase(project.workspace_root, run.run_base, run.result_tree_sha)
+      : '';
+    const changedFiles = run.result_tree_sha
+      ? await ledger.listChangedFiles(project.workspace_root, run.run_base, run.result_tree_sha)
+      : [];
+
+    const events = storage.db
+      .prepare('SELECT evidence_source, ignored_touched_json FROM task_run_events WHERE run_id = ?')
+      .all(runId) as Array<{ evidence_source: EvidenceSource; ignored_touched_json: string | null }>;
+
+    const ignoredSet = new Set<string>();
+    let clientExecuted = 0;
+    let agentClaimed = 0;
+    for (const ev of events) {
+      if (ev.evidence_source === 'client-executed') clientExecuted += 1;
+      else agentClaimed += 1;
+      if (ev.ignored_touched_json) {
+        for (const p of JSON.parse(ev.ignored_touched_json) as string[]) ignoredSet.add(p);
+      }
+    }
+
+    return {
+      runId: run.id,
+      runBase: run.run_base,
+      treeSha: run.result_tree_sha,
+      diff,
+      changedFiles,
+      ignoredTouched: [...ignoredSet].sort(),
+      evidenceSummary: { clientExecuted, agentClaimed },
+      writeEnforcement: run.write_enforcement,
+      tokenSource: run.token_source,
+    };
+  }
+
+  async exportRunPatch(runId: string): Promise<{
+    filename: string;
+    runBase: string;
+    treeSha: string;
+    patch: string;
+    changedFiles: string[];
+    ignoredTouched: string[];
+  }> {
+    const run = this.deps.getRun(runId);
+    if (run.state !== 'succeeded' || !run.result_tree_sha) {
+      throw new CoreError(409, `Run ${runId} has no exportable succeeded snapshot`);
+    }
+    const detail = await this.getRunDiff(runId);
+    if (!detail.diff) {
+      throw new CoreError(404, `Run ${runId} produced no file diff`);
+    }
+    return {
+      filename: `agentos-${run.id}.patch`,
+      runBase: run.run_base,
+      treeSha: run.result_tree_sha,
+      patch: detail.diff,
+      changedFiles: detail.changedFiles,
+      ignoredTouched: detail.ignoredTouched,
+    };
+  }
+
+  async applyRunToBranch(
+    runId: string,
+    options: { branchName?: string; autoAccept?: boolean; decidedBy?: string } = {},
+  ): Promise<{
+    runId: string;
+    taskId: string;
+    branchName: string;
+    refName: string;
+    commitSha: string;
+    baseSha: string;
+    treeSha: string;
+  }> {
+    const { storage, projects, ledger, events, now, getTask, getRun } = this.deps;
+    const run = getRun(runId);
+    if (run.state !== 'succeeded' || !run.result_tree_sha) {
+      throw new CoreError(409, `Run ${runId} must succeed with a tree snapshot before applying to a branch`);
+    }
+    let task = getTask(run.task_id);
+    if (task.state !== 'completed') {
+      if (options.autoAccept && task.state === 'review_required') {
+        this.acceptDelivery(task.id, run.id, options.decidedBy ?? 'owner');
+        task = getTask(run.task_id);
+      } else {
+        throw new CoreError(409, 'Delivery must be accepted before applying to a source repository branch', 'approval_scope');
+      }
+    }
+
+    const project = projects.get(task.project_id);
+    const branchName = options.branchName ?? `agentos/${task.id.slice(0, 8)}-${run.id.slice(0, 8)}`;
+    const commitMsg = `agentos: ${task.title}\n\nTask-Id: ${task.id}\nRun-Id: ${run.id}\nRun-Base: ${run.run_base}\nTree-Sha: ${run.result_tree_sha}`;
+
+    const applied = await ledger.applyTreeToBranch(
+      project.workspace_root,
+      run.run_base,
+      run.result_tree_sha,
+      branchName,
+      commitMsg,
+    );
+
+    storage.transaction(() => {
+      const ts = now();
+      storage.db.prepare(`
+        INSERT INTO artifacts (id, task_id, run_id, kind, ref, title, created_at)
+        VALUES (?, ?, ?, 'git-branch', ?, ?, ?)
+      `).run(randomUUID(), task.id, run.id, applied.refName, `Branch ${applied.branchName}`, ts);
+      events.emit({
+        type: 'delivery.applied_to_branch',
+        projectId: project.id,
+        taskId: task.id,
+        runId: run.id,
+        payload: { branchName: applied.branchName, commitSha: applied.commitSha, treeSha: applied.treeSha },
+      });
+    });
+
+    return { runId: run.id, taskId: task.id, ...applied };
+  }
+
+  async listProjectSkills(projectId: string) {
+    const project = this.deps.projects.get(projectId);
+    return this.deps.ledger.listRepoSkills(project.workspace_root);
+  }
+
+  async readProjectSkill(projectId: string, ref: { name: string; source: string; blobSha: string }) {
+    const project = this.deps.projects.get(projectId);
+    return this.deps.ledger.readRepoSkill(project.workspace_root, ref);
+  }
+}

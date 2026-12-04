@@ -1,0 +1,73 @@
+// Shared mutable client state and late-bound hook registry (prevents ESM cycles).
+
+export const state = {
+  authenticated: false,
+  view: 'workbench',
+  projectFilter: '',
+  taskFilter: 'all',
+  overview: null,
+  selectedTaskId: null,
+  selectedRunId: null,
+  taskDetail: null,
+  runDiff: null,
+  runEvents: [],
+  auditEntries: [],
+  selectedSuiteId: null,
+  suiteDetail: null,
+  selectedBatchId: null,
+  batchReport: null,
+  cursor: 0,
+  ws: null,
+  wsStatus: 'connecting',
+  wsBackoffMs: 1000,
+  wsReconnectTimer: null,
+  refreshDebounceTimer: null,
+  countdownTimer: null,
+  probingHarnessIds: new Set(),
+};
+
+/**
+ * Late-bound callbacks wired once in `app.js` so lower layers (`api`, `store`, `realtime`, views)
+ * never need circular ES module imports back up into `chrome` or sibling views.
+ */
+export const hooks = {
+  renderChrome: () => {},
+  renderActiveView: () => {},
+  switchView: (_view) => {},
+  renderTaskList: () => {},
+  renderTaskDetail: () => {},
+  renderHarnessesView: () => {},
+  renderEvalSuitesList: () => {},
+  renderEvalDetail: () => {},
+  renderAuditView: () => {},
+  connectWebSocket: () => {},
+  closeWebSocket: () => {},
+  loadOverview: async (_options) => {},
+  openNewTaskModal: () => {},
+  openHarnessModal: (_existing) => {},
+  openAgentModal: (_existing) => {},
+  openNewProjectModal: () => {},
+  openNewEvalSuiteModal: () => {},
+};
+
+export function resetState() {
+  state.authenticated = false;
+  state.view = 'workbench';
+  state.projectFilter = '';
+  state.taskFilter = 'all';
+  state.overview = null;
+  state.selectedTaskId = null;
+  state.selectedRunId = null;
+  state.taskDetail = null;
+  state.runDiff = null;
+  state.runEvents = [];
+  state.auditEntries = [];
+  state.selectedSuiteId = null;
+  state.suiteDetail = null;
+  state.selectedBatchId = null;
+  state.batchReport = null;
+  state.cursor = 0;
+  state.wsStatus = 'connecting';
+  state.wsBackoffMs = 1000;
+  state.probingHarnessIds.clear();
+}

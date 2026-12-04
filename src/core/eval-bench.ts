@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ControlPlane } from './control-plane.js';
-import { evaluateCapabilityGate, evaluateTokenComparison, inferAcceptanceKind } from './control-plane.js';
+import { evaluateCapabilityGate, evaluateTokenComparison, inferAcceptanceKind } from './gates.js';
 import { CoreError } from '../domain/errors.js';
 import {
   currentEnvPlatform,

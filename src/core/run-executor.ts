@@ -1,0 +1,803 @@
+import { randomUUID } from 'node:crypto';
+import { canonicalDigest } from '../domain/canonical-json.js';
+import { CoreError } from '../domain/errors.js';
+import { sessionResourceKey, worktreeResourceKey } from '../domain/resource-key.js';
+import {
+  currentEnvPlatform,
+  type ApprovalRow,
+  type EvidenceSource,
+  type RunEventKind,
+  type SessionRow,
+  type TaskRow,
+  type TaskRunRow,
+  type TokenUsageSource,
+} from '../domain/types.js';
+import type { PermissionBridge, ProposedEdit, RuntimeAdapterRegistry, RuntimeStreamEvent } from '../runtime/adapter.js';
+import type { EventLedger, SecurityAudit } from '../storage/audit.js';
+import type { StorageDatabase } from '../storage/database.js';
+import type { ResourceLockManager } from '../storage/locks.js';
+import type { AgentRegistry, HarnessRegistry, ProjectRegistry } from '../storage/registries.js';
+import type { GitLedger } from '../workspace/git-ledger.js';
+import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
+import { evaluateCapabilityGate } from './gates.js';
+import type { SchedulingPolicy } from './policy.js';
+
+interface PendingToolGate {
+  approvalId: string;
+  runId: string;
+  resolve: (decision: 'allow' | 'deny') => void;
+}
+
+interface ActiveExecution {
+  runId: string;
+  groupId: string | null;
+  abort: AbortController;
+  done: Promise<void>;
+  holdsGlobalSlot: boolean;
+}
+
+export interface RunExecutorDeps {
+  storage: StorageDatabase;
+  projects: ProjectRegistry;
+  harnesses: HarnessRegistry;
+  agents: AgentRegistry;
+  locks: ResourceLockManager;
+  events: EventLedger;
+  audit: SecurityAudit;
+  ledger: GitLedger;
+  adapters: RuntimeAdapterRegistry;
+  policy: SchedulingPolicy;
+  now: () => number;
+  maxConcurrentRuns: number;
+  approvalTtlMs: number;
+  lockLeaseMs: number;
+  getTask: (id: string) => TaskRow;
+}
+
+/**
+ * Owns all live in-memory execution state: global concurrency slots, active run abort controllers,
+ * suspended tool-approval gates, lock leasing, adapter execution, checkpointing, and proposal writes.
+ */
+export class RunExecutor {
+  private readonly executions = new Map<string, ActiveExecution>();
+  private readonly toolGates = new Map<string, PendingToolGate>();
+  private readonly resumeQueue: Array<{ resolve: () => void; groupId: string | null }> = [];
+  private stopping = false;
+
+  constructor(private readonly deps: RunExecutorDeps) {}
+
+  isStopping(): boolean {
+    return this.stopping;
+  }
+
+  hasActiveExecution(runId: string): boolean {
+    return this.executions.has(runId);
+  }
+
+  activeGlobalSlotCount(): number {
+    let count = 0;
+    for (const e of this.executions.values()) {
+      if (e.holdsGlobalSlot) count += 1;
+    }
+    return count;
+  }
+
+  resolveToolGate(approvalId: string, decision: 'allow' | 'deny'): void {
+    const gate = this.toolGates.get(approvalId);
+    if (gate) {
+      this.toolGates.delete(approvalId);
+      gate.resolve(decision);
+    }
+  }
+
+  /**
+   * Post-commit in-memory signal helper: denies waiting tool gates and aborts active run controllers
+   * with per-run try/catch isolation so one listener error never prevents cancelling remaining runs.
+   */
+  abortActiveRunHandles(runIds: string[]): void {
+    const idSet = new Set(runIds);
+    for (const [approvalId, gate] of this.toolGates) {
+      if (idSet.has(gate.runId)) {
+        this.toolGates.delete(approvalId);
+        try {
+          gate.resolve('deny');
+        } catch {
+          // Ignore listener errors during cancellation
+        }
+      }
+    }
+    for (const runId of idSet) {
+      const exec = this.executions.get(runId);
+      if (exec) {
+        try {
+          exec.abort.abort(new Error('Stop requested by owner'));
+        } catch {
+          // Ignore listener errors during cancellation
+        }
+      }
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    this.stopping = true;
+    for (const gate of this.toolGates.values()) {
+      gate.resolve('deny');
+    }
+    this.toolGates.clear();
+    for (const exec of this.executions.values()) {
+      exec.abort.abort(new Error('ControlPlane shutting down'));
+    }
+    await Promise.allSettled([...this.executions.values()].map((e) => e.done));
+  }
+
+  async waitForIdle(timeoutMs = 15_000): Promise<void> {
+    const { storage, now } = this.deps;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      this.kick();
+      if (this.executions.size === 0) {
+        const queued = storage.db.prepare("SELECT 1 FROM task_runs WHERE state = 'queued' LIMIT 1").get();
+        const readyProposal = storage.db.prepare(
+          "SELECT 1 FROM approvals WHERE kind = 'proposal_write' AND state = 'approved' AND expires_at > ? LIMIT 1",
+        ).get(now());
+        if (!queued && !readyProposal) return;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error('Timed out waiting for ControlPlane idle state');
+  }
+
+  kick(): void {
+    if (this.stopping) return;
+    const { storage, policy, events, now, maxConcurrentRuns } = this.deps;
+
+    // Wake any approval-resumed execution waiting for a global slot first
+    while (this.resumeQueue.length > 0 && this.activeGlobalSlotCount() < maxConcurrentRuns) {
+      const next = this.resumeQueue.shift()!;
+      next.resolve();
+    }
+
+    while (this.activeGlobalSlotCount() < maxConcurrentRuns) {
+      const activeGlobalRuns = new Map<string, { groupId: string | null }>();
+      for (const [id, exec] of this.executions) {
+        if (exec.holdsGlobalSlot) activeGlobalRuns.set(id, { groupId: exec.groupId });
+      }
+
+      const selected = storage.transaction(() => {
+        const pick = policy.pickNext({
+          activeGlobalRuns,
+          maxConcurrentRuns,
+          now: now(),
+        });
+        if (!pick) return null;
+
+        if (pick.kind === 'apply_proposal') {
+          const res = storage.db.prepare(
+            "UPDATE approvals SET state = 'consuming' WHERE id = ? AND state = 'approved' AND expires_at > ?",
+          ).run(pick.approvalId, now());
+          if (Number(res.changes) !== 1) return null;
+          storage.db.prepare("UPDATE task_runs SET state = 'running' WHERE id = ?").run(pick.run.id);
+          storage.db.prepare("UPDATE tasks SET state = 'running', version = version + 1 WHERE id = ?").run(pick.run.task_id);
+          return pick;
+        }
+
+        const ts = now();
+        storage.db.prepare(
+          "UPDATE task_runs SET state = 'starting', started_at = ? WHERE id = ? AND state = 'queued'",
+        ).run(ts, pick.run.id);
+        storage.db.prepare(
+          "UPDATE tasks SET state = 'running', version = version + 1 WHERE id = ?",
+        ).run(pick.run.task_id);
+        events.emit({
+          type: 'run.started',
+          projectId: pick.run.project_id,
+          taskId: pick.run.task_id,
+          runId: pick.run.id,
+          payload: { harnessId: pick.run.harness_id, harnessVersion: pick.run.harness_version },
+        });
+        return pick;
+      });
+
+      if (!selected) break;
+
+      const abort = new AbortController();
+      const exec: ActiveExecution = {
+        runId: selected.run.id,
+        groupId: selected.run.experiment_group_id,
+        abort,
+        done: Promise.resolve(),
+        holdsGlobalSlot: true,
+      };
+      this.executions.set(selected.run.id, exec);
+
+      exec.done = (
+        selected.kind === 'apply_proposal'
+          ? this.applyApprovedProposal(selected.run, selected.approvalId, abort.signal)
+          : this.executeRun(selected.run, exec, abort.signal)
+      ).finally(() => {
+        this.executions.delete(selected.run.id);
+        this.kick();
+      });
+    }
+  }
+
+  private nextEventSeq(runId: string): number {
+    const row = this.deps.storage.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM task_run_events WHERE run_id = ?')
+      .get(runId) as { m: number };
+    return Number(row.m) + 1;
+  }
+
+  private appendRunEvent(
+    runId: string,
+    kind: RunEventKind,
+    evidenceSource: EvidenceSource,
+    payload: Record<string, unknown>,
+    options: { treeSha?: string | null; ignoredTouched?: string[] | null } = {},
+  ): number {
+    const seq = this.nextEventSeq(runId);
+    this.deps.storage.db.prepare(`
+      INSERT INTO task_run_events (
+        id, run_id, seq, kind, evidence_source, tree_sha, payload_json, ignored_touched_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      randomUUID(),
+      runId,
+      seq,
+      kind,
+      evidenceSource,
+      options.treeSha ?? null,
+      JSON.stringify(payload),
+      options.ignoredTouched ? JSON.stringify(options.ignoredTouched) : null,
+      this.deps.now(),
+    );
+    return seq;
+  }
+
+  private async executeRun(run: TaskRunRow, exec: ActiveExecution, signal: AbortSignal): Promise<void> {
+    const {
+      storage,
+      projects,
+      harnesses,
+      agents,
+      locks,
+      events,
+      audit,
+      ledger,
+      adapters,
+      now,
+      maxConcurrentRuns,
+      approvalTtlMs,
+      lockLeaseMs,
+      getTask,
+    } = this.deps;
+
+    const startTs = now();
+    const task = getTask(run.task_id);
+    const project = projects.get(run.project_id);
+    const session = storage.db.prepare('SELECT * FROM sessions WHERE id = ?').get(run.session_id) as unknown as SessionRow;
+    const scopeRow = storage.db.prepare('SELECT paths_json FROM task_scope WHERE task_id = ?').get(task.id) as { paths_json: string } | undefined;
+    const allowedPaths = scopeRow ? (JSON.parse(scopeRow.paths_json) as string[]) : [];
+    const harness = harnesses.revision(run.harness_id, run.harness_version);
+    const agent = session.agent_id && session.agent_version
+      ? agents.revision(session.agent_id, session.agent_version)
+      : undefined;
+
+    const sessKey = sessionResourceKey(session.id);
+    const wtKey = worktreeResourceKey(project.workspace_root, session.worktree_path);
+
+    const sessLock = locks.acquire(sessKey, run.id, lockLeaseMs);
+    if (!sessLock.acquired) {
+      this.failRun(run, 'Session lock unavailable', startTs);
+      return;
+    }
+    const wtLock = locks.acquire(wtKey, run.id, lockLeaseMs);
+    if (!wtLock.acquired) {
+      locks.release(sessKey, run.id, sessLock.token);
+      this.failRun(run, 'Worktree lock unavailable', startTs);
+      return;
+    }
+
+    let sessToken = sessLock.token;
+    let wtToken = wtLock.token;
+    let keepLocksSuspended = false;
+
+    const leaseTimer = setInterval(() => {
+      locks.renew(sessKey, run.id, sessToken, lockLeaseMs);
+      locks.renew(wtKey, run.id, wtToken, lockLeaseMs);
+    }, Math.max(1000, Math.floor(lockLeaseMs / 3)));
+    leaseTimer.unref();
+
+    try {
+      // 1. Validate base lineage before executing
+      await ledger.assertBaseLineage(
+        project.workspace_root,
+        task.acceptance_kind,
+        task.approval_base,
+        run.run_base,
+      );
+
+      // 2. Ensure worktree exists & capture baseline ignored files (Gap A)
+      await ledger.ensureWorktree(project.workspace_root, session.worktree_path, run.run_base);
+      const baselineIgnored = await ledger.listIgnoredFiles(session.worktree_path);
+
+      // 3. Probe harness binary version, fail-closed capability lookup, and active capability gate
+      const adapter = adapters.get(harness.adapterKind);
+      const binVersion = await adapter.probeBinaryVersion(harness);
+      const caps = harnesses.lookupCapabilities(harness.harnessId, binVersion, currentEnvPlatform());
+
+      storage.db.prepare(
+        'UPDATE task_runs SET harness_bin_version = ? WHERE id = ?',
+      ).run(binVersion, run.id);
+
+      const gate = evaluateCapabilityGate({
+        adapterKind: harness.adapterKind,
+        acceptanceKind: task.acceptance_kind,
+        capabilities: caps,
+        harnessPolicy: harness.policy,
+        agentRequireApproval: agent?.requireApproval ?? false,
+      });
+      if (!gate.allowed) {
+        throw new CoreError(409, gate.reason, gate.denial);
+      }
+      const writeEnforcement = gate.writeEnforcement;
+
+      storage.db.prepare(
+        "UPDATE task_runs SET state = 'running', write_enforcement = ? WHERE id = ?",
+      ).run(writeEnforcement, run.id);
+
+      let tokenIn = 0;
+      let tokenOut = 0;
+      let tokenSource: TokenUsageSource | null = null;
+      let costMicroUsd = 0;
+      let toolCallCounter = 0;
+      let prevCkptCommit = run.run_base;
+      const ckptEvery = harness.policy.checkpointEveryToolCalls ?? 5;
+
+      const permissions: PermissionBridge = {
+        assertWriteFence: () => {
+          locks.assertFence(sessKey, run.id, sessToken);
+          locks.assertFence(wtKey, run.id, wtToken);
+        },
+        requestToolApproval: async (req) => {
+          const ts = now();
+          const digest = canonicalDigest({ toolName: req.toolName, args: req.canonicalArgs, effectClass: req.effectClass });
+          const approvalId = randomUUID();
+
+          // Take an automatic checkpoint before suspending for human approval
+          const ckpt = await ledger.captureSnapshot(
+            project.workspace_root,
+            session.worktree_path,
+            run.id,
+            this.nextEventSeq(run.id),
+            prevCkptCommit,
+            { baselineIgnored },
+          );
+          prevCkptCommit = ckpt.ckptCommitSha;
+          this.appendRunEvent(
+            run.id,
+            'checkpoint',
+            'client-executed',
+            { ckptCommitSha: ckpt.ckptCommitSha, refName: ckpt.refName, trigger: 'pre_approval' },
+            { treeSha: ckpt.treeSha, ignoredTouched: ckpt.ignoredTouched },
+          );
+
+          storage.transaction(() => {
+            storage.db.prepare(`
+              INSERT INTO approvals (
+                id, run_id, kind, seq, subject_digest, approval_base, proposal_json,
+                effect_class, state, expires_at
+              ) VALUES (?, ?, 'tool_call', ?, ?, ?, ?, ?, 'pending', ?)
+            `).run(
+              approvalId,
+              run.id,
+              req.seq,
+              digest,
+              task.approval_base,
+              JSON.stringify({ toolName: req.toolName, args: req.canonicalArgs }),
+              req.effectClass,
+              ts + approvalTtlMs,
+            );
+            storage.db.prepare("UPDATE task_runs SET state = 'waiting_approval' WHERE id = ?").run(run.id);
+            storage.db.prepare("UPDATE tasks SET state = 'waiting_approval', version = version + 1 WHERE id = ?").run(task.id);
+            locks.suspend(sessKey, run.id, sessToken, approvalTtlMs + 60_000);
+            locks.suspend(wtKey, run.id, wtToken, approvalTtlMs + 60_000);
+            events.emit({
+              type: 'approval.requested',
+              projectId: run.project_id,
+              taskId: run.task_id,
+              runId: run.id,
+              payload: { approvalId, kind: 'tool_call', effectClass: req.effectClass, digest },
+            });
+          });
+
+          // Release global concurrency slot while keeping session & worktree locks suspended!
+          exec.holdsGlobalSlot = false;
+          this.kick();
+
+          const verdict = await new Promise<'allow' | 'deny'>((resolveGate) => {
+            this.toolGates.set(approvalId, { approvalId, runId: run.id, resolve: resolveGate });
+          });
+
+          // Re-acquire global slot before resuming execution
+          if (this.activeGlobalSlotCount() >= maxConcurrentRuns) {
+            await new Promise<void>((resSlot) => {
+              this.resumeQueue.push({ resolve: resSlot, groupId: exec.groupId });
+            });
+          }
+          exec.holdsGlobalSlot = true;
+
+          const resumedSess = locks.resume(sessKey, run.id, sessToken, lockLeaseMs);
+          const resumedWt = locks.resume(wtKey, run.id, wtToken, lockLeaseMs);
+          if (!resumedSess || !resumedWt) {
+            audit.denied('runtime', 'resume_approval_lock', 'lock_fenced', { runId: run.id });
+            throw new CoreError(409, 'Lock lost or fenced while suspended for approval', 'lock_fenced');
+          }
+
+          storage.db.prepare("UPDATE task_runs SET state = 'running' WHERE id = ?").run(run.id);
+          storage.db.prepare("UPDATE tasks SET state = 'running', version = version + 1 WHERE id = ?").run(task.id);
+          return verdict;
+        },
+      };
+
+      let pendingCkpt = Promise.resolve();
+      const onEvent = (ev: RuntimeStreamEvent): void => {
+        if (ev.kind === 'started') {
+          if (ev.nativeSessionId) {
+            storage.db.prepare('UPDATE sessions SET native_session_id = ? WHERE id = ?').run(ev.nativeSessionId, session.id);
+          }
+          this.appendRunEvent(run.id, 'started', 'client-executed', {
+            nativeSessionId: ev.nativeSessionId ?? null,
+            measuredCapabilities: caps.measured,
+            fsDelegate: caps.fsDelegate,
+            directDiskWriteBypass: caps.directDiskWriteBypass,
+            writeEnforcement,
+          });
+        } else if (ev.kind === 'message') {
+          this.appendRunEvent(run.id, 'message', ev.evidenceSource ?? 'agent-claimed', { text: ev.textDelta });
+        } else if (ev.kind === 'tool_call') {
+          toolCallCounter += 1;
+          this.appendRunEvent(run.id, 'tool_call', ev.evidenceSource, {
+            callId: ev.callId,
+            toolName: ev.toolName,
+            args: ev.args,
+            effectClass: ev.effectClass,
+            withinScope: ev.withinScope ?? true,
+          });
+        } else if (ev.kind === 'tool_result') {
+          this.appendRunEvent(run.id, 'tool_result', ev.evidenceSource, {
+            callId: ev.callId,
+            exitCode: ev.exitCode ?? null,
+            outputSummary: ev.outputSummary,
+          });
+          if (task.acceptance_kind === 'evidence-review' && ckptEvery > 0 && toolCallCounter > 0 && toolCallCounter % ckptEvery === 0) {
+            pendingCkpt = pendingCkpt.then(async () => {
+              const snap = await ledger.captureSnapshot(
+                project.workspace_root,
+                session.worktree_path,
+                run.id,
+                this.nextEventSeq(run.id),
+                prevCkptCommit,
+                { baselineIgnored },
+              );
+              prevCkptCommit = snap.ckptCommitSha;
+              this.appendRunEvent(
+                run.id,
+                'checkpoint',
+                'client-executed',
+                { ckptCommitSha: snap.ckptCommitSha, refName: snap.refName },
+                { treeSha: snap.treeSha, ignoredTouched: snap.ignoredTouched },
+              );
+            }).catch(() => {});
+          }
+        } else if (ev.kind === 'verification') {
+          this.appendRunEvent(run.id, 'verification', ev.evidenceSource, {
+            command: ev.command,
+            exitCode: ev.exitCode,
+            outputSummary: ev.outputSummary,
+          });
+        } else if (ev.kind === 'usage') {
+          tokenIn += ev.tokenIn;
+          tokenOut += ev.tokenOut;
+          costMicroUsd += ev.costMicroUsd ?? 0;
+          if (tokenSource === null) {
+            tokenSource = ev.source;
+          } else if (tokenSource !== ev.source) {
+            tokenSource = 'mixed';
+          }
+        }
+      };
+
+      const resumeMode = session.native_session_id && caps.sessionLoad
+        ? 'session_load'
+        : session.native_session_id && caps.sessionResume
+          ? 'session_resume'
+          : 'fresh';
+
+      const output = await adapter.run({
+        runId: run.id,
+        worktreePath: session.worktree_path,
+        acceptanceKind: task.acceptance_kind,
+        instruction: run.instruction,
+        agentInstructions: agent?.instructions ?? '',
+        skills: agent?.skills ?? [],
+        allowedPaths,
+        nativeSessionId: session.native_session_id,
+        resumeMode,
+        harnessRevision: harness,
+        capabilities: caps,
+        permissions,
+        onEvent,
+        signal,
+      });
+
+      await pendingCkpt;
+      signal.throwIfAborted();
+
+      if (output.nativeSessionId) {
+        storage.db.prepare('UPDATE sessions SET native_session_id = ? WHERE id = ?').run(output.nativeSessionId, session.id);
+      }
+
+      // Proposal mode (`byte-review`): pause for human exact-byte approval before mutating disk!
+      if (task.acceptance_kind === 'byte-review') {
+        const edits = output.proposedEdits ?? [];
+        for (const edit of edits) {
+          checkPathScope(edit.path, allowedPaths, 'byte-review');
+        }
+        const proposalPayload = {
+          edits,
+          summary: output.summary,
+          approvalBase: task.approval_base,
+          runBase: run.run_base,
+        };
+        const digest = canonicalDigest(proposalPayload);
+        const approvalId = randomUUID();
+        const ts = now();
+
+        storage.transaction(() => {
+          storage.db.prepare(`
+            INSERT INTO approvals (
+              id, run_id, kind, seq, subject_digest, approval_base, proposal_json,
+              effect_class, state, expires_at
+            ) VALUES (?, ?, 'proposal_write', 1, ?, ?, ?, 'in-worktree', 'pending', ?)
+          `).run(
+            approvalId,
+            run.id,
+            digest,
+            task.approval_base,
+            JSON.stringify(proposalPayload),
+            ts + approvalTtlMs,
+          );
+          storage.db.prepare(`
+            UPDATE task_runs
+            SET state = 'waiting_approval', summary = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
+            WHERE id = ?
+          `).run(output.summary, tokenIn, tokenOut, tokenSource, costMicroUsd, run.id);
+          storage.db.prepare("UPDATE tasks SET state = 'waiting_approval', version = version + 1 WHERE id = ?").run(task.id);
+          locks.suspend(sessKey, run.id, sessToken, approvalTtlMs + 60_000);
+          locks.suspend(wtKey, run.id, wtToken, approvalTtlMs + 60_000);
+          events.emit({
+            type: 'approval.requested',
+            projectId: run.project_id,
+            taskId: run.task_id,
+            runId: run.id,
+            payload: { approvalId, kind: 'proposal_write', digest, editCount: edits.length },
+          });
+        });
+
+        keepLocksSuspended = true;
+        return;
+      }
+
+      // Agentic mode (`evidence-review`): verify fence & capture immutable terminal tree snapshot
+      locks.assertFence(sessKey, run.id, sessToken);
+      locks.assertFence(wtKey, run.id, wtToken);
+
+      const finalSnap = await ledger.captureSnapshot(
+        project.workspace_root,
+        session.worktree_path,
+        run.id,
+        this.nextEventSeq(run.id),
+        prevCkptCommit,
+        { baselineIgnored },
+      );
+      const endTs = now();
+
+      storage.transaction(() => {
+        this.appendRunEvent(
+          run.id,
+          'terminal',
+          'client-executed',
+          {
+            summary: output.summary,
+            ckptCommitSha: finalSnap.ckptCommitSha,
+            refName: finalSnap.refName,
+          },
+          { treeSha: finalSnap.treeSha, ignoredTouched: finalSnap.ignoredTouched },
+        );
+        storage.db.prepare(`
+          UPDATE task_runs
+          SET state = 'succeeded', result_tree_sha = ?, summary = ?,
+              ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
+          WHERE id = ?
+        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, tokenIn, tokenOut, tokenSource, costMicroUsd, run.id);
+        storage.db.prepare(
+          "UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?",
+        ).run(task.id);
+        storage.db.prepare(`
+          INSERT INTO artifacts (id, task_id, run_id, kind, ref, title, created_at)
+          VALUES (?, ?, ?, 'tree-snapshot', ?, ?, ?)
+        `).run(randomUUID(), task.id, run.id, finalSnap.refName, `Snapshot ${finalSnap.treeSha.slice(0, 12)}`, endTs);
+        events.emit({
+          type: 'task.review_required',
+          projectId: run.project_id,
+          taskId: run.task_id,
+          runId: run.id,
+          payload: { treeSha: finalSnap.treeSha, ignoredTouched: finalSnap.ignoredTouched },
+        });
+      });
+    } catch (error) {
+      if (error instanceof CoreError && error.denial) {
+        audit.denied('runtime', 'execute_run', error.denial, { runId: run.id });
+      }
+      const msg = error instanceof Error ? error.message.slice(0, 500) : String(error);
+      if (signal.aborted) {
+        this.cancelOrInterruptRun(run, this.stopping ? 'interrupted' : 'cancelled', msg, startTs);
+      } else {
+        this.failRun(run, msg, startTs);
+      }
+    } finally {
+      clearInterval(leaseTimer);
+      if (!keepLocksSuspended) {
+        locks.release(sessKey, run.id, sessToken);
+        locks.release(wtKey, run.id, wtToken);
+      }
+    }
+  }
+
+  private async applyApprovedProposal(run: TaskRunRow, approvalId: string, signal: AbortSignal): Promise<void> {
+    const { storage, projects, locks, events, audit, ledger, now, lockLeaseMs, getTask } = this.deps;
+    const startTs = now();
+    const task = getTask(run.task_id);
+    const project = projects.get(run.project_id);
+    const session = storage.db.prepare('SELECT * FROM sessions WHERE id = ?').get(run.session_id) as unknown as SessionRow;
+    const approval = storage.db.prepare('SELECT * FROM approvals WHERE id = ?').get(approvalId) as unknown as ApprovalRow;
+    const sessKey = sessionResourceKey(session.id);
+    const wtKey = worktreeResourceKey(project.workspace_root, session.worktree_path);
+
+    const existingSess = locks.get(sessKey);
+    const existingWt = locks.get(wtKey);
+    let sessToken = existingSess?.run_id === run.id ? existingSess.fencing_token : 0;
+    let wtToken = existingWt?.run_id === run.id ? existingWt.fencing_token : 0;
+
+    try {
+      signal.throwIfAborted();
+      if (!sessToken || !locks.resume(sessKey, run.id, sessToken, lockLeaseMs)) {
+        const re = locks.acquire(sessKey, run.id, lockLeaseMs);
+        if (!re.acquired) throw new CoreError(409, 'Failed to acquire session lock for proposal apply', 'lock_fenced');
+        sessToken = re.token;
+      }
+      if (!wtToken || !locks.resume(wtKey, run.id, wtToken, lockLeaseMs)) {
+        const re = locks.acquire(wtKey, run.id, lockLeaseMs);
+        if (!re.acquired) throw new CoreError(409, 'Failed to acquire worktree lock for proposal apply', 'lock_fenced');
+        wtToken = re.token;
+      }
+
+      // Strict Proposal base equality check (`run_base === approval_base`)
+      await ledger.assertBaseLineage(project.workspace_root, 'byte-review', task.approval_base, run.run_base);
+      const proposal = JSON.parse(approval.proposal_json ?? '{}') as { edits: ProposedEdit[]; summary: string };
+      if (canonicalDigest(proposal) !== approval.subject_digest) {
+        throw new CoreError(409, 'Proposal digest verification failed', 'approval_scope');
+      }
+
+      const scopeRow = storage.db.prepare('SELECT paths_json FROM task_scope WHERE task_id = ?').get(task.id) as { paths_json: string };
+      const allowedPaths = JSON.parse(scopeRow.paths_json) as string[];
+      await ledger.ensureWorktree(project.workspace_root, session.worktree_path, run.run_base);
+      const baselineIgnored = await ledger.listIgnoredFiles(session.worktree_path);
+
+      // Fence check immediately before disk mutation
+      locks.assertFence(sessKey, run.id, sessToken);
+      locks.assertFence(wtKey, run.id, wtToken);
+
+      for (const edit of proposal.edits) {
+        const { normalized } = checkPathScope(edit.path, allowedPaths, 'byte-review');
+        await safeWriteTextFile(session.worktree_path, normalized, edit.content);
+      }
+
+      const finalSnap = await ledger.captureSnapshot(
+        project.workspace_root,
+        session.worktree_path,
+        run.id,
+        this.nextEventSeq(run.id),
+        run.run_base,
+        { baselineIgnored },
+      );
+
+      const endTs = now();
+      storage.transaction(() => {
+        const consumed = storage.db.prepare(
+          "UPDATE approvals SET state = 'consumed' WHERE id = ? AND state = 'consuming' AND expires_at > ?",
+        ).run(approvalId, endTs);
+        if (Number(consumed.changes) !== 1) {
+          throw new CoreError(409, 'Approval expired before consumption', 'approval_scope');
+        }
+        this.appendRunEvent(
+          run.id,
+          'terminal',
+          'client-executed',
+          { summary: proposal.summary, ckptCommitSha: finalSnap.ckptCommitSha, refName: finalSnap.refName },
+          { treeSha: finalSnap.treeSha, ignoredTouched: finalSnap.ignoredTouched },
+        );
+        storage.db.prepare(`
+          UPDATE task_runs
+          SET state = 'succeeded', result_tree_sha = ?, summary = ?, ended_at = ?, duration_ms = ?
+          WHERE id = ?
+        `).run(finalSnap.treeSha, proposal.summary, endTs, endTs - startTs, run.id);
+        storage.db.prepare("UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?").run(task.id);
+        events.emit({
+          type: 'task.review_required',
+          projectId: run.project_id,
+          taskId: run.task_id,
+          runId: run.id,
+          payload: { treeSha: finalSnap.treeSha, approvalId },
+        });
+      });
+    } catch (error) {
+      if (error instanceof CoreError && error.denial) {
+        audit.denied('runtime', 'apply_proposal', error.denial, { runId: run.id });
+      }
+      const msg = error instanceof Error ? error.message.slice(0, 500) : String(error);
+      storage.transaction(() => {
+        storage.db.prepare("UPDATE approvals SET state = 'failed' WHERE id = ? AND state = 'consuming'").run(approvalId);
+        this.failRun(run, msg, startTs);
+      });
+    } finally {
+      if (sessToken) locks.release(sessKey, run.id, sessToken);
+      if (wtToken) locks.release(wtKey, run.id, wtToken);
+    }
+  }
+
+  private failRun(run: TaskRunRow, message: string, startTs: number): void {
+    const { storage, events, now } = this.deps;
+    const ts = now();
+    storage.transaction(() => {
+      this.appendRunEvent(run.id, 'error', 'client-executed', { message });
+      storage.db.prepare(
+        "UPDATE task_runs SET state = 'failed', error = ?, ended_at = ?, duration_ms = ? WHERE id = ?",
+      ).run(message, ts, ts - startTs, run.id);
+      storage.db.prepare("UPDATE tasks SET state = 'failed', version = version + 1 WHERE id = ?").run(run.task_id);
+      events.emit({
+        type: 'run.failed',
+        projectId: run.project_id,
+        taskId: run.task_id,
+        runId: run.id,
+        payload: { message },
+      });
+    });
+  }
+
+  private cancelOrInterruptRun(
+    run: TaskRunRow,
+    state: 'cancelled' | 'interrupted',
+    message: string,
+    startTs: number,
+  ): void {
+    const { storage, events, now } = this.deps;
+    const ts = now();
+    storage.transaction(() => {
+      this.appendRunEvent(run.id, 'error', 'client-executed', { message, state });
+      storage.db.prepare(
+        'UPDATE task_runs SET state = ?, error = ?, ended_at = ?, duration_ms = ? WHERE id = ?',
+      ).run(state, message, ts, ts - startTs, run.id);
+      const taskState = state === 'interrupted' ? 'blocked' : 'cancelled';
+      storage.db.prepare('UPDATE tasks SET state = ?, version = version + 1 WHERE id = ?').run(taskState, run.task_id);
+      events.emit({
+        type: `run.${state}`,
+        projectId: run.project_id,
+        taskId: run.task_id,
+        runId: run.id,
+        payload: { message },
+      });
+    });
+  }
+}

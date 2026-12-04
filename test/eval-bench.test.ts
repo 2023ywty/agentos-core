@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { startServer } from '../src/api/server.js';
+import { STATIC_JS_MODULES } from '../src/api/static-assets.js';
 import { ControlPlane } from '../src/core/control-plane.js';
 import { reconcileOnBoot } from '../src/core/recovery.js';
 import { AcpAdapter } from '../src/runtime/acp-adapter.js';
@@ -132,8 +133,14 @@ describe('Eval Bench (Schema v4, Preflight Gate, linkDirs/prepare, CAS Grading, 
       assert.equal(taskDetailJson.experimentGroups.length, 1);
       assert.equal(taskDetailJson.experimentGroups[0]!.tokenComparison.comparable, false);
       assert.deepEqual(taskDetailJson.experimentGroups[0]!.tokenComparison.sources.sort(), ['context-delta', 'provider-usage']);
-      const appJsSource = readFileSync(resolve(process.cwd(), 'src', 'api', 'public', 'app.js'), 'utf8');
-      assert.equal(appJsSource.includes('function evaluateTokenComparison'), false, 'app.js must not duplicate evaluateTokenComparison');
+      for (const route of STATIC_JS_MODULES) {
+        const jsSource = readFileSync(resolve(process.cwd(), 'src', 'api', 'public', ...route.slice(1).split('/')), 'utf8');
+        assert.equal(
+          jsSource.includes('function evaluateTokenComparison'),
+          false,
+          `${route} must not duplicate evaluateTokenComparison`,
+        );
+      }
 
       // 1. Create Eval Suite via REST with Case 1
       const createSuiteRes = await fetch(`${http.origin}/api/v1/evals/suites`, {
