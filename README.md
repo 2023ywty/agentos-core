@@ -15,11 +15,25 @@ Local-first Control Plane for editing and scheduling Agents and Harnesses (v0.1 
 & npm.cmd run probe:win32
 
 # Run Experiment A (ACP protocol capability probe -> emits SQL INSERT)
-& npm.cmd run probe:acp -- --harness claude-acp --cmd <acp-binary>
+& npm.cmd run probe:acp -- --harness dsh-acp --cmd .tools\node_modules\.bin\dsh.cmd --args acp --env-refs DEEPSEEK_API_KEY --model deepseek-flash
+
+# Run live E2E probes (requires .env with DEEPSEEK_API_KEY)
+& npm.cmd run probe:proposal
+& npm.cmd run probe:dsh
 
 # Start local authenticated Control Plane server (127.0.0.1:8765)
 & npm.cmd start -- --allow D:\AiSpace\Development
 ```
+
+## Measured Windows (`env='win32'`) Adapter Capability Matrix
+
+| Harness | Version | Protocol | `fs_delegate` | `direct_disk_bypass` | `terminal_delegate` | `permission_req` | `session_load` | `session_resume` | Status |
+| --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| `dsh-acp` (`@deepseek-ai/dsh`) | `0.2.2-rc.5` | ACP stdio | `0` | **Yes** | `0` | **Yes** | `0` | `1` (declared) | Live E2E verified (`6.1s`) |
+| `codebuddy-acp` (`@tencent-ai/codebuddy-code`) | `2.189.0` | ACP stdio | `unmeasured` | `unmeasured` | `unmeasured` | `unmeasured` | declared (`true`) | `0` | Handshake verified; awaits one-time `codebuddy` login |
+| `deepseek-proposal` (`ProposalAdapter`) | `deepseek-flash` | HTTP Responses API | N/A (read-only) | **No** | N/A | N/A | `0` | `0` | Live E2E verified (`2.0s`) |
+
+> Key Go/No-Go finding: `dsh-acp` does **not** delegate `fs/write_text_file` (`direct_disk_bypass=true`), confirming that strict `byte-review` Proposal tasks MUST route to the dedicated read-only `ProposalAdapter`, while `dsh-acp` runs safely inside isolated `git worktree` sandboxes for `evidence-review` Agentic tasks.
 
 ## Architecture
 

@@ -13,7 +13,9 @@
     "start": "tsc && node dist/src/cli/main.js serve",
     "agentos": "tsc && node dist/src/cli/main.js",
     "probe:win32": "tsc && node dist/probes/exp-b-win32-platform.js",
-    "probe:acp": "tsc && node dist/probes/exp-a-acp-protocol.js"
+    "probe:acp": "tsc && node dist/probes/exp-a-acp-protocol.js",
+    "probe:proposal": "tsc && node dist/probes/exp-c-proposal-live.js",
+    "probe:dsh": "tsc && node dist/probes/exp-d-dsh-live.js"
   },
   "dependencies": {
     "croner": "^10.0.1",

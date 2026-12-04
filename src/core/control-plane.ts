@@ -742,6 +742,88 @@ export class ControlPlane {
     };
   }
 
+  async exportRunPatch(runId: string): Promise<{
+    filename: string;
+    runBase: string;
+    treeSha: string;
+    patch: string;
+    changedFiles: string[];
+    ignoredTouched: string[];
+  }> {
+    const run = this.getRun(runId);
+    if (run.state !== 'succeeded' || !run.result_tree_sha) {
+      throw new CoreError(409, `Run ${runId} has no exportable succeeded snapshot`);
+    }
+    const detail = await this.getRunDiff(runId);
+    if (!detail.diff) {
+      throw new CoreError(404, `Run ${runId} produced no file diff`);
+    }
+    return {
+      filename: `agentos-${run.id}.patch`,
+      runBase: run.run_base,
+      treeSha: run.result_tree_sha,
+      patch: detail.diff,
+      changedFiles: detail.changedFiles,
+      ignoredTouched: detail.ignoredTouched,
+    };
+  }
+
+  async applyRunToBranch(
+    runId: string,
+    options: { branchName?: string; autoAccept?: boolean; decidedBy?: string } = {},
+  ): Promise<{
+    runId: string;
+    taskId: string;
+    branchName: string;
+    refName: string;
+    commitSha: string;
+    baseSha: string;
+    treeSha: string;
+  }> {
+    const run = this.getRun(runId);
+    if (run.state !== 'succeeded' || !run.result_tree_sha) {
+      throw new CoreError(409, `Run ${runId} must succeed with a tree snapshot before applying to a branch`);
+    }
+    let task = this.getTask(run.task_id);
+    if (task.state !== 'completed') {
+      if (options.autoAccept && task.state === 'review_required') {
+        this.acceptDelivery(task.id, run.id, options.decidedBy ?? 'owner');
+        task = this.getTask(run.task_id);
+      } else {
+        throw new CoreError(409, 'Delivery must be accepted before applying to a source repository branch', 'approval_scope');
+      }
+    }
+
+    const project = this.projects.get(task.project_id);
+    const branchName = options.branchName ?? `agentos/${task.id.slice(0, 8)}-${run.id.slice(0, 8)}`;
+    const commitMsg = `agentos: ${task.title}\n\nTask-Id: ${task.id}\nRun-Id: ${run.id}\nRun-Base: ${run.run_base}\nTree-Sha: ${run.result_tree_sha}`;
+
+    const applied = await this.ledger.applyTreeToBranch(
+      project.workspace_root,
+      run.run_base,
+      run.result_tree_sha,
+      branchName,
+      commitMsg,
+    );
+
+    this.storage.transaction(() => {
+      const ts = this.now();
+      this.storage.db.prepare(`
+        INSERT INTO artifacts (id, task_id, run_id, kind, ref, title, created_at)
+        VALUES (?, ?, ?, 'git-branch', ?, ?, ?)
+      `).run(randomUUID(), task.id, run.id, applied.refName, `Branch ${applied.branchName}`, ts);
+      this.events.emit({
+        type: 'delivery.applied_to_branch',
+        projectId: project.id,
+        taskId: task.id,
+        runId: run.id,
+        payload: { branchName: applied.branchName, commitSha: applied.commitSha, treeSha: applied.treeSha },
+      });
+    });
+
+    return { runId: run.id, taskId: task.id, ...applied };
+  }
+
   listPendingTodos(projectId?: string) {
     // Iron Law: always JOIN tasks to return acceptance_kind alongside approval.kind
     return this.storage.db.prepare(`

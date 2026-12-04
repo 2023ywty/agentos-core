@@ -192,10 +192,44 @@ describe('ControlPlane end-to-end: Fork-Run, Time-Travel, L2 recovery, Proposal 
       assert.equal(accepted.experimentGroupId, exp.groupId);
       assert.equal(core.getExperimentGroup(exp.groupId).group.winning_run_id, exp.runIds[0]);
 
+      // Export patch via HTTP REST + apply winning run onto isolated branch (refusing main!)
+      const patchResp = await fetch(`${http.origin}/api/v1/runs/${exp.runIds[0]!}/patch`, {
+        headers: { Authorization: `Bearer ${http.token}` },
+      });
+      assert.equal(patchResp.status, 200);
+      const patchText = await patchResp.text();
+      assert.match(patchText, /\+export const answer = 42;/);
+
+      const badBranchResp = await fetch(`${http.origin}/api/v1/runs/${exp.runIds[0]!}/apply-branch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ branchName: 'main' }),
+      });
+      assert.equal(badBranchResp.status, 422);
+
+      const applyResp = await fetch(`${http.origin}/api/v1/runs/${exp.runIds[0]!}/apply-branch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ branchName: 'agentos/winner-1' }),
+      });
+      assert.equal(applyResp.status, 200);
+      const applied = (await applyResp.json()) as { branchName: string; commitSha: string };
+      assert.equal(applied.branchName, 'agentos/winner-1');
+      const branchFile = (await runGit(repo, ['show', 'agentos/winner-1:index.ts'])).stdout;
+      assert.match(branchFile, /export const answer = 42;/);
+      // Duplicate branch apply must fail 409!
+      const dupApplyResp = await fetch(`${http.origin}/api/v1/runs/${exp.runIds[0]!}/apply-branch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ branchName: 'agentos/winner-1' }),
+      });
+      assert.equal(dupApplyResp.status, 409);
+
       // Allow WebSocket 250ms poller to flush
       await new Promise((r) => setTimeout(r, 350));
       assert.ok(wsEvents.includes('task.completed'));
       assert.ok(wsEvents.includes('experiment.decided'));
+      assert.ok(wsEvents.includes('delivery.applied_to_branch'));
       ws.close();
     } finally {
       await http.close();

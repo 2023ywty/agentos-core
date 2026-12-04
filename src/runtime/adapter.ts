@@ -132,7 +132,10 @@ export function classifyEffectClass(
   }
 
   const serialized = typeof args === 'string' ? args : JSON.stringify(args ?? {});
-  if (/(command|cmd|shell|bash|exec|terminal)/i.test(lowerName)) {
+  if (args && typeof args === 'object' && (args as { sandbox_permissions?: unknown }).sandbox_permissions === 'danger-full-access') {
+    return 'external-effect';
+  }
+  if (/(command|cmd|shell|bash|pwsh|exec|terminal)/i.test(lowerName)) {
     if (EXTERNAL_COMMAND_PATTERNS.some((re) => re.test(serialized))) {
       return 'external-effect';
     }

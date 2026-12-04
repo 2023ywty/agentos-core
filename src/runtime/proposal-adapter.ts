@@ -21,9 +21,11 @@ function extractTextFromApiResponse(payload: Record<string, unknown>): string {
   }
   if (Array.isArray(payload.output)) {
     const parts: string[] = [];
-    for (const item of payload.output as Array<{ content?: Array<{ text?: string }> }>) {
+    for (const item of payload.output as Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>) {
+      if (item.type === 'reasoning') continue;
       if (Array.isArray(item.content)) {
         for (const c of item.content) {
+          if (c.type === 'reasoning_text') continue;
           if (typeof c.text === 'string') parts.push(c.text);
         }
       }
@@ -42,9 +44,18 @@ function extractTextFromApiResponse(payload: Record<string, unknown>): string {
 
 function parseJsonPayload(raw: string): unknown {
   const trimmed = raw.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  const candidate = fenced?.[1] ?? trimmed;
-  return JSON.parse(candidate);
+  const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
+  const candidate = fenced?.[1]?.trim() ?? trimmed;
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(candidate.slice(start, end + 1));
+    }
+    throw new SyntaxError('No JSON object found in Proposal API response');
+  }
 }
 
 /**
@@ -112,6 +123,7 @@ export class ProposalAdapter implements RuntimeAdapter {
           model,
           instructions: systemPrompt,
           input: userPayload,
+          text: { format: { type: 'json_object' } },
         };
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };

@@ -7,6 +7,8 @@ import type { AcceptanceKind, AgentSkill, AgentSkillRef } from '../domain/types.
 import { runGit, runGitBuffer } from './safe-git.js';
 
 const DEFAULT_KEEP_CHECKPOINTS = 20;
+const ZERO_SHA = '0000000000000000000000000000000000000000';
+const SAFE_BRANCH_RE = /^[a-z0-9][a-z0-9/_-]{1,80}$/;
 const SKILL_DIR_SOURCES = ['.agents', '.claude', '.codex', '.opencode'] as const;
 const MAX_SKILL_BYTES = 16 * 1024;
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -261,6 +263,55 @@ export class GitLedger {
   ): Promise<string> {
     await runGit(worktreePath, ['read-tree', '--reset', '-u', treeSha]);
     return ckptCommitSha;
+  }
+
+  /**
+   * Atomically materializes an immutable tree snapshot onto a brand-new branch in the source repo
+   * (`refs/heads/<branchName>`) without touching the source repo's working directory, index, or main branch.
+   */
+  async applyTreeToBranch(
+    repoRoot: string,
+    runBase: string,
+    treeSha: string,
+    branchName: string,
+    commitMessage: string,
+  ): Promise<{ branchName: string; refName: string; commitSha: string; baseSha: string; treeSha: string }> {
+    if (!SAFE_BRANCH_RE.test(branchName) || branchName.includes('..') || branchName.endsWith('/')) {
+      throw new CoreError(422, `Invalid target branch name: ${branchName}`, 'project_scope');
+    }
+    const lower = branchName.toLowerCase();
+    if (lower === 'main' || lower === 'master' || lower === 'head') {
+      throw new CoreError(422, `Refusing to apply delivery directly to protected branch: ${branchName}`, 'project_scope');
+    }
+    const currentBranch = await runGit(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+      .then(({ stdout }) => stdout.trim())
+      .catch(() => '');
+    if (currentBranch && currentBranch.toLowerCase() === lower) {
+      throw new CoreError(422, `Refusing to overwrite currently checked-out branch: ${branchName}`, 'project_scope');
+    }
+
+    const commitSha = (
+      await runGit(repoRoot, [
+        '-c', 'user.name=AgentOS Core',
+        '-c', 'user.email=agentos@local',
+        'commit-tree',
+        treeSha,
+        '-p',
+        runBase,
+        '-m',
+        commitMessage,
+      ])
+    ).stdout.trim();
+
+    const refName = `refs/heads/${branchName}`;
+    try {
+      // Atomic create-only ref update: fails with 409 if branch already exists!
+      await runGit(repoRoot, ['update-ref', refName, commitSha, ZERO_SHA]);
+    } catch {
+      throw new CoreError(409, `Target branch already exists: ${branchName}`, 'project_scope');
+    }
+
+    return { branchName, refName, commitSha, baseSha: runBase, treeSha };
   }
 
   /**

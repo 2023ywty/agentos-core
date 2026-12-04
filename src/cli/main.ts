@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -38,6 +39,8 @@ function printHelp(): void {
     '  approval list [--data-dir <dir>]',
     '  approval decide <id> <digest> <approve|reject> [--feedback <tag>]',
     '  run diff <runId> [--data-dir <dir>]',
+    '  run patch <runId> [--out <file>] [--data-dir <dir>]',
+    '  run apply-branch <runId> [--branch <name>] [--auto-accept] [--data-dir <dir>]',
   ].join('\n'));
 }
 
@@ -66,6 +69,9 @@ async function main(): Promise<void> {
       paths: { type: 'string' },
       'acceptance-kind': { type: 'string' },
       feedback: { type: 'string' },
+      out: { type: 'string' },
+      branch: { type: 'string' },
+      'auto-accept': { type: 'boolean' },
     },
   });
 
@@ -196,6 +202,30 @@ async function main(): Promise<void> {
       const runId = positionals[2];
       if (!runId) throw new Error('Usage: run diff <runId>');
       console.log(JSON.stringify(await core.getRunDiff(runId), null, 2));
+      return;
+    }
+
+    if (cmd === 'run' && sub === 'patch') {
+      const runId = positionals[2];
+      if (!runId) throw new Error('Usage: run patch <runId> [--out <file>]');
+      const exported = await core.exportRunPatch(runId);
+      if (values.out) {
+        writeFileSync(values.out, exported.patch, 'utf8');
+        console.log(JSON.stringify({ written: values.out, runBase: exported.runBase, treeSha: exported.treeSha, changedFiles: exported.changedFiles }, null, 2));
+      } else {
+        process.stdout.write(exported.patch);
+      }
+      return;
+    }
+
+    if (cmd === 'run' && sub === 'apply-branch') {
+      const runId = positionals[2];
+      if (!runId) throw new Error('Usage: run apply-branch <runId> [--branch <name>] [--auto-accept]');
+      const applied = await core.applyRunToBranch(runId, {
+        branchName: values.branch,
+        autoAccept: Boolean(values['auto-accept']),
+      });
+      console.log(JSON.stringify(applied, null, 2));
       return;
     }
 

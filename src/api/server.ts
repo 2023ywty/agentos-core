@@ -101,6 +101,11 @@ const Schemas = {
     decidedBy: z.string().trim().min(1).max(120).default('owner'),
     feedbackTag: z.string().trim().min(1).max(64).optional(),
   }).strict(),
+  applyBranch: z.object({
+    branchName: z.string().regex(/^[a-z0-9][a-z0-9/_-]{1,80}$/).optional(),
+    autoAccept: z.boolean().default(false),
+    decidedBy: z.string().trim().min(1).max(120).default('owner'),
+  }).strict(),
 };
 
 function safeEquals(candidate: string | undefined, expected: string): boolean {
@@ -297,6 +302,26 @@ export async function startServer(
       match = /^\/api\/v1\/runs\/([^/]+)\/diff$/.exec(path);
       if (method === 'GET' && match) {
         sendJson(res, 200, await core.getRunDiff(match[1]!), requestId);
+        return;
+      }
+      match = /^\/api\/v1\/runs\/([^/]+)\/patch$/.exec(path);
+      if (method === 'GET' && match) {
+        const exported = await core.exportRunPatch(match[1]!);
+        res.writeHead(200, {
+          'Content-Type': 'text/x-diff; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${exported.filename}"`,
+          'X-Request-Id': requestId,
+          'X-Run-Base': exported.runBase,
+          'X-Tree-Sha': exported.treeSha,
+          'Cache-Control': 'no-store',
+        });
+        res.end(exported.patch);
+        return;
+      }
+      match = /^\/api\/v1\/runs\/([^/]+)\/apply-branch$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.applyBranch);
+        sendJson(res, 200, await core.applyRunToBranch(match[1]!, input), requestId);
         return;
       }
       match = /^\/api\/v1\/runs\/([^/]+)\/fork$/.exec(path);

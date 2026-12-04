@@ -62,6 +62,32 @@ function toRelativeWorktreePath(worktreePath: string, rawPath: string): string {
   return relative(worktreePath, abs).replace(/\\/g, '/');
 }
 
+export function matchAcpModelOptionValue(configOptions: unknown[], wantedModel: string): string | null {
+  const modelOpt = configOptions.find(
+    (opt) => opt && typeof opt === 'object' && (opt as { id?: string; category?: string }).id === 'model',
+  ) as { options?: unknown[] } | undefined;
+  if (!modelOpt || !Array.isArray(modelOpt.options)) return null;
+
+  const flat: Array<{ value: string; name?: string }> = [];
+  for (const item of modelOpt.options) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as { value?: string; name?: string; options?: unknown[] };
+    if (typeof obj.value === 'string') {
+      flat.push({ value: obj.value, name: obj.name });
+    } else if (Array.isArray(obj.options)) {
+      for (const child of obj.options) {
+        if (child && typeof child === 'object' && typeof (child as { value?: string }).value === 'string') {
+          flat.push({ value: (child as { value: string }).value, name: (child as { name?: string }).name });
+        }
+      }
+    }
+  }
+  const exact = flat.find((o) => o.value === wantedModel || o.name === wantedModel);
+  if (exact) return exact.value;
+  const suffix = flat.find((o) => o.value.includes(`"${wantedModel}"`) || o.value.endsWith(`/${wantedModel}`));
+  return suffix?.value ?? null;
+}
+
 function buildComposedPrompt(input: RuntimeRunInput): string {
   const sections: string[] = [];
   if (input.agentInstructions.trim()) {
@@ -104,7 +130,9 @@ export class AcpAdapter implements RuntimeAdapter {
     const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
     const terminals = new Map<string, ManagedTerminal>();
     const proposalBuffer = new Map<string, string>();
+    const knownToolCalls = new Map<string, { toolName: string; rawInput: unknown }>();
     const textChunks: string[] = [];
+    let lastContextUsed = 0;
     let nextId = 1;
     let permSeq = 0;
     let totalBytes = 0;
@@ -165,8 +193,10 @@ export class AcpAdapter implements RuntimeAdapter {
           case 'session/request_permission': {
             permSeq += 1;
             const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
-            const toolName = String(toolCall.title ?? toolCall.kind ?? toolCall.name ?? 'tool_call');
-            const toolArgs = toolCall.rawInput ?? toolCall.arguments ?? params;
+            const toolCallId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '';
+            const cached = toolCallId ? knownToolCalls.get(toolCallId) : undefined;
+            const toolName = String(toolCall.title ?? cached?.toolName ?? toolCall.kind ?? toolCall.name ?? 'tool_call');
+            const toolArgs = toolCall.rawInput ?? toolCall.arguments ?? cached?.rawInput ?? params;
             const effectClass = classifyEffectClass(toolName, toolArgs, input.worktreePath);
             const options = Array.isArray(params.options)
               ? (params.options as Array<{ optionId?: string; kind?: string }>)
@@ -435,11 +465,13 @@ export class AcpAdapter implements RuntimeAdapter {
           input.onEvent({ kind: 'message', textDelta: text, evidenceSource: 'agent-claimed' });
         }
       } else if (kind === 'tool_call') {
+        const toolCallId = String(update.toolCallId ?? randomUUID());
         const toolName = String(update.title ?? update.kind ?? 'tool');
         const toolArgs = update.rawInput ?? {};
+        knownToolCalls.set(toolCallId, { toolName, rawInput: toolArgs });
         input.onEvent({
           kind: 'tool_call',
-          callId: String(update.toolCallId ?? randomUUID()),
+          callId: toolCallId,
           toolName,
           args: toolArgs,
           effectClass: classifyEffectClass(toolName, toolArgs, input.worktreePath),
@@ -448,21 +480,35 @@ export class AcpAdapter implements RuntimeAdapter {
       } else if (kind === 'tool_call_update') {
         const status = String(update.status ?? '');
         if (status === 'completed' || status === 'failed') {
+          const textFromBlocks = Array.isArray(update.content)
+            ? (update.content as Array<{ text?: string; content?: { text?: string } }>)
+                .map((b) => b.content?.text ?? b.text ?? '')
+                .filter(Boolean)
+                .join('\n')
+            : '';
+          const summaryText = textFromBlocks
+            || (typeof update.rawOutput === 'string'
+              ? update.rawOutput
+              : JSON.stringify(update.rawOutput ?? {}));
           input.onEvent({
             kind: 'tool_result',
             callId: String(update.toolCallId ?? 'unknown'),
             exitCode: status === 'completed' ? 0 : 1,
-            outputSummary: typeof update.rawOutput === 'string'
-              ? update.rawOutput.slice(0, 2000)
-              : JSON.stringify(update.rawOutput ?? {}).slice(0, 2000),
+            outputSummary: summaryText.slice(0, 2000),
             evidenceSource: 'agent-claimed',
           });
         }
       } else if (kind === 'usage_update') {
-        const tokenIn = Number(update.inputTokens ?? update.tokenIn ?? 0);
-        const tokenOut = Number(update.outputTokens ?? update.tokenOut ?? 0);
-        const costMicroUsd = update.costMicroUsd !== undefined ? Number(update.costMicroUsd) : undefined;
-        input.onEvent({ kind: 'usage', tokenIn, tokenOut, costMicroUsd });
+        if (update.inputTokens !== undefined || update.tokenIn !== undefined) {
+          const tokenIn = Number(update.inputTokens ?? update.tokenIn ?? 0);
+          const tokenOut = Number(update.outputTokens ?? update.tokenOut ?? 0);
+          const costMicroUsd = update.costMicroUsd !== undefined ? Number(update.costMicroUsd) : undefined;
+          input.onEvent({ kind: 'usage', tokenIn, tokenOut, costMicroUsd });
+        } else if (typeof update.used === 'number' && update.used > lastContextUsed) {
+          const delta = update.used - lastContextUsed;
+          lastContextUsed = update.used;
+          input.onEvent({ kind: 'usage', tokenIn: delta, tokenOut: 0 });
+        }
       }
     };
 
@@ -523,25 +569,40 @@ export class AcpAdapter implements RuntimeAdapter {
         clientInfo: { name: 'agentos-core', version: '0.1.0' },
       });
 
+      let sessionConfigOptions: unknown[] = [];
       if (input.nativeSessionId && input.resumeMode === 'session_load' && input.capabilities.sessionLoad) {
-        await call('session/load', {
+        const loaded = await call<{ configOptions?: unknown[] }>('session/load', {
           sessionId: input.nativeSessionId,
           cwd: input.worktreePath,
           mcpServers: [],
         });
+        sessionConfigOptions = Array.isArray(loaded?.configOptions) ? loaded.configOptions : [];
         nativeSessionId = input.nativeSessionId;
       } else if (input.nativeSessionId && input.resumeMode === 'session_resume' && input.capabilities.sessionResume) {
-        await call('session/resume', {
+        const resumed = await call<{ configOptions?: unknown[] }>('session/resume', {
           sessionId: input.nativeSessionId,
           cwd: input.worktreePath,
         });
+        sessionConfigOptions = Array.isArray(resumed?.configOptions) ? resumed.configOptions : [];
         nativeSessionId = input.nativeSessionId;
       } else {
-        const created = await call<{ sessionId?: string }>('session/new', {
+        const created = await call<{ sessionId?: string; configOptions?: unknown[] }>('session/new', {
           cwd: input.worktreePath,
           mcpServers: [],
         });
+        sessionConfigOptions = Array.isArray(created?.configOptions) ? created.configOptions : [];
         nativeSessionId = created?.sessionId ?? randomUUID();
+      }
+
+      if (input.harnessRevision.policy.model) {
+        const matchedValue = matchAcpModelOptionValue(sessionConfigOptions, input.harnessRevision.policy.model);
+        if (matchedValue) {
+          await call('session/set_config_option', {
+            sessionId: nativeSessionId,
+            configId: 'model',
+            value: matchedValue,
+          }).catch(() => {});
+        }
       }
 
       input.onEvent({ kind: 'started', nativeSessionId });
