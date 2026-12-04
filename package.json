@@ -16,7 +16,8 @@
     "probe:acp": "tsc && node dist/probes/exp-a-acp-protocol.js",
     "probe:proposal": "tsc && node dist/probes/exp-c-proposal-live.js",
     "probe:dsh": "tsc && node dist/probes/exp-d-dsh-live.js",
-    "probe:fork": "tsc && node dist/probes/exp-e-fork-live.js"
+    "probe:fork": "tsc && node dist/probes/exp-e-fork-live.js",
+    "probe:feishu": "tsc && node dist/probes/exp-f-feishu-live.js"
   },
   "dependencies": {
     "croner": "^10.0.1",

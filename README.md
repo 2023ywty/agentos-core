@@ -21,6 +21,7 @@ Local-first Control Plane for editing and scheduling Agents and Harnesses (v0.1 
 & npm.cmd run probe:proposal
 & npm.cmd run probe:dsh
 & npm.cmd run probe:fork
+& npm.cmd run probe:feishu
 
 # Start local authenticated Control Plane + Web Workbench UI (127.0.0.1:8765)
 & npm.cmd start -- --allow D:\AiSpace\Development
@@ -35,7 +36,16 @@ Zero-build, strict-CSP (`default-src 'self'; script-src 'self'; style-src 'self'
 - **决策中心 (Decision Center)**: Review pending `proposal_write` and `tool_call` approvals showing both `kind` and `acceptance_kind`, highlighted `external-effect` warnings, live expiry countdowns, optional `feedback_tag`, and exact `subject_digest` verification.
 - **Harness Studio**: Manage versioned Harnesses (with domestic presets for `dsh-acp`, `codebuddy-acp`, and `deepseek-proposal` referencing env var names only) and inspect the `harness_capabilities` matrix including `direct_disk_write_bypass` and explicit `unmeasured (fail-closed)` badges.
 - **Agent Studio**: Create and version project-scoped Agents, preview and bind Git-committed Skills (`.agents/skills/<name>/SKILL.md` pinned by `blobSha`).
-- **项目与定时 / 审计与状态**: Register authorized Git repos (optimistic-lock rename), manage Cron/Interval/Once schedules (`pause`/`resume`/`run`), and view runtime slots and `security_audit` denial logs.
+- **项目与定时 / 审计与状态**: Register authorized Git repos (optimistic-lock rename), manage Cron/Interval/Once schedules (`pause`/`resume`/`run`), inspect runtime slots and `security_audit` denial logs, and manage the Feishu channel target binding and Outbox dispatch.
+
+## Feishu Approval & Notification Channel (`src/channels/feishu/`)
+
+Zero-dependency Feishu Open API client + native `pbbp2` (proto2) WebSocket Long Connection (works behind NAT on local Windows without any public HTTPS webhook):
+
+- Automatically starts when `FEISHU_APP_ID` and `FEISHU_APP_SECRET` are present in `.env` (disable via `--no-feishu`).
+- Consumes SQLite `outbox` with Feishu `uuid = event.event_id` deduplication to deliver interactive Card JSON 2.0 notifications for `approval.requested`, `task.review_required`, `run.failed`, `run.interrupted`, `task.completed`, and `experiment.decided`.
+- Enforces fail-closed remote operator authorization (`FEISHU_ALLOWED_OPEN_IDS` or bound `ownerOpenId`) before executing `card.action.trigger` approvals/delivery acceptance or `/approve` `/reject` bot commands, logging unauthorized attempts to `security_audit`.
+- Supports bot commands (`/bind`, `/status`, `/todos`, `/approve <id-prefix>`, `/reject <id-prefix>`) as well as an optional signed HTTP webhook (`POST /api/v1/channels/feishu/callback` requiring `FEISHU_ENCRYPT_KEY` or `FEISHU_VERIFICATION_TOKEN`).
 
 ## Measured Windows (`env='win32'`) Adapter Capability Matrix
 
@@ -54,4 +64,4 @@ Zero-build, strict-CSP (`default-src 'self'; script-src 'self'; style-src 'self'
 - `src/workspace/`: Hardened `git` executor, `GitLedger` (`worktree add`, `write-tree`, parented `commit-tree -p` checkpoints under `refs/agentos/ckpt/`, `.gitignore` `ignored_touched` detection, `merge-base --is-ancestor` vs strict equality base lineage checks, L2 `read-tree --reset -u` replay), and `scope-guard`.
 - `src/runtime/`: Protocol-agnostic `RuntimeAdapter`, cross-platform `ProcessSupervisor` (Win32 `.cmd` shim & `taskkill /T /F` tree kill / POSIX process groups), `AcpAdapter` (JSON-RPC stdio + `fs/*`, `terminal/*`, `session/request_permission` bridge + explicit `provider-usage` vs `context-delta` token source tagging), read-only HTTP `ProposalAdapter`, and `FakeDeterministicAdapter`.
 - `src/core/`: `SchedulingPolicy` (task-level routing override, experiment-group slot quota, approval suspension yielding global slot while retaining session/worktree lock, Proposal path intersection mutex), `evaluateCapabilityGate` fail-closed execution gate, `evaluateTokenComparison` cross-source guard, deterministic L1/L2 recovery, `CronScheduler`, and `ControlPlane`.
-- `src/api/`, `src/cli/`, & `test/`: Authenticated `127.0.0.1` REST + Cookie/WebSocket server, zero-build Web Workbench UI, local CLI, and 9 automated test suites (including real `index.html` + `app.js` DOM assertions).
+- `src/api/`, `src/channels/feishu/`, `src/cli/`, & `test/`: Authenticated `127.0.0.1` REST + Cookie/WebSocket server, zero-build Web Workbench UI, Feishu `pbbp2` Long Connection + Outbox approval channel, local CLI, and 10 automated test suites (including real `index.html` + `app.js` DOM assertions).

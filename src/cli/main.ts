@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { config as loadEnv } from 'dotenv';
 import { startServer } from '../api/server.js';
+import type { FeishuReceiveIdType } from '../channels/feishu/client.js';
+import { FeishuChannelService } from '../channels/feishu/service.js';
 import { ControlPlane } from '../core/control-plane.js';
 import type { AcceptanceKind, AdapterKind } from '../domain/types.js';
 import { AcpAdapter } from '../runtime/acp-adapter.js';
@@ -30,8 +32,10 @@ function printHelp(): void {
     'agentos-core CLI (v0.1)',
     '',
     'Commands:',
-    '  serve [--allow <root> ...] [--data-dir <dir>] [--port 8765] [--max-concurrent-runs 3] [--env-file .env]',
+    '  serve [--allow <root> ...] [--data-dir <dir>] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu]',
     '  status [--data-dir <dir>]',
+    '  feishu status [--env-file .env] [--data-dir <dir>]',
+    '  feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test] [--env-file .env] [--data-dir <dir>]',
     '  project add <absPath> [--allow <root> ...] [--name <name>] [--data-dir <dir>]',
     '  harness add --id <id> --kind <acp|proposal|fake> --name <name> --bin <binOrUrl> [--args a,b] [--env-refs KEY]',
     '  agent add --project <id> --name <name> --harness <id> [--instructions <text>]',
@@ -72,6 +76,10 @@ async function main(): Promise<void> {
       out: { type: 'string' },
       branch: { type: 'string' },
       'auto-accept': { type: 'boolean' },
+      'no-feishu': { type: 'boolean' },
+      'id-type': { type: 'string' },
+      owner: { type: 'string' },
+      test: { type: 'boolean' },
     },
   });
 
@@ -83,6 +91,9 @@ async function main(): Promise<void> {
   if (values['env-file']) {
     const res = loadEnv({ path: values['env-file'], quiet: true });
     if (res.error) throw res.error;
+  } else {
+    const defaultEnv = join(process.cwd(), '.env');
+    if (existsSync(defaultEnv)) loadEnv({ path: defaultEnv, quiet: true });
   }
 
   const dataDir = values['data-dir'] ?? defaultDataDir();
@@ -97,16 +108,42 @@ async function main(): Promise<void> {
     autoStartTimer: cmd === 'serve',
   });
 
+  const createFeishuFromEnv = (enableLongConn: boolean): FeishuChannelService | undefined => {
+    if (values['no-feishu']) return undefined;
+    const appId = process.env.FEISHU_APP_ID?.trim();
+    const appSecret = process.env.FEISHU_APP_SECRET?.trim();
+    if (!appId || !appSecret) return undefined;
+    return new FeishuChannelService(core, {
+      appId,
+      appSecret,
+      verificationToken: process.env.FEISHU_VERIFICATION_TOKEN?.trim() || undefined,
+      encryptKey: process.env.FEISHU_ENCRYPT_KEY?.trim() || undefined,
+      allowedOpenIds: (process.env.FEISHU_ALLOWED_OPEN_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+      defaultReceiveId: process.env.FEISHU_RECEIVE_ID?.trim() || undefined,
+      defaultReceiveIdType: (process.env.FEISHU_RECEIVE_ID_TYPE?.trim() as FeishuReceiveIdType | undefined) || undefined,
+      enableLongConn,
+    });
+  };
+
   if (cmd === 'serve') {
     const port = values.port ? Number(values.port) : 8765;
-    const handle = await startServer(core, { port });
+    const feishu = createFeishuFromEnv(true);
+    if (feishu) {
+      await feishu.start();
+    }
+    const handle = await startServer(core, { port, feishu });
     console.log(`AgentOS Workbench: ${handle.origin}/#access=${handle.token}`);
     console.log(`Access Token: ${handle.token}`);
     console.log(`Data Dir: ${storage.directory}`);
+    if (feishu) {
+      const st = feishu.getStatus();
+      console.log(`Feishu Channel: ${st.bot?.appName ?? 'configured'} | LongConn=${st.longConn.state} | Target=${st.target ? `${st.target.receiveIdType}:${st.target.receiveId}` : 'unbound (send /bind to bot)'}`);
+    }
     let closing = false;
     const shutdown = async () => {
       if (closing) return;
       closing = true;
+      feishu?.stop();
       await handle.close();
       await core.shutdown();
       storage.close();
@@ -117,6 +154,28 @@ async function main(): Promise<void> {
   }
 
   try {
+    if (cmd === 'feishu' && sub === 'status') {
+      const feishu = createFeishuFromEnv(false);
+      if (!feishu) throw new Error('FEISHU_APP_ID / FEISHU_APP_SECRET not configured');
+      const bot = await feishu.client.getBotInfo();
+      const chats = await feishu.listChats();
+      console.log(JSON.stringify({ ...feishu.getStatus(), bot, chats }, null, 2));
+      return;
+    }
+
+    if (cmd === 'feishu' && sub === 'bind') {
+      const receiveId = positionals[2];
+      if (!receiveId) throw new Error('Usage: feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test]');
+      const feishu = createFeishuFromEnv(false);
+      if (!feishu) throw new Error('FEISHU_APP_ID / FEISHU_APP_SECRET not configured');
+      const receiveIdType = (values['id-type'] as FeishuReceiveIdType | undefined)
+        ?? (receiveId.startsWith('ou_') ? 'open_id' : 'chat_id');
+      const target = feishu.setTarget({ receiveId, receiveIdType, ownerOpenId: values.owner });
+      const testRes = values.test ? await feishu.sendTestNotification() : undefined;
+      const flushed = await feishu.flushOutbox();
+      console.log(JSON.stringify({ target, testRes, flushed }, null, 2));
+      return;
+    }
     if (cmd === 'status') {
       console.log(JSON.stringify({
         dataDir: storage.directory,

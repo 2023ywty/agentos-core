@@ -2,6 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
+import type { FeishuChannelService } from '../channels/feishu/service.js';
 import type { ControlPlane } from '../core/control-plane.js';
 import { CoreError } from '../domain/errors.js';
 import { ACCEPTANCE_KINDS, ADAPTER_KINDS, AGENT_ROLES, ENV_PLATFORMS } from '../domain/types.js';
@@ -149,6 +150,12 @@ const Schemas = {
   scheduleAction: z.object({
     action: z.enum(['pause', 'resume', 'run']),
   }).strict(),
+  feishuTarget: z.object({
+    receiveId: z.string().trim().min(1).max(128),
+    receiveIdType: z.enum(['open_id', 'chat_id', 'user_id', 'union_id', 'email']).default('chat_id'),
+    ownerOpenId: z.string().trim().min(1).max(128).optional(),
+    testSend: z.boolean().default(false),
+  }).strict(),
 };
 
 function safeEquals(candidate: string | undefined, expected: string): boolean {
@@ -169,6 +176,18 @@ function readCookie(req: IncomingMessage, name: string): string | undefined {
     }
   }
   return undefined;
+}
+
+async function readRawBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    if (size > MAX_BODY_BYTES) throw new CoreError(413, 'Request body too large');
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 async function readJsonBody<T>(req: IncomingMessage, schema: z.ZodType<T>): Promise<T> {
@@ -246,11 +265,12 @@ export interface ServerHandle {
 
 export async function startServer(
   core: ControlPlane,
-  options: { port?: number; host?: string; token?: string } = {},
+  options: { port?: number; host?: string; token?: string; feishu?: FeishuChannelService } = {},
 ): Promise<ServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8765;
   const token = options.token ?? randomBytes(32).toString('base64url');
+  const feishu = options.feishu;
   const sessionSecret = randomBytes(32).toString('base64url');
   let origin = '';
 
@@ -335,6 +355,22 @@ export async function startServer(
         return;
       }
 
+      // Optional signed Feishu HTTP webhook callback (verified by Feishu signature/token, fail-closed if unconfigured)
+      if (method === 'POST' && path === '/api/v1/channels/feishu/callback') {
+        if (!feishu) {
+          sendJson(res, 503, { error: 'Feishu channel is not configured', requestId }, requestId);
+          return;
+        }
+        const rawBody = await readRawBody(req);
+        const result = await feishu.handleHttpWebhook(rawBody, {
+          timestamp: typeof req.headers['x-lark-request-timestamp'] === 'string' ? req.headers['x-lark-request-timestamp'] : undefined,
+          nonce: typeof req.headers['x-lark-request-nonce'] === 'string' ? req.headers['x-lark-request-nonce'] : undefined,
+          signature: typeof req.headers['x-lark-signature'] === 'string' ? req.headers['x-lark-signature'] : undefined,
+        });
+        sendJson(res, 200, result, requestId);
+        return;
+      }
+
       if (!isAuthorized(req)) {
         core.audit.denied('http', path, 'auth_required', { requestId });
         sendJson(res, 401, { error: 'Unauthorized', requestId }, requestId);
@@ -344,6 +380,7 @@ export async function startServer(
       if (method === 'GET' && path === '/api/v1/overview') {
         sendJson(res, 200, {
           info: core.runtimeInfo(),
+          feishu: feishu ? feishu.getStatus() : { configured: false },
           projects: core.projects.list(),
           harnesses: core.harnesses.list(),
           capabilities: core.harnesses.listCapabilities(),
@@ -353,6 +390,34 @@ export async function startServer(
           schedules: core.scheduler.list(),
           cursor: core.events.bounds().latest,
         }, requestId);
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/channels/feishu/status') {
+        sendJson(res, 200, { feishu: feishu ? feishu.getStatus() : { configured: false } }, requestId);
+        return;
+      }
+      if (method === 'GET' && path === '/api/v1/channels/feishu/chats') {
+        if (!feishu) throw new CoreError(503, 'Feishu channel is not configured');
+        sendJson(res, 200, { chats: await feishu.listChats() }, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/channels/feishu/target') {
+        if (!feishu) throw new CoreError(503, 'Feishu channel is not configured');
+        const input = await readJsonBody(req, Schemas.feishuTarget);
+        const target = feishu.setTarget(input);
+        let testMessageId: string | undefined;
+        if (input.testSend) {
+          testMessageId = (await feishu.sendTestNotification()).messageId;
+        }
+        const flushed = await feishu.flushOutbox();
+        sendJson(res, 200, { target, testMessageId, flushed, feishu: feishu.getStatus() }, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/channels/feishu/flush') {
+        if (!feishu) throw new CoreError(503, 'Feishu channel is not configured');
+        const result = await feishu.flushOutbox();
+        sendJson(res, 200, { result, feishu: feishu.getStatus() }, requestId);
         return;
       }
 

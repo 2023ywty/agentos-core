@@ -224,6 +224,16 @@
             <div class="panel">
               <div class="panel-header">
                 <div>
+                  <h3>飞书审批与通知通道（Outbox → Feishu）</h3>
+                  <p class="muted">基于飞书 WebSocket 长连接与 Outbox 幂等队列推送待审批卡片，支持在手机飞书中直接批准或拒绝。</p>
+                </div>
+                <div id="feishu-panel-actions" class="row"></div>
+              </div>
+              <div id="feishu-status-body" class="panel-body"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <div>
                   <h3>安全拒绝审计日志（security_audit）</h3>
                   <p class="muted">记录所有被拒绝的鉴权、越权路径、围栏冲突与范围校验事件。</p>
                 </div>

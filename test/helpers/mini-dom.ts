@@ -474,7 +474,11 @@ export function installBrowserEnv(origin: string, indexHtmlPath: string, initial
     }
 
     close(): void {
-      this.ws.close();
+      this.listeners.clear();
+      this.onclose = null;
+      this.ws.removeAllListeners();
+      this.ws.on('error', () => {});
+      this.ws.terminate();
     }
   }
 
