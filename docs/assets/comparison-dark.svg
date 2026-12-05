@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 574" width="820" height="574" role="img" aria-label="agentos-core 与 agentos-2.0 客观现状对比矩阵">
+  <title>agentos-core (7eceeb9) vs agentos-2.0 (84c869d) 客观现状对比</title>
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Container -->
+  <rect x="1" y="1" width="818" height="572" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1" />
+
+  <!-- Header -->
+  <text x="40" y="52" font-size="13" font-weight="500" fill="#8b949e">能力与现状维度</text>
+
+  <text x="530" y="41" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">agentos-core</text>
+  <text x="530" y="61" font-size="12" text-anchor="middle" fill="#8b949e" class="mono">7eceeb9</text>
+
+  <text x="702" y="41" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">agentos-2.0</text>
+  <text x="702" y="61" font-size="12" text-anchor="middle" fill="#8b949e" class="mono">84c869d</text>
+
+  <line x1="36" y1="80" x2="784" y2="80" stroke="#30363d" stroke-width="1" />
+
+  <!-- Rows -->
+  <g>
+    <text x="40" y="103" font-size="14" fill="#e6edf3">适配系统（已实测）</text>
+    <rect x="482" y="86" width="96" height="24" rx="12" fill="#12233d" stroke="#1f4273" stroke-width="1" />
+    <circle cx="498" cy="98" r="4.5" fill="none" stroke="#58a6ff" stroke-width="1.8" /><circle cx="498" cy="98" r="1.9" fill="#58a6ff" />
+    <text x="510" y="102" font-size="12" font-weight="500" fill="#79c0ff">Windows</text>
+    <rect x="636" y="86" width="132" height="24" rx="12" fill="#0f2a1d" stroke="#1c5437" stroke-width="1" />
+    <circle cx="651" cy="98" r="4.5" fill="none" stroke="#3fb950" stroke-width="1.8" /><circle cx="651" cy="98" r="1.9" fill="#3fb950" />
+    <text x="663" y="102" font-size="12" font-weight="500" fill="#56d364">macOS / Linux</text>
+    <line x1="36" y1="116" x2="784" y2="116" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="139" font-size="14" fill="#e6edf3">真工具 Harness + 能力实测闸</text>
+    <circle cx="530" cy="134" r="5.5" fill="#58a6ff" />
+    <circle cx="702" cy="134" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" /><circle cx="702" cy="134" r="2.4" fill="#3fb950" />
+    <line x1="36" y1="152" x2="784" y2="152" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="175" font-size="14" fill="#e6edf3">Git 账本 / 时间旅行 / Fork-Run</text>
+    <circle cx="530" cy="170" r="5.5" fill="#58a6ff" />
+    <circle cx="702" cy="170" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" />
+    <line x1="36" y1="188" x2="784" y2="188" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="211" font-size="14" fill="#e6edf3">Eval Bench 宿主实证评估</text>
+    <circle cx="530" cy="206" r="5.5" fill="#58a6ff" />
+    <circle cx="702" cy="206" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" />
+    <line x1="36" y1="224" x2="784" y2="224" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="247" font-size="14" fill="#e6edf3">Worktree 隔离与自动 GC</text>
+    <circle cx="530" cy="242" r="5.5" fill="#58a6ff" />
+    <circle cx="702" cy="242" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" /><circle cx="702" cy="242" r="2.4" fill="#3fb950" />
+    <line x1="36" y1="260" x2="784" y2="260" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="283" font-size="14" fill="#e6edf3">本机常驻 / 托盘 / CLI 自动代理</text>
+    <circle cx="530" cy="278" r="5.5" fill="#58a6ff" />
+    <circle cx="702" cy="278" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" />
+    <line x1="36" y1="296" x2="784" y2="296" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="319" font-size="14" fill="#e6edf3">飞书交互审批闭环</text>
+    <circle cx="530" cy="314" r="5.5" fill="#58a6ff" />
+    <circle cx="702" cy="314" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" /><circle cx="702" cy="314" r="2.4" fill="#3fb950" />
+    <line x1="36" y1="332" x2="784" y2="332" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="355" font-size="14" fill="#e6edf3">多角色协作流（规划 / 审查）</text>
+    <circle cx="530" cy="350" r="5.5" fill="none" stroke="#58a6ff" stroke-width="1.8" />
+    <circle cx="702" cy="350" r="5.5" fill="#3fb950" />
+    <line x1="36" y1="368" x2="784" y2="368" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="391" font-size="14" fill="#e6edf3">多飞书 Bot 实例 / 群话题绑定</text>
+    <circle cx="530" cy="386" r="5.5" fill="none" stroke="#58a6ff" stroke-width="1.8" />
+    <circle cx="702" cy="386" r="5.5" fill="#3fb950" />
+    <line x1="36" y1="404" x2="784" y2="404" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="427" font-size="14" fill="#e6edf3">SQLite 快照备份与隔离恢复</text>
+    <circle cx="530" cy="422" r="5.5" fill="none" stroke="#58a6ff" stroke-width="1.8" />
+    <circle cx="702" cy="422" r="5.5" fill="#3fb950" />
+    <line x1="36" y1="440" x2="784" y2="440" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="463" font-size="14" fill="#e6edf3">强容器沙箱 / 无绕过写隔离</text>
+    <circle cx="530" cy="458" r="5.5" fill="none" stroke="#58a6ff" stroke-width="1.8" /><circle cx="530" cy="458" r="2.4" fill="#58a6ff" />
+    <circle cx="702" cy="458" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" /><circle cx="702" cy="458" r="2.4" fill="#3fb950" />
+    <line x1="36" y1="476" x2="784" y2="476" stroke="#21262d" stroke-width="1" />
+  </g>
+  <g>
+    <text x="40" y="499" font-size="14" fill="#e6edf3">工程结构与自动化测试</text>
+    <circle cx="530" cy="494" r="5.5" fill="none" stroke="#58a6ff" stroke-width="1.8" /><circle cx="530" cy="494" r="2.4" fill="#58a6ff" />
+    <circle cx="702" cy="494" r="5.5" fill="none" stroke="#3fb950" stroke-width="1.8" /><circle cx="702" cy="494" r="2.4" fill="#3fb950" />
+    
+  </g>
+
+  <!-- Legend Footer -->
+  <line x1="36" y1="512" x2="784" y2="512" stroke="#30363d" stroke-width="1" />
+  <g>
+    <circle cx="46" cy="546" r="4.8" fill="#8b949e" />
+    <text x="58" y="550" font-size="12" fill="#8b949e">完整可用</text>
+
+    <circle cx="142" cy="546" r="4.8" fill="none" stroke="#8b949e" stroke-width="1.8" /><circle cx="142" cy="546" r="2.1" fill="#8b949e" />
+    <text x="154" y="550" font-size="12" fill="#8b949e">部分 / 有明显短板</text>
+
+    <circle cx="288" cy="546" r="4.8" fill="none" stroke="#8b949e" stroke-width="1.8" />
+    <text x="300" y="550" font-size="12" fill="#8b949e">缺失</text>
+
+    <text x="784" y="550" font-size="12" text-anchor="end" fill="#8b949e">客观现状对比 · 详见下方双向代码实据</text>
+  </g>
+</svg>
