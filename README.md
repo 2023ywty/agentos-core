@@ -3,6 +3,7 @@
 面向 **Agent 与 Harness 的编辑、治理、调度与评估** 的本地优先（Local-First）控制平面（v0.1）。
 
 > **文档导航**：[**docs/README.md**](docs/README.md)
+> - **与参考仓库 `agent-os 2.0` 的客观对比（12 维度双向实据）**：[**跳转 ↓**](#与-agent-os-20-客观现状对比)
 > - **完整中文使用说明**（零基础安装、国产工具链、Windows 常驻/托盘、Web Workbench、Eval Bench、飞书长连接与 FAQ）：[**docs/USER_GUIDE.md**](docs/USER_GUIDE.md)
 > - **架构与数据契约定稿（RFC v2.0）**：[**docs/design/07-architecture-contract-final.md**](docs/design/07-architecture-contract-final.md)（含两轮架构碰撞全记录：[**docs/design/**](docs/design/README.md)）
 > - **真实环境实测剧本与问题修复追踪**：[**docs/field-tests/**](docs/field-tests/README.md)
@@ -24,33 +25,65 @@
 
 ## 与 `agent-os 2.0` 客观现状对比
 
-`agentos-core` 侧重 **Windows 单机工程执行、多 Harness 能力实测与量化评估**；参考仓库 `agent-os 2.0` 侧重 **POSIX 多飞书 Bot 群聊协同、规划/审查角色流水线与快照备份恢复**。下图与对照表按源码实测现状如实列出双方的优势、缺失与短板：
+> [!NOTE]
+> **两条线已不是同一产品的两个版本。** `agentos-core` 是能在本机跑起来的执行控制面；`agent-os 2.0` 是 POSIX 之上的多 Bot 协作工作系统。下列 12 项按源码实测现状双向列出，**未实测的能力一律标注「未验证」，不写「已支持」**。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/comparison-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/comparison-light.svg">
-  <img alt="agentos-core 与 agentos-2.0 客观现状对比矩阵" src="docs/assets/comparison-light.svg" width="820">
-</picture>
+<div align="center">
 
-<details>
-<summary>展开查看 12 项维度双向代码实据</summary>
+<h3>12 项维度 · 6 : 3 : 3</h3>
 
-| 维度 | `agentos-core` (`7eceeb9`) | `agentos-2.0` (`84c869d`) |
-| --- | --- | --- |
-| **适配系统（已实测）** | ◉ **Windows**：Windows 11 实测全通；虽留 POSIX 分支，但未在 Linux/macOS 实跑且测试/模板含少量 win32 残留 | ◉ **macOS / Linux**：POSIX 可用；硬编码 POSIX 权限位（`0o077`）与负 PID 强杀，Windows 无法直接运行 |
+<p>
+  <img alt="agentos-core 领先 6 项" src="https://img.shields.io/badge/agentos--core_%E9%A2%86%E5%85%88-6_%E9%A1%B9-1f6feb?style=flat-square">
+  <img alt="各有取舍 3 项" src="https://img.shields.io/badge/%E5%90%84%E6%9C%89%E5%8F%96%E8%88%8D-3_%E9%A1%B9-d97706?style=flat-square">
+  <img alt="agent-os 2.0 领先 3 项" src="https://img.shields.io/badge/agent--os_2.0_%E9%A2%86%E5%85%88-3_%E9%A1%B9-8250df?style=flat-square">
+</p>
+
+<p><strong>执行与可验证归 core，协作与可恢复归 2.0。</strong></p>
+
+</div>
+
+| 结论分组 | 项数 | 覆盖维度 |
+| :--- | :---: | :--- |
+| **`agentos-core` 明确领先** | **6** | 真工具 Harness 与能力闸 · Git 账本与 Fork-Run · Eval Bench · Worktree 与自动 GC · 常驻与 CLI 代理 · 飞书卡片审批 |
+| **各有取舍** | **3** | 适配系统（Windows ↔ POSIX）· 强容器沙箱（双方均无）· 工程结构（模块化 ↔ 克制） |
+| **`agent-os 2.0` 明确领先** | **3** | 多角色协作流 · 多飞书 Bot 与话题绑定 · SQLite 快照备份恢复 |
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/comparison-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/comparison-light.svg">
+    <img alt="agentos-core 与 agentos-2.0 客观现状对比矩阵" src="docs/assets/comparison-light.svg" width="880">
+  </picture>
+  <br>
+  <sub><b>图 1</b>　● 完整可用　◉ 部分可用 / 明显短板　○ 缺失　　|　　左列蓝点 = agentos-core　　右列绿点 = agent-os 2.0</sub>
+</p>
+
+### `agentos-core` 领先（6 项）
+
+| 维度 | `agentos-core`（`7eceeb9`） | `agent-os 2.0`（`84c869d`） |
+| :--- | :--- | :--- |
 | **真工具 Harness + 能力实测闸** | ● ACP + Proposal 双协议，支持完整工具链、在线能力探针入表与 fail-closed 能力闸门 | ◉ 硬编码 Claude/Codex 且禁用全部工具，仅做声明文件 JSON 提案（不能搜全仓或跑测试） |
 | **Git 账本 / 时间旅行 / Fork-Run** | ● `approval_base`/`run_base` 拆分、带父侧链 checkpoint、分叉探索与多模型平行对比 | ○ 仅单次快照，无侧链检查点、时间旅行分叉或平行对比实验组 |
 | **Eval Bench 宿主实证评估** | ● 统一 `base_sha` 多版本并发回放、真跑构建/单测、跨口径 Token 自动屏蔽为 `—` | ○ 无回归评估集与宿主自动打分体系 |
 | **Worktree 隔离与自动 GC** | ● `git worktree` 轻量隔离、磁盘水位告警（`512 MiB`）与保留策略自动 GC（清目录不丢 Diff） | ◉ 全量 `git clone --no-local` 拷贝对象库，无 worktree 与磁盘水位自动回收 |
 | **本机常驻 / 托盘 / CLI 自动代理** | ● 无窗口 Windows Daemon、`.NET` 托盘、开机自启与三态 CLI 自动代理（零 SQLite 锁冲突） | ○ 仅前台 `start:v2` 进程，无常驻守护、系统托盘或 CLI 代理 |
 | **飞书交互审批闭环** | ● 零依赖 `pbbp2` 长连接 + Card 2.0 一键批准/拒绝/验收 + 私聊指令 | ◉ 支持群话题文本审批，但卡片回调仅做「刷新状态」按钮，无一键审批卡片交互 |
-| **多角色协作流（规划 / 审查）** | ○ 目前仅单任务与平行实验组，尚未实现产品拆解或跨角色自动审查流 | ● 已完整实现 `m3_plan_jobs` + `m3_reviews`（产品方案确认 → 开发 → 只读审查流水线） |
-| **多飞书 Bot 实例 / 群话题绑定** | ○ 当前为单飞书应用个人控制面，不支持多实例热更新与群话题线程绑定 | ● 支持最多 12 个版本化飞书实例热更新及群聊/话题线程与任务持久绑定 |
-| **SQLite 快照备份与隔离恢复** | ○ 尚无内置一键快照备份、校验与恢复命令（亦无 v1 历史迁移负担） | ● 内置校验备份、只读检查恢复模式、`--activate-restored` 激活与 v1 历史迁移（仅 POSIX） |
+
+### 各有取舍（3 项）
+
+| 维度 | `agentos-core`（`7eceeb9`） | `agent-os 2.0`（`84c869d`） |
+| :--- | :--- | :--- |
+| **适配系统（已实测）** | ◉ **Windows**：Windows 11 实测全通；虽留 POSIX 分支，但未在 Linux/macOS 实跑且测试/模板含少量 win32 残留 | ◉ **macOS / Linux**：POSIX 可用；硬编码 POSIX 权限位（`0o077`）与负 PID 强杀，Windows 无法直接运行 |
 | **强容器沙箱 / 无绕过写隔离** | ◉ `Proposal`/`codebuddy` 受客户端围栏保护，但 `dsh` 绕过 `fs/*` 直接写盘，Eval 命令直跑宿主机（无容器） | ◉ 靠一刀切禁工具实现写前字节硬保证，但代价是彻底失去工具能力，且同样无容器沙箱 |
 | **工程结构与自动化测试** | ◉ 前端拆 17 个 ES 模块 + 5,811 行后端测试，但 core 仍有 4 个 850–1,090 行大文件且 UI 单测偏薄 | ◉ 总代码更克制（16k 行）且核心状态机/通道有测（2,385 行），但 `app.js` 达 1,632 行且混居 v1 遗留 |
 
-</details>
+### `agent-os 2.0` 领先（3 项）
+
+| 维度 | `agentos-core`（`7eceeb9`） | `agent-os 2.0`（`84c869d`） |
+| :--- | :--- | :--- |
+| **多角色协作流（规划 / 审查）** | ○ 目前仅单任务与平行实验组，尚未实现产品拆解或跨角色自动审查流 | ● 已完整实现 `m3_plan_jobs` + `m3_reviews`（产品方案确认 → 开发 → 只读审查流水线） |
+| **多飞书 Bot 实例 / 群话题绑定** | ○ 当前为单飞书应用个人控制面，不支持多实例热更新与群话题线程绑定 | ● 支持最多 12 个版本化飞书实例热更新及群聊/话题线程与任务持久绑定 |
+| **SQLite 快照备份与隔离恢复** | ○ 尚无内置一键快照备份、校验与恢复命令（亦无 v1 历史迁移负担） | ● 内置校验备份、只读检查恢复模式、`--activate-restored` 激活与 v1 历史迁移（仅 POSIX） |
 
 ---
 
