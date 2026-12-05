@@ -17,11 +17,11 @@ describe('Schema v1 invariants & canonical digest', () => {
   it('enforces STRICT tables, partial unique indexes, lock CHECKs, composite experiment FK, and fail-closed capabilities', () => {
     const storage = openMemoryStorage();
     try {
-      assert.equal(assertStorageSchema(storage.db), 4);
+      assert.equal(assertStorageSchema(storage.db), 5);
       const countRow = storage.db
         .prepare("SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .get() as { cnt: number };
-      assert.equal(Number(countRow.cnt), 28);
+      assert.equal(Number(countRow.cnt), 29);
 
       const projects = new ProjectRegistry(storage);
       const harnesses = new HarnessRegistry(storage);

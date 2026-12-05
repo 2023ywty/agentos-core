@@ -332,7 +332,20 @@ export class FeishuChannelService {
     }
 
     if (row.type === 'task.review_required' && task && run) {
+      if (payload.isEvalReplay === true) {
+        return null; // Suppress routine Eval Bench replay completions from pushing IM noise
+      }
+      if (payload.notifySuppressed === true) {
+        console.info(`[feishu] outbox suppressed green task=${task.id.slice(0, 8)} run=${run.id.slice(0, 8)}`);
+        return null;
+      }
       const ignored = Array.isArray(payload.ignoredTouched) ? payload.ignoredTouched.map(String) : [];
+      const truthVerdict = payload.truthVerdict === 'green' || payload.truthVerdict === 'amber' || payload.truthVerdict === 'red'
+        ? payload.truthVerdict
+        : null;
+      const passedChecks = typeof payload.passedChecks === 'number' ? payload.passedChecks : null;
+      const totalChecks = typeof payload.totalChecks === 'number' ? payload.totalChecks : null;
+      const truthReasons = Array.isArray(payload.reasons) ? payload.reasons.map(String) : [];
       return buildReviewRequiredCard({
         projectName,
         taskId: task.id,
@@ -344,6 +357,10 @@ export class FeishuChannelService {
         writeEnforcement: run.write_enforcement,
         ignoredTouched: ignored,
         summary: run.summary,
+        truthVerdict,
+        passedChecks,
+        totalChecks,
+        truthReasons,
       });
     }
 
@@ -362,6 +379,9 @@ export class FeishuChannelService {
     }
 
     if (row.type === 'task.completed' || row.type === 'experiment.decided') {
+      if (row.type === 'task.completed' && (payload.suppressNotify === true || payload.isEvalReplay === true)) {
+        return null;
+      }
       return buildNotificationCard({
         template: 'green',
         title: row.type === 'experiment.decided' ? '🏆 Fork-Run 实验已决出胜出者' : '✅ 任务交付已验收',
@@ -616,17 +636,55 @@ export class FeishuChannelService {
       const binding = this.setTarget({ receiveId, receiveIdType, ownerOpenId: openId });
       await this.client.replyText(
         message.message_id,
-        `✅ 已绑定 AgentOS Core 通知与审批通道！\n接收目标：${binding.receiveIdType}:${binding.receiveId}\n授权审批人：${binding.ownerOpenId}\n可用命令：/status、/todos、/approve <ID前缀>、/reject <ID前缀>`,
+        `✅ 已绑定 AgentOS Core 通知与审批通道！\n接收目标：${binding.receiveIdType}:${binding.receiveId}\n授权审批人：${binding.ownerOpenId}\n可用命令：/status、/todos、/digest、/approve <ID前缀>、/reject <ID前缀>`,
       ).catch(() => {});
       await this.flushOutbox();
       return;
     }
 
     if (!this.isOperatorAuthorized(openId, false)) {
-      if (lower.startsWith('/approve') || lower.startsWith('/reject') || lower === '/todos' || lower === '/status') {
+      if (
+        lower.startsWith('/approve')
+        || lower.startsWith('/reject')
+        || lower === '/todos'
+        || lower === '/status'
+        || lower === '/digest'
+        || text === '简报'
+      ) {
         this.core.audit.denied(source, 'feishu:command', 'auth_required');
         await this.client.replyText(message.message_id, '无权限执行此控制面指令（请先由所有者发送 /bind）。').catch(() => {});
       }
+      return;
+    }
+
+    if (lower === '/digest' || text === '简报') {
+      const d = this.core.buildAttentionDigest();
+      const lines: string[] = [
+        '📋 AgentOS Core 注意力简报',
+        `- 待审批：${d.counts.pendingApprovals}`,
+        `- 🔴 红灯异常待处理：${d.counts.redReview}`,
+        `- 🟡 黄灯待复核：${d.counts.amberReview}`,
+        `- 🟢 绿灯静默池（可批量验收）：${d.counts.greenPool}`,
+        `- ❌ 失败 / ⏸️ 中断：${d.counts.failedTasks} / ${d.counts.interruptedTasks}`,
+        `- 🔇 累计静默拦截绿灯推送：${d.counts.suppressedNotifications}`,
+      ];
+      if (d.redItems.length > 0) {
+        lines.push('', '🔴 红灯异常：');
+        for (const item of d.redItems.slice(0, 5)) {
+          const score = item.totalChecks ? ` (${item.passedChecks ?? 0}/${item.totalChecks})` : '';
+          lines.push(`  • [${item.projectName}] ${item.title}${score}${item.reasons.length ? ` · ${item.reasons.slice(0, 2).join(', ')}` : ''}`);
+        }
+      }
+      if (d.amberItems.length > 0) {
+        lines.push('', '🟡 待复核：');
+        for (const item of d.amberItems.slice(0, 5)) {
+          lines.push(`  • [${item.projectName}] ${item.title}${item.reasons.length ? ` · ${item.reasons.slice(0, 2).join(', ')}` : ''}`);
+        }
+      }
+      if (d.greenItems.length > 0) {
+        lines.push('', `🟢 绿灯池共 ${d.counts.greenPool} 项，可在 Web 工作台点击「批量验收」或运行 agentos task accept-green。`);
+      }
+      await this.client.replyText(message.message_id, lines.join('\n')).catch(() => {});
       return;
     }
 

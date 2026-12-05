@@ -36,6 +36,7 @@ export class DeliveryService {
     runId: string,
     decidedBy: string,
     feedbackTag?: string,
+    options: { suppressNotify?: boolean } = {},
   ): { taskId: string; runId: string; experimentGroupId: string | null } {
     const { storage, events, now, approvalTtlMs, getTask, getRun } = this.deps;
     return storage.transaction(() => {
@@ -84,7 +85,11 @@ export class DeliveryService {
         projectId: task.project_id,
         taskId: task.id,
         runId: run.id,
-        payload: { decidedBy, feedbackTag: feedbackTag ?? null },
+        payload: {
+          decidedBy,
+          feedbackTag: feedbackTag ?? null,
+          ...(options.suppressNotify ? { suppressNotify: true } : {}),
+        },
       });
 
       return { taskId: task.id, runId: run.id, experimentGroupId: run.experiment_group_id };

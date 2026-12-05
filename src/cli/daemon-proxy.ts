@@ -45,6 +45,7 @@ export interface CliParsedValues {
   'interval-minutes'?: string;
   'orphan-cooldown'?: string;
   'warn-disk-mb'?: string;
+  version?: string;
 }
 
 export function parseWorktreeConfigPatch(values: CliParsedValues): Partial<WorktreeGcConfig> {
@@ -398,6 +399,98 @@ export async function dispatchViaDaemon(
       const res = await client.postJson<{ config: unknown }>('/api/v1/system/worktrees/config', patch);
       console.log(JSON.stringify({ via: 'daemon', config: res.config }, null, 2));
     }
+    return true;
+  }
+
+  if (cmd === 'project' && sub === 'truth-get') {
+    const projectId = positionals[2];
+    if (!projectId) throw new Error('Usage: project truth-get <projectId>');
+    const res = await client.getJson<Record<string, unknown>>(`/api/v1/projects/${encodeURIComponent(projectId)}/truth-profile`);
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'project' && sub === 'truth-set') {
+    const projectId = positionals[2];
+    if (!projectId || !values.version || !values.file) {
+      throw new Error('Usage: project truth-set <projectId> --version <v> --file <profile.json|->');
+    }
+    const raw = values.file === '-' ? readFileSync(0, 'utf8') : readFileSync(values.file, 'utf8');
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>;
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/truth-profile`,
+      { ...parsed, version: Number(values.version) },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'run' && sub === 'verify') {
+    const runId = positionals[2];
+    if (!runId) throw new Error('Usage: run verify <runId>');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/verify`,
+      {},
+      { timeoutMs: 12 * 60_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'digest') {
+    const qs = values.project ? `?projectId=${encodeURIComponent(values.project)}` : '';
+    const res = await client.getJson<{ digest: unknown }>(`/api/v1/digest${qs}`);
+    console.log(JSON.stringify({ via: 'daemon', ...((res.digest ?? {}) as object) }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'task' && sub === 'accept-green') {
+    const res = await client.postJson<Record<string, unknown>>('/api/v1/tasks/batch-accept-green', {
+      ...(values.project ? { projectId: values.project } : {}),
+      decidedBy: 'cli-owner',
+      ...(values.feedback ? { feedbackTag: values.feedback } : {}),
+    });
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'backup' && (sub === 'list' || !sub)) {
+    const res = await client.getJson<Record<string, unknown>>('/api/v1/system/backups');
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'backup' && sub === 'create') {
+    const res = await client.postJson<{ manifest: unknown; path: string }>(
+      '/api/v1/system/backups',
+      {},
+      { timeoutMs: 120_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', manifest: res.manifest, path: res.path }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'backup' && sub === 'verify') {
+    const id = positionals[2];
+    if (!id) throw new Error('Usage: backup verify <snapshotId>');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/system/backups/${encodeURIComponent(id)}/verify`,
+      {},
+      { timeoutMs: 120_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'backup' && sub === 'restore') {
+    const id = positionals[2];
+    if (!id) throw new Error('Usage: backup restore <snapshotId> [--out <dir>]');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/system/backups/${encodeURIComponent(id)}/restore`,
+      values.out ? { targetDir: resolve(values.out) } : {},
+      { timeoutMs: 120_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
     return true;
   }
 

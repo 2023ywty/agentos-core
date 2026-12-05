@@ -64,6 +64,7 @@ export interface ProjectRow {
   workspace_root: string;
   status: 'active' | 'archived';
   version: number;
+  truth_profile_json?: string;
   created_at: number;
   updated_at: number;
 }
@@ -355,6 +356,105 @@ export interface EvalBatchItemRow {
   grade_json: string | null;
   graded_at: number | null;
   grading_claimed_at: number | null;
+}
+
+export type TruthVerdictLevel = 'green' | 'amber' | 'red';
+export type ProjectNotifyMode = 'exception_only' | 'all';
+
+export interface ProjectTruthProfile {
+  checks: EvalCheckSpec[];
+  sensitivePaths: string[];
+  notifyMode: ProjectNotifyMode;
+  allowBypassGreen: boolean;
+}
+
+export interface EvalCheckResult {
+  kind: EvalCheckSpec['kind'];
+  passed: boolean;
+  detail: string;
+  evidenceSource: 'client-executed';
+}
+
+export interface RunTruthVerdictRow {
+  run_id: string;
+  task_id: string;
+  project_id: string;
+  tree_sha: string;
+  verdict: TruthVerdictLevel;
+  passed_checks: number;
+  total_checks: number;
+  reasons_json: string;
+  results_json: string;
+  duration_ms: number;
+  notify_suppressed: number;
+  evaluated_at: number;
+}
+
+export interface RunTruthVerdictSummary {
+  runId: string;
+  taskId: string;
+  projectId: string;
+  treeSha: string;
+  verdict: TruthVerdictLevel;
+  passedChecks: number;
+  totalChecks: number;
+  reasons: string[];
+  results: EvalCheckResult[];
+  durationMs: number;
+  notifySuppressed: boolean;
+  evaluatedAt: number;
+}
+
+export interface AttentionDigestItem {
+  taskId: string;
+  runId: string | null;
+  projectId: string;
+  projectName: string;
+  title: string;
+  state: TaskState;
+  verdict: TruthVerdictLevel | null;
+  passedChecks: number | null;
+  totalChecks: number | null;
+  reasons: string[];
+  createdAt: number;
+}
+
+export interface AttentionDigest {
+  generatedAt: number;
+  projectId: string | null;
+  counts: {
+    pendingApprovals: number;
+    redReview: number;
+    amberReview: number;
+    greenPool: number;
+    failedTasks: number;
+    interruptedTasks: number;
+    suppressedNotifications: number;
+  };
+  pendingApprovals: Array<{
+    approvalId: string;
+    taskId: string;
+    taskTitle: string;
+    projectName: string;
+    kind: ApprovalKind;
+    effectClass: EffectClass;
+    expiresAt: number;
+  }>;
+  redItems: AttentionDigestItem[];
+  amberItems: AttentionDigestItem[];
+  greenItems: AttentionDigestItem[];
+  recentIssues: AttentionDigestItem[];
+}
+
+export interface BackupManifest {
+  formatVersion: 1;
+  id: string;
+  createdAt: number;
+  schemaVersion: number;
+  applicationId: number;
+  dbFilename: string;
+  sizeBytes: number;
+  sha256: string;
 }
 
 export function currentEnvPlatform(): EnvPlatform {

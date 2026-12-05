@@ -52,15 +52,21 @@ function printHelp(): void {
     '  feishu status [--env-file .env] [--data-dir <dir>]',
     '  feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test] [--env-file .env] [--data-dir <dir>]',
     '  project add <absPath> [--allow <root> ...] [--name <name>] [--data-dir <dir>]',
+    '  project truth-get <projectId> [--data-dir <dir>]',
+    '  project truth-set <projectId> --version <v> --file <profile.json|-> [--data-dir <dir>]',
     '  harness add --id <id> --kind <acp|proposal|fake> --name <name> --bin <binOrUrl> [--args a,b] [--env-refs KEY]',
     '  harness probe <harnessId> [--timeout <ms>] [--data-dir <dir>] [--env-file .env]',
     '  agent add --project <id> --name <name> --harness <id> [--instructions <text>]',
     '  task submit --project <id> --title <t> --desc <d> [--harness <id>] [--agent <id>] [--paths a,b] [--acceptance-kind byte-review|evidence-review]',
+    '  task accept-green [--project <id>] [--feedback <tag>] [--data-dir <dir>]',
+    '  digest [--project <id>] [--data-dir <dir>]',
     '  approval list [--data-dir <dir>]',
     '  approval decide <id> <digest> <approve|reject> [--feedback <tag>]',
     '  run diff <runId> [--data-dir <dir>]',
     '  run patch <runId> [--out <file>] [--data-dir <dir>]',
     '  run apply-branch <runId> [--branch <name>] [--auto-accept] [--data-dir <dir>]',
+    '  run verify <runId> [--data-dir <dir>]',
+    '  backup [list|create|verify <id>|restore <id> [--out <dir>]] [--data-dir <dir>]',
     '  eval suite-create --project <id> --name <name> --file <cases.json> [--data-dir <dir>]',
     '  eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--data-dir <dir>]',
     '  eval report <batchId> [--data-dir <dir>]',
@@ -133,6 +139,7 @@ async function main(): Promise<void> {
       'interval-minutes': { type: 'string' },
       'orphan-cooldown': { type: 'string' },
       'warn-disk-mb': { type: 'string' },
+      version: { type: 'string' },
     },
   });
 
@@ -715,6 +722,71 @@ async function main(): Promise<void> {
         ? core.worktrees.updateConfig(patch)
         : core.worktrees.getConfig();
       console.log(JSON.stringify({ config }, null, 2));
+      return;
+    }
+
+    if (cmd === 'project' && sub === 'truth-get') {
+      const projectId = positionals[2];
+      if (!projectId) throw new Error('Usage: project truth-get <projectId>');
+      console.log(JSON.stringify(core.getProjectTruthProfile(projectId), null, 2));
+      return;
+    }
+
+    if (cmd === 'project' && sub === 'truth-set') {
+      const projectId = positionals[2];
+      if (!projectId || !values.version || !values.file) {
+        throw new Error('Usage: project truth-set <projectId> --version <v> --file <profile.json|->');
+      }
+      const raw = values.file === '-' ? readFileSync(0, 'utf8') : readFileSync(values.file, 'utf8');
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>;
+      console.log(JSON.stringify(core.updateProjectTruthProfile(projectId, Number(values.version), parsed), null, 2));
+      return;
+    }
+
+    if (cmd === 'run' && sub === 'verify') {
+      const runId = positionals[2];
+      if (!runId) throw new Error('Usage: run verify <runId>');
+      console.log(JSON.stringify({ verdict: await core.verifyRunTruth(runId) }, null, 2));
+      return;
+    }
+
+    if (cmd === 'digest') {
+      console.log(JSON.stringify(core.buildAttentionDigest(values.project), null, 2));
+      return;
+    }
+
+    if (cmd === 'task' && sub === 'accept-green') {
+      console.log(JSON.stringify(core.batchAcceptGreen({
+        projectId: values.project,
+        decidedBy: 'cli-owner',
+        feedbackTag: values.feedback,
+      }), null, 2));
+      return;
+    }
+
+    if (cmd === 'backup' && (sub === 'list' || !sub)) {
+      console.log(JSON.stringify(core.backups.list(), null, 2));
+      return;
+    }
+
+    if (cmd === 'backup' && sub === 'create') {
+      console.log(JSON.stringify(core.backups.create(core.storage.db), null, 2));
+      return;
+    }
+
+    if (cmd === 'backup' && sub === 'verify') {
+      const id = positionals[2];
+      if (!id) throw new Error('Usage: backup verify <snapshotId>');
+      const res = core.backups.verify(id);
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'backup' && sub === 'restore') {
+      const id = positionals[2];
+      if (!id) throw new Error('Usage: backup restore <snapshotId> [--out <dir>]');
+      console.log(JSON.stringify(core.backups.restore(id, values.out), null, 2));
       return;
     }
 

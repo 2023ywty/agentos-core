@@ -17,6 +17,15 @@ export function renderProjectsView() {
   } else {
     const grid = el('div', { class: 'card-grid' });
     for (const p of ov.projects) {
+      let profileSummary = '未配真值 · 仅异常推送';
+      try {
+        const parsed = p.truth_profile_json ? JSON.parse(p.truth_profile_json) : {};
+        const checkCount = Array.isArray(parsed.checks) ? parsed.checks.length : 0;
+        const modeText = parsed.notifyMode === 'all' ? '全量推送' : '仅异常推送';
+        profileSummary = checkCount > 0 ? `真值 ${checkCount} 项 · ${modeText}` : `未配真值 · ${modeText}`;
+      } catch {
+        // Ignore malformed profile string
+      }
       grid.appendChild(el('div', { class: 'entity-card' }, [
         el('div', { class: 'row-between' }, [
           el('div', { class: 'row' }, [
@@ -27,13 +36,21 @@ export function renderProjectsView() {
         ]),
         el('div', { class: 'text-sm mono muted', text: p.workspace_root }),
         el('div', { class: 'row-between' }, [
-          el('span', { class: 'text-sm muted mono', text: p.slug }),
-          el('button', {
-            type: 'button',
-            class: 'btn btn-secondary btn-sm',
-            text: '重命名',
-            onClick: () => openRenameProjectModal(p),
-          }),
+          el('span', { class: 'badge badge-info', text: profileSummary }),
+          el('div', { class: 'row' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: '真值策略',
+              onClick: () => { void openTruthProfileModal(p); },
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: '重命名',
+              onClick: () => openRenameProjectModal(p),
+            }),
+          ]),
         ]),
       ]));
     }
@@ -267,4 +284,86 @@ export function openNewScheduleModal() {
   ]);
 
   openModal('新建定时任务', form);
+}
+
+async function openTruthProfileModal(project) {
+  let latestProject = project;
+  let profile = { checks: [], sensitivePaths: [], notifyMode: 'exception_only', allowBypassGreen: false };
+  try {
+    const res = await api(`/api/v1/projects/${encodeURIComponent(project.id)}/truth-profile`);
+    latestProject = res.project;
+    profile = res.profile;
+  } catch (err) {
+    toast(err.message || '读取项目真值策略失败', 'danger');
+    return;
+  }
+
+  const notifySel = el('select', {}, [
+    el('option', { value: 'exception_only', text: 'exception_only（推荐：绿灯静默入批量池，仅异常推送飞书）' }),
+    el('option', { value: 'all', text: 'all（全量推送每一次交付完成卡片）' }),
+  ]);
+  notifySel.value = profile.notifyMode === 'all' ? 'all' : 'exception_only';
+
+  const allowBypassChk = el('input', { type: 'checkbox' });
+  allowBypassChk.checked = Boolean(profile.allowBypassGreen);
+
+  const sensitiveInput = el('textarea', {
+    rows: '2',
+    placeholder: '每行或逗号分隔敏感路径，如 package.json, src/storage/schema.ts（触碰即降级为黄灯提醒）',
+  });
+  sensitiveInput.value = (profile.sensitivePaths ?? []).join('\n');
+
+  const checksInput = el('textarea', {
+    rows: '8',
+    class: 'mono',
+    placeholder: '[{"kind":"no_ignored_touched","allowPrefixes":["dist/"]},{"kind":"paths_within_scope"}]',
+  });
+  checksInput.value = JSON.stringify(profile.checks ?? [], null, 2);
+
+  const form = el('form', {
+    class: 'stack-md',
+    onSubmit: async (ev) => {
+      ev.preventDefault();
+      let checks;
+      try {
+        checks = JSON.parse(checksInput.value.trim() || '[]');
+        if (!Array.isArray(checks)) throw new Error('checks 必须是 JSON 数组');
+      } catch (err) {
+        toast(`真值检查 JSON 格式错误: ${err.message}`, 'danger');
+        return;
+      }
+      try {
+        await api(`/api/v1/projects/${encodeURIComponent(latestProject.id)}/truth-profile`, {
+          method: 'POST',
+          body: {
+            version: latestProject.version,
+            notifyMode: notifySel.value,
+            allowBypassGreen: allowBypassChk.checked,
+            sensitivePaths: parseLinesOrComma(sensitiveInput.value),
+            checks,
+          },
+        });
+        closeModal();
+        toast('项目真值与通知策略已保存', 'ok');
+        await loadOverview({ quiet: true });
+      } catch (err) {
+        toast(err.message || '保存失败', 'danger');
+      }
+    },
+  }, [
+    el('p', { class: 'muted text-sm', text: `项目：${latestProject.name} (v${latestProject.version})。日常 evidence-review 任务完成后将自动在独立临时检出目录执行以下检查。` }),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '飞书通知分流模式' }), notifySel]),
+    el('label', { class: 'checkbox-row' }, [
+      allowBypassChk,
+      el('span', { text: '允许绕过写围栏的 Harness（如 dsh）在全检通过时进入绿灯静默池（默认关闭 / fail-closed）' }),
+    ]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '敏感路径列表（触碰即降级为 🟡 待复核）' }), sensitiveInput]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '默认真值检查（JSON 数组，与 Eval Bench checks 语法完全一致）' }), checksInput]),
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+      el('button', { type: 'submit', class: 'btn btn-primary', text: '保存策略' }),
+    ]),
+  ]);
+
+  openModal('项目真值与通知策略', form);
 }

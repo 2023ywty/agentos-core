@@ -11,6 +11,7 @@ import {
   type HarnessRevision,
   type MeasuredCapabilities,
   type ProjectRow,
+  type ProjectTruthProfile,
 } from '../domain/types.js';
 import type { StorageDatabase } from './database.js';
 
@@ -35,13 +36,14 @@ export class ProjectRegistry {
         workspace_root: canonicalRoot,
         status: 'active',
         version: 1,
+        truth_profile_json: '{}',
         created_at: ts,
         updated_at: ts,
       };
       this.storage.db.prepare(`
-        INSERT INTO projects (id, slug, name, workspace_root, status, version, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(row.id, row.slug, row.name, row.workspace_root, row.status, row.version, row.created_at, row.updated_at);
+        INSERT INTO projects (id, slug, name, workspace_root, status, version, truth_profile_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(row.id, row.slug, row.name, row.workspace_root, row.status, row.version, row.truth_profile_json ?? '{}', row.created_at, row.updated_at);
       return row;
     });
   }
@@ -79,6 +81,54 @@ export class ProjectRegistry {
         .run(next.name, next.version, next.updated_at, id);
       return next;
     });
+  }
+
+  getTruthProfile(id: string): { project: ProjectRow; profile: ProjectTruthProfile } {
+    const project = this.get(id);
+    return { project, profile: parseProjectTruthProfile(project.truth_profile_json) };
+  }
+
+  updateTruthProfile(
+    id: string,
+    expectedVersion: number,
+    profile: ProjectTruthProfile,
+  ): { project: ProjectRow; profile: ProjectTruthProfile } {
+    return this.storage.transaction(() => {
+      const current = this.get(id);
+      if (current.version !== expectedVersion) {
+        throw new CoreError(409, 'Project version conflict; refresh and retry');
+      }
+      const normalized = parseProjectTruthProfile(JSON.stringify(profile));
+      const serialized = JSON.stringify(normalized);
+      const next: ProjectRow = {
+        ...current,
+        version: current.version + 1,
+        truth_profile_json: serialized,
+        updated_at: this.now(),
+      };
+      this.storage.db
+        .prepare('UPDATE projects SET truth_profile_json = ?, version = ?, updated_at = ? WHERE id = ?')
+        .run(serialized, next.version, next.updated_at, id);
+      return { project: next, profile: normalized };
+    });
+  }
+}
+
+export function parseProjectTruthProfile(raw?: string | null): ProjectTruthProfile {
+  if (!raw) {
+    return { checks: [], sensitivePaths: [], notifyMode: 'exception_only', allowBypassGreen: false };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<ProjectTruthProfile> | null;
+    const checks = Array.isArray(parsed?.checks) ? parsed.checks : [];
+    const sensitivePaths = Array.isArray(parsed?.sensitivePaths)
+      ? parsed.sensitivePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
+      : [];
+    const notifyMode = parsed?.notifyMode === 'all' ? 'all' : 'exception_only';
+    const allowBypassGreen = Boolean(parsed?.allowBypassGreen);
+    return { checks, sensitivePaths, notifyMode, allowBypassGreen };
+  } catch {
+    return { checks: [], sensitivePaths: [], notifyMode: 'exception_only', allowBypassGreen: false };
   }
 }
 

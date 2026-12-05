@@ -13,6 +13,7 @@ export const state = {
   runEvents: [],
   auditEntries: [],
   storageOverview: null,
+  backupsOverview: null,
   selectedSuiteId: null,
   suiteDetail: null,
   selectedBatchId: null,

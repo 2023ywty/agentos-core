@@ -157,6 +157,24 @@ export function gradeBadge(gradeState) {
   return el('span', { class: `badge ${cls} mono`, text: label });
 }
 
+export function truthVerdictBadge(verdict, passed, total, suppressed = false) {
+  if (!verdict) return null;
+  const score = typeof passed === 'number' && typeof total === 'number' && total > 0 ? ` ${passed}/${total}` : '';
+  if (verdict === 'green') {
+    return el('span', {
+      class: 'badge badge-ok mono',
+      text: `🟢 全绿${score}${suppressed ? ' · 静默' : ''}`,
+    });
+  }
+  if (verdict === 'red') {
+    return el('span', { class: 'badge badge-danger mono', text: `🔴 失败${score}` });
+  }
+  return el('span', {
+    class: 'badge badge-warn mono',
+    text: total === 0 ? '🟡 未配真值' : `🟡 待复核${score}`,
+  });
+}
+
 export function inferAcceptance(paths) {
   if (paths.length > 0 && paths.every((p) => {
     const dot = p.lastIndexOf('.');

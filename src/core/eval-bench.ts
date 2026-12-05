@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ControlPlane } from './control-plane.js';
 import { evaluateCapabilityGate, evaluateTokenComparison, inferAcceptanceKind } from './gates.js';
+import { evaluateChecksAgainstSnapshot, validateCheckSpecs } from './truth-grader.js';
 import { CoreError } from '../domain/errors.js';
 import {
   currentEnvPlatform,
@@ -8,6 +9,7 @@ import {
   type EvalBatchItemRow,
   type EvalBatchRow,
   type EvalCaseRow,
+  type EvalCheckResult,
   type EvalCheckSpec,
   type EvalGradeState,
   type EvalSuiteRow,
@@ -16,10 +18,10 @@ import {
   type TokenUsageSource,
   type WriteEnforcementMode,
 } from '../domain/types.js';
-import { buildChildEnv, killProcessTree, spawnSupervised } from '../runtime/process-supervisor.js';
-import { isPathWithinScope, normalizeObservedRepoPath, validateScopedPaths } from '../workspace/scope-guard.js';
+import { validateScopedPaths } from '../workspace/scope-guard.js';
 
-const MAX_COMMAND_TIMEOUT_MS = 600_000; // 10 minutes for real build/test suites
+export type { EvalCheckResult } from '../domain/types.js';
+
 const DEFAULT_GRADING_CLAIM_LEASE_MS = 120_000; // Renewed periodically by heartbeat during grading; stale claims recover in 2 min
 const DEFAULT_GRADING_HEARTBEAT_MS = 15_000;
 
@@ -37,13 +39,6 @@ export interface EvalSuiteCreateInput {
   name: string;
   description?: string;
   cases: EvalCaseInput[];
-}
-
-export interface EvalCheckResult {
-  kind: EvalCheckSpec['kind'];
-  passed: boolean;
-  detail: string;
-  evidenceSource: 'client-executed';
 }
 
 export interface EvalVariantScoreboardRow {
@@ -66,61 +61,6 @@ export interface EvalVariantScoreboardRow {
   bypassCount: number;
   ignoredTouchedCount: number;
   feedbackTags: Record<string, number>;
-}
-
-function matchPattern(text: string, pattern: string, isRegex?: boolean): boolean {
-  if (!isRegex) return text.includes(pattern);
-  try {
-    return new RegExp(pattern, 'm').test(text);
-  } catch {
-    throw new CoreError(422, `Invalid regex pattern in eval check: ${pattern}`);
-  }
-}
-
-async function runIsolatedGraderCommand(
-  cwd: string,
-  command: string,
-  args: string[],
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ exitCode: number; output: string }> {
-  if (signal?.aborted) {
-    return { exitCode: 130, output: '[aborted: grading claim lease lost or batch cancelled]' };
-  }
-  const child = spawnSupervised(command, args, {
-    cwd,
-    env: buildChildEnv([]), // Never leak secrets into grader commands
-  });
-  let out = '';
-  const append = (chunk: Buffer) => {
-    if (out.length < 4000) out += chunk.toString('utf8');
-  };
-  child.stdout?.on('data', append);
-  child.stderr?.on('data', append);
-
-  return new Promise<{ exitCode: number; output: string }>((resolve) => {
-    let settled = false;
-    const onAbort = () => {
-      void killProcessTree(child, 300);
-      finish(130, '\n[aborted: grading claim lease lost or batch cancelled]');
-    };
-    const finish = (exitCode: number, suffix = '') => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      resolve({ exitCode, output: (out + suffix).trim().slice(0, 1000) });
-    };
-    const timer = setTimeout(() => {
-      void killProcessTree(child, 500);
-      finish(124, `\n[timed out after ${timeoutMs}ms]`);
-    }, Math.min(MAX_COMMAND_TIMEOUT_MS, Math.max(1000, timeoutMs)));
-    timer.unref();
-
-    signal?.addEventListener('abort', onAbort, { once: true });
-    child.on('error', (err) => finish(127, `\n${err.message}`));
-    child.on('close', (code) => finish(code ?? 1));
-  });
 }
 
 function median(values: number[]): number | null {
@@ -284,39 +224,7 @@ export class EvalBenchService {
   private insertCaseTx(suiteId: string, ordinal: number, input: EvalCaseInput, ts: number): EvalCaseRow {
     const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
     const scopedPaths = validateScopedPaths(input.paths ?? [], acceptanceKind === 'evidence-review');
-    const normalizedChecks: EvalCheckSpec[] = [];
-    for (const c of input.checks ?? []) {
-      if ((c.kind === 'diff_contains' || c.kind === 'file_contains') && c.isRegex) {
-        try {
-          new RegExp(c.pattern, 'm');
-        } catch {
-          throw new CoreError(422, `Invalid regex pattern in eval check: ${c.pattern}`);
-        }
-        normalizedChecks.push(c);
-      } else if (c.kind === 'paths_within_scope') {
-        const explicit = c.paths ? validateScopedPaths(c.paths, true) : [];
-        if (explicit.length === 0 && scopedPaths.length === 0) {
-          throw new CoreError(
-            422,
-            'paths_within_scope check requires non-empty check.paths or case paths',
-            'file_scope',
-          );
-        }
-        normalizedChecks.push(
-          explicit.length > 0 ? { kind: 'paths_within_scope', paths: explicit } : { kind: 'paths_within_scope' },
-        );
-      } else if (c.kind === 'command') {
-        if (c.linkDirs && c.linkDirs.length > 0 && c.prepare) {
-          throw new CoreError(
-            422,
-            'Eval command check cannot combine linkDirs and prepare: prepare commands could mutate source-repo directories through junctions. Use either linkDirs or prepare, not both.',
-          );
-        }
-        normalizedChecks.push(c);
-      } else {
-        normalizedChecks.push(c);
-      }
-    }
+    const normalizedChecks = validateCheckSpecs(input.checks ?? [], scopedPaths);
     const id = randomUUID();
     this.core.storage.db.prepare(`
       INSERT INTO eval_cases (
@@ -721,146 +629,21 @@ export class EvalBenchService {
         }
 
         const diff = await this.core.getRunDiff(run.id);
-        const changedSet = new Set(diff.changedFiles.map(normalizeObservedRepoPath));
-        const results: EvalCheckResult[] = [];
-
-        for (const check of checks) {
-          if (leaseLost) break;
-          try {
-            if (check.kind === 'file_changed') {
-              const target = normalizeObservedRepoPath(check.path);
-              const passed = changedSet.has(target);
-              results.push({
-                kind: 'file_changed',
-                passed,
-                detail: passed ? `Changed: ${target}` : `Expected changed file missing: ${target}`,
-                evidenceSource: 'client-executed',
-              });
-            } else if (check.kind === 'diff_contains') {
-              const passed = matchPattern(diff.diff, check.pattern, check.isRegex);
-              results.push({
-                kind: 'diff_contains',
-                passed,
-                detail: passed ? `Diff matched ${check.pattern}` : `Diff did not match ${check.pattern}`,
-                evidenceSource: 'client-executed',
-              });
-            } else if (check.kind === 'file_contains') {
-              const target = normalizeObservedRepoPath(check.path);
-              const content = await this.core.ledger.readFileFromTree(project.workspace_root, run.result_tree_sha, target);
-              const passed = content !== null && matchPattern(content, check.pattern, check.isRegex);
-              results.push({
-                kind: 'file_contains',
-                passed,
-                detail: content === null
-                  ? `File missing in snapshot: ${target}`
-                  : passed
-                    ? `${target} matched ${check.pattern}`
-                    : `${target} did not match ${check.pattern}`,
-                evidenceSource: 'client-executed',
-              });
-            } else if (check.kind === 'no_ignored_touched') {
-              const allowPrefixes = (check.allowPrefixes ?? [])
-                .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim())
-                .filter(Boolean);
-              const violations = diff.ignoredTouched.filter((entry) => {
-                const norm = entry.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
-                return !allowPrefixes.some((pref) => {
-                  const base = pref.replace(/\/+$/, '');
-                  return norm === pref || norm === base || norm.startsWith(`${base}/`);
-                });
-              });
-              const passed = violations.length === 0;
-              const exempted = diff.ignoredTouched.length - violations.length;
-              results.push({
-                kind: 'no_ignored_touched',
-                passed,
-                detail: passed
-                  ? (exempted > 0
-                    ? `Zero disallowed .gitignore files touched (${exempted} build/cache path(s) exempted)`
-                    : 'Zero .gitignore files touched')
-                  : `Ignored files touched: ${violations.join(', ')}`,
-                evidenceSource: 'client-executed',
-              });
-            } else if (check.kind === 'paths_within_scope') {
-              const allowed = check.paths && check.paths.length > 0 ? check.paths : casePaths;
-              if (allowed.length === 0) {
-                results.push({
-                  kind: 'paths_within_scope',
-                  passed: false,
-                  detail: 'No scope paths configured for paths_within_scope (fail-closed)',
-                  evidenceSource: 'client-executed',
-                });
-              } else {
-                const drifted = diff.changedFiles.filter((f) => !isPathWithinScope(f, allowed));
-                const passed = drifted.length === 0;
-                results.push({
-                  kind: 'paths_within_scope',
-                  passed,
-                  detail: passed
-                    ? `All ${diff.changedFiles.length} changed file(s) within scope (${allowed.join(', ')})`
-                    : `Out-of-scope file(s): ${drifted.join(', ')} (allowed: ${allowed.join(', ')})`,
-                  evidenceSource: 'client-executed',
-                });
-              }
-            } else if (check.kind === 'command') {
-              if (check.linkDirs && check.linkDirs.length > 0 && check.prepare) {
-                results.push({
-                  kind: 'command',
-                  passed: false,
-                  detail: 'Invalid check: linkDirs and prepare cannot be combined (prepare could mutate source-repo junctions)',
-                  evidenceSource: 'client-executed',
-                });
-              } else {
-                const cmdRes = await this.core.ledger.withEphemeralTreeCheckout(
-                  project.workspace_root,
-                  run.run_base,
-                  run.result_tree_sha,
-                  async (dir) => {
-                    if (check.prepare) {
-                      const prep = await runIsolatedGraderCommand(
-                        dir,
-                        check.prepare.command,
-                        check.prepare.args ?? [],
-                        check.prepare.timeoutMs ?? 300_000,
-                        leaseAbort.signal,
-                      );
-                      if (prep.exitCode !== 0) {
-                        return {
-                          exitCode: prep.exitCode,
-                          output: `[prepare failed exit=${prep.exitCode}] ${prep.output}`,
-                        };
-                      }
-                    }
-                    return runIsolatedGraderCommand(
-                      dir,
-                      check.command,
-                      check.args ?? [],
-                      check.timeoutMs ?? 60_000,
-                      leaseAbort.signal,
-                    );
-                  },
-                  { linkDirs: check.linkDirs },
-                );
-                const passed = cmdRes.exitCode === 0;
-                results.push({
-                  kind: 'command',
-                  passed,
-                  detail: `exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 240)}` : ''}`,
-                  evidenceSource: 'client-executed',
-                });
-              }
-            }
-          } catch (err) {
-            results.push({
-              kind: check.kind,
-              passed: false,
-              detail: err instanceof Error ? err.message : String(err),
-              evidenceSource: 'client-executed',
-            });
-          }
-          // Renew lease after every completed check regardless of total suite length
-          if (!renewLease()) break;
-        }
+        const results: EvalCheckResult[] = await evaluateChecksAgainstSnapshot({
+          ledger: this.core.ledger,
+          workspaceRoot: project.workspace_root,
+          runBase: run.run_base,
+          resultTreeSha: run.result_tree_sha,
+          diff,
+          checks,
+          fallbackScopePaths: casePaths,
+          allowUnscopedPathsPass: false,
+          signal: leaseAbort.signal,
+          shouldStop: () => leaseLost,
+          onAfterCheck: () => {
+            renewLease();
+          },
+        });
 
         clearInterval(heartbeat);
         if (leaseLost) continue;

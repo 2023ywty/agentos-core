@@ -724,6 +724,18 @@ textarea {
   color: #1e3a8a;
 }
 
+.banner-ok {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #065f46;
+}
+
+#green-pool-bar:not(.hidden) {
+  margin: 10px 14px 0;
+  flex-direction: row;
+  align-items: center;
+}
+
 /* Subsections inside Task Detail */
 .section-block {
   border-top: 1px solid var(--border);

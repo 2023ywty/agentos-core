@@ -14,6 +14,7 @@ import {
   stateBadge,
   toast,
   tokenSourceBadge,
+  truthVerdictBadge,
   writeEnforcementBadge,
 } from '../dom.js';
 import { hooks, state } from '../state.js';
@@ -34,6 +35,48 @@ import {
 } from './workbench-modals.js';
 
 export function renderTaskList() {
+  const poolBar = $('green-pool-bar');
+  if (poolBar) {
+    const allTasks = (state.overview?.tasks ?? []).filter(
+      (t) => (!state.projectFilter || t.project_id === state.projectFilter),
+    );
+    const greenReady = allTasks.filter((t) => t.state === 'review_required' && t.truth_verdict === 'green');
+    clear(poolBar);
+    if (greenReady.length > 0) {
+      poolBar.className = 'banner banner-ok row-between';
+      poolBar.dataset.banner = 'green-pool';
+      poolBar.appendChild(el('span', {
+        class: 'text-sm',
+        text: `🟢 ${greenReady.length} 项实证全绿待收（已静默防打扰）`,
+      }));
+      poolBar.appendChild(el('button', {
+        type: 'button',
+        class: 'btn btn-ok btn-sm',
+        text: '批量验收',
+        onClick: async () => {
+          try {
+            const res = await api('/api/v1/tasks/batch-accept-green', {
+              method: 'POST',
+              body: {
+                ...(state.projectFilter ? { projectId: state.projectFilter } : {}),
+                decidedBy: 'owner',
+              },
+            });
+            toast(`已批量验收 ${res.accepted.length} 项绿灯任务${res.skipped.length ? `（跳过 ${res.skipped.length} 项）` : ''}`, 'ok');
+            await loadOverview({ quiet: true });
+            if (state.selectedTaskId) {
+              await loadTaskDetail(state.selectedTaskId, { keepRun: true, quiet: true });
+            }
+          } catch (err) {
+            toast(err.message || '批量验收失败', 'danger');
+          }
+        },
+      }));
+    } else {
+      poolBar.className = 'hidden';
+    }
+  }
+
   const container = $('task-list');
   clear(container);
   const tasks = getFilteredTasks();
@@ -70,6 +113,7 @@ export function renderTaskList() {
       ]),
       el('div', { class: 'task-card-meta' }, [
         acceptanceBadge(t.acceptance_kind),
+        truthVerdictBadge(t.truth_verdict, t.truth_passed, t.truth_total, Boolean(t.truth_notify_suppressed)),
         el('span', { class: 'mono', text: `${t.run_count} 次运行` }),
         t.duration_ms !== null ? el('span', { class: 'mono', text: formatDuration(t.duration_ms) }) : null,
       ]),
@@ -277,8 +321,12 @@ export function renderTaskDetail() {
   }
   panel.appendChild(runSec);
 
-  // 4. Diff & Evidence Summary
+  // 4. Pre-delivery Truth Gate Verdict & Diff Summary
   if (activeRun) {
+    const verdict = detail.truthVerdicts?.[activeRun.id] ?? null;
+    if (verdict) {
+      panel.appendChild(renderTruthVerdictSection(verdict));
+    }
     panel.appendChild(renderDiffSection(activeRun));
   }
 
@@ -334,6 +382,24 @@ function renderRunActions(task, run) {
         onClick: () => openAcceptModal(task, run),
       }));
     }
+    if (run.result_tree_sha) {
+      buttons.push(el('button', {
+        type: 'button',
+        class: 'btn btn-secondary btn-sm',
+        text: '重新验真',
+        onClick: async () => {
+          try {
+            const res = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/verify`, { method: 'POST', body: {} });
+            const v = res.verdict;
+            toast(`验真完成：${v.verdict.toUpperCase()} (${v.passedChecks}/${v.totalChecks})`, v.verdict === 'red' ? 'danger' : 'ok');
+            await loadOverview({ quiet: true });
+            await loadTaskDetail(task.id, { keepRun: true, quiet: true });
+          } catch (err) {
+            toast(err.message || '重新验真失败', 'danger');
+          }
+        },
+      }));
+    }
     buttons.push(el('button', {
       type: 'button',
       class: 'btn btn-secondary btn-sm',
@@ -348,6 +414,49 @@ function renderRunActions(task, run) {
     }));
   }
   return el('div', { class: 'row' }, buttons);
+}
+
+function renderTruthVerdictSection(verdict) {
+  const sec = el('div', { class: 'section-block' });
+  sec.appendChild(el('div', { class: 'row-between' }, [
+    el('div', { class: 'section-title', text: '前置自动真值门禁（Truth Gate）' }),
+    el('div', { class: 'row' }, [
+      truthVerdictBadge(verdict.verdict, verdict.passedChecks, verdict.totalChecks, verdict.notifySuppressed),
+      el('span', { class: 'text-sm muted mono', text: `耗时 ${formatDuration(verdict.durationMs)}` }),
+    ]),
+  ]));
+
+  if (verdict.reasons && verdict.reasons.length > 0) {
+    sec.appendChild(el('div', { class: 'row text-sm' }, verdict.reasons.map((r) => el('span', {
+      class: `badge mono ${verdict.verdict === 'red' ? 'badge-danger' : verdict.verdict === 'green' ? 'badge-ok' : 'badge-warn'}`,
+      text: r,
+    }))));
+  }
+
+  if (verdict.results && verdict.results.length > 0) {
+    sec.appendChild(el('div', { class: 'table-wrap' }, [
+      el('table', { class: 'data-table' }, [
+        el('thead', {}, [
+          el('tr', {}, [
+            el('th', { text: '检查项' }),
+            el('th', { text: '状态' }),
+            el('th', { text: '详情（宿主实证）' }),
+          ]),
+        ]),
+        el('tbody', {}, verdict.results.map((r) => el('tr', {}, [
+          el('td', { class: 'mono text-sm', text: r.kind }),
+          el('td', {}, [el('span', { class: `badge ${r.passed ? 'badge-ok' : 'badge-danger'} mono`, text: r.passed ? 'PASS' : 'FAIL' })]),
+          el('td', { class: 'mono text-sm', text: r.detail }),
+        ]))),
+      ]),
+    ]));
+  } else {
+    sec.appendChild(el('p', {
+      class: 'muted text-sm',
+      text: '该项目尚未配置默认真值检查（当前自动归入 🟡 待复核并照常推送飞书）。前往「项目与定时 → 真值策略」即可配置。',
+    }));
+  }
+  return sec;
 }
 
 function renderDiffSection(run) {

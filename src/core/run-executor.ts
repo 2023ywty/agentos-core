@@ -11,16 +11,18 @@ import {
   type TaskRow,
   type TaskRunRow,
   type TokenUsageSource,
+  type WriteEnforcementMode,
 } from '../domain/types.js';
 import type { PermissionBridge, ProposedEdit, RuntimeAdapterRegistry, RuntimeStreamEvent } from '../runtime/adapter.js';
 import type { EventLedger, SecurityAudit } from '../storage/audit.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ResourceLockManager } from '../storage/locks.js';
-import type { AgentRegistry, HarnessRegistry, ProjectRegistry } from '../storage/registries.js';
+import { parseProjectTruthProfile, type AgentRegistry, type HarnessRegistry, type ProjectRegistry } from '../storage/registries.js';
 import type { GitLedger } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
 import { evaluateCapabilityGate } from './gates.js';
 import type { SchedulingPolicy } from './policy.js';
+import { computeTruthVerdict, evaluateChecksAgainstSnapshot } from './truth-grader.js';
 
 interface PendingToolGate {
   approvalId: string;
@@ -681,6 +683,76 @@ export class RunExecutor {
         prevCkptCommit,
         { baselineIgnored },
       );
+
+      // Slice 1: Pre-delivery automatic truth gate for everyday `evidence-review` runs.
+      // Eval Bench replay runs are skipped here because EvalBenchService executes each case's own checks.
+      const isEvalReplay = Boolean(
+        storage.db.prepare('SELECT 1 FROM eval_batch_items WHERE run_id = ? LIMIT 1').get(run.id),
+      );
+      let truthEval: {
+        verdict: 'green' | 'amber' | 'red';
+        passedChecks: number;
+        totalChecks: number;
+        reasons: string[];
+        results: Awaited<ReturnType<typeof evaluateChecksAgainstSnapshot>>;
+        durationMs: number;
+        notifySuppressed: boolean;
+      } | null = null;
+
+      if (!isEvalReplay) {
+        const truthStart = now();
+        const profile = parseProjectTruthProfile(project.truth_profile_json);
+        const scopeRow = storage.db
+          .prepare('SELECT paths_json FROM task_scope WHERE task_id = ?')
+          .get(task.id) as { paths_json: string } | undefined;
+        const taskScopePaths = scopeRow ? (JSON.parse(scopeRow.paths_json) as string[]) : [];
+        const diffText = await ledger.diffFromRunBase(project.workspace_root, run.run_base, finalSnap.treeSha);
+        const changedFiles = await ledger.listChangedFiles(project.workspace_root, run.run_base, finalSnap.treeSha);
+        const priorIgnoredRows = storage.db
+          .prepare('SELECT ignored_touched_json FROM task_run_events WHERE run_id = ? AND ignored_touched_json IS NOT NULL')
+          .all(run.id) as Array<{ ignored_touched_json: string }>;
+        const ignoredSet = new Set<string>(finalSnap.ignoredTouched);
+        for (const row of priorIgnoredRows) {
+          for (const p of JSON.parse(row.ignored_touched_json) as string[]) ignoredSet.add(p);
+        }
+        const allIgnored = [...ignoredSet];
+
+        const results = profile.checks.length > 0
+          ? await evaluateChecksAgainstSnapshot({
+              ledger,
+              workspaceRoot: project.workspace_root,
+              runBase: run.run_base,
+              resultTreeSha: finalSnap.treeSha,
+              diff: { diff: diffText, changedFiles, ignoredTouched: allIgnored },
+              checks: profile.checks,
+              fallbackScopePaths: taskScopePaths,
+              allowUnscopedPathsPass: true,
+              signal,
+            })
+          : [];
+
+        const denialRow = storage.db
+          .prepare('SELECT COUNT(*) AS c FROM security_audit WHERE run_id = ?')
+          .get(run.id) as { c: number };
+        const runWeRow = storage.db
+          .prepare('SELECT write_enforcement FROM task_runs WHERE id = ?')
+          .get(run.id) as { write_enforcement: WriteEnforcementMode | null } | undefined;
+        const computed = computeTruthVerdict({
+          profile,
+          results,
+          changedFiles,
+          ignoredTouched: allIgnored,
+          auditDenialCount: Number(denialRow.c),
+          writeEnforcement: runWeRow?.write_enforcement ?? null,
+          aborted: signal.aborted,
+        });
+        truthEval = {
+          ...computed,
+          results,
+          durationMs: Math.max(0, now() - truthStart),
+        };
+      }
+
       const endTs = now();
 
       storage.transaction(() => {
@@ -709,12 +781,58 @@ export class RunExecutor {
           INSERT INTO artifacts (id, task_id, run_id, kind, ref, title, created_at)
           VALUES (?, ?, ?, 'tree-snapshot', ?, ?, ?)
         `).run(randomUUID(), task.id, run.id, finalSnap.refName, `Snapshot ${finalSnap.treeSha.slice(0, 12)}`, endTs);
+
+        if (truthEval) {
+          storage.db.prepare(`
+            INSERT INTO run_truth_verdicts (
+              run_id, task_id, project_id, tree_sha, verdict, passed_checks, total_checks,
+              reasons_json, results_json, duration_ms, notify_suppressed, evaluated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+              tree_sha = excluded.tree_sha,
+              verdict = excluded.verdict,
+              passed_checks = excluded.passed_checks,
+              total_checks = excluded.total_checks,
+              reasons_json = excluded.reasons_json,
+              results_json = excluded.results_json,
+              duration_ms = excluded.duration_ms,
+              notify_suppressed = excluded.notify_suppressed,
+              evaluated_at = excluded.evaluated_at
+          `).run(
+            run.id,
+            task.id,
+            run.project_id,
+            finalSnap.treeSha,
+            truthEval.verdict,
+            truthEval.passedChecks,
+            truthEval.totalChecks,
+            JSON.stringify(truthEval.reasons),
+            JSON.stringify(truthEval.results),
+            truthEval.durationMs,
+            truthEval.notifySuppressed ? 1 : 0,
+            endTs,
+          );
+        }
+
         events.emit({
           type: 'task.review_required',
           projectId: run.project_id,
           taskId: run.task_id,
           runId: run.id,
-          payload: { treeSha: finalSnap.treeSha, ignoredTouched: finalSnap.ignoredTouched },
+          payload: {
+            treeSha: finalSnap.treeSha,
+            ignoredTouched: finalSnap.ignoredTouched,
+            ...(isEvalReplay ? { isEvalReplay: true } : {}),
+            ...(truthEval
+              ? {
+                  truthVerdict: truthEval.verdict,
+                  passedChecks: truthEval.passedChecks,
+                  totalChecks: truthEval.totalChecks,
+                  reasons: truthEval.reasons,
+                  notifySuppressed: truthEval.notifySuppressed,
+                }
+              : {}),
+          },
         });
       });
     } catch (error) {

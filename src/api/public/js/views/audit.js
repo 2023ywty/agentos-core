@@ -3,7 +3,7 @@
 import { api } from '../api.js';
 import { $, clear, closeModal, el, formatTime, openModal, toast } from '../dom.js';
 import { state } from '../state.js';
-import { loadOverview, loadStorage } from '../store.js';
+import { loadBackups, loadOverview, loadStorage } from '../store.js';
 
 function formatBytes(bytes) {
   const n = Number(bytes ?? 0);
@@ -52,6 +52,7 @@ export function renderAuditView() {
 
   renderFeishuChannelPanel(ov.feishu);
   renderStoragePanel(state.storageOverview);
+  renderBackupPanel(state.backupsOverview);
 
   const wrap = $('audit-table-wrap');
   clear(wrap);
@@ -463,4 +464,102 @@ function openAdvancedGcModal() {
   ]);
 
   openModal('高级 Worktree 清理', body);
+}
+
+function renderBackupPanel(backups) {
+  const actionsEl = $('backup-panel-actions');
+  const bodyEl = $('backup-status-body');
+  if (!actionsEl || !bodyEl) return;
+  clear(actionsEl);
+  clear(bodyEl);
+
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-sm',
+    text: '刷新列表',
+    onClick: () => { void loadBackups(); },
+  }));
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-primary btn-sm',
+    text: '立即创建快照',
+    onClick: async () => {
+      try {
+        const res = await api('/api/v1/system/backups', { method: 'POST', body: {} });
+        state.backupsOverview = res.backups ?? state.backupsOverview;
+        toast(`快照备份已创建：${res.manifest.id.slice(0, 22)}… (${formatBytes(res.manifest.sizeBytes)})`, 'ok');
+        renderBackupPanel(state.backupsOverview);
+      } catch (err) {
+        toast(err.message || '创建快照失败', 'danger');
+      }
+    },
+  }));
+
+  if (!backups) {
+    bodyEl.appendChild(el('p', { class: 'muted text-sm', text: '正在加载备份目录…' }));
+    return;
+  }
+
+  bodyEl.appendChild(el('p', { class: 'text-sm muted mono', text: `备份目录：${backups.directory}` }));
+  const list = backups.snapshots ?? [];
+  if (list.length === 0) {
+    bodyEl.appendChild(el('p', { class: 'muted text-sm', text: '尚无快照备份。升级版本或修改重要配置前建议先点右上角「立即创建快照」。' }));
+    return;
+  }
+
+  bodyEl.appendChild(el('div', { class: 'table-wrap' }, [
+    el('table', { class: 'data-table' }, [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: '快照 ID' }),
+          el('th', { text: '创建时间' }),
+          el('th', { text: 'Schema' }),
+          el('th', { text: '大小' }),
+          el('th', { text: '状态' }),
+          el('th', { text: '操作' }),
+        ]),
+      ]),
+      el('tbody', {}, list.map((s) => el('tr', {}, [
+        el('td', { class: 'mono text-sm', text: `${s.id.slice(0, 22)}…` }),
+        el('td', { class: 'text-sm', text: s.createdAt ? formatTime(s.createdAt) : '—' }),
+        el('td', { class: 'mono text-sm', text: s.schemaVersion ? `v${s.schemaVersion}` : '—' }),
+        el('td', { class: 'mono text-sm', text: s.sizeBytes ? formatBytes(s.sizeBytes) : '—' }),
+        el('td', {}, [
+          s.damaged
+            ? el('span', { class: 'badge badge-danger', text: '清单损坏' })
+            : el('span', { class: 'badge badge-ok', text: '完整' }),
+        ]),
+        el('td', {}, [
+          el('div', { class: 'row' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: '校验',
+              onClick: async () => {
+                try {
+                  const res = await api(`/api/v1/system/backups/${encodeURIComponent(s.id)}/verify`, { method: 'POST', body: {} });
+                  toast(`校验通过 · SHA-256 与外键一致 (${res.integrityCheck})`, 'ok');
+                } catch (err) {
+                  toast(`校验失败：${err.message}`, 'danger');
+                }
+              },
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              text: '隔离恢复',
+              onClick: async () => {
+                try {
+                  const res = await api(`/api/v1/system/backups/${encodeURIComponent(s.id)}/restore`, { method: 'POST', body: {} });
+                  toast(`已隔离恢复到：${res.restoredPath}`, 'ok');
+                } catch (err) {
+                  toast(`恢复失败：${err.message}`, 'danger');
+                }
+              },
+            }),
+          ]),
+        ]),
+      ]))),
+    ]),
+  ]));
 }

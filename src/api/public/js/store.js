@@ -8,6 +8,15 @@ export function getFilteredTasks() {
   const tasks = state.overview?.tasks ?? [];
   return tasks.filter((t) => {
     if (state.projectFilter && t.project_id !== state.projectFilter) return false;
+    if (state.taskFilter === 'green_pool') {
+      return t.state === 'review_required' && t.truth_verdict === 'green';
+    }
+    if (state.taskFilter === 'exceptions') {
+      return (
+        ['waiting_approval', 'blocked', 'failed'].includes(t.state)
+        || (t.state === 'review_required' && t.truth_verdict !== 'green')
+      );
+    }
     if (state.taskFilter === 'attention') {
       return ['waiting_approval', 'review_required', 'blocked', 'failed'].includes(t.state);
     }
@@ -123,15 +132,28 @@ export async function loadStorage(options = {}) {
   }
 }
 
+export async function loadBackups(options = {}) {
+  try {
+    const res = await api('/api/v1/system/backups');
+    if (!state.authenticated) return;
+    state.backupsOverview = res ?? null;
+    if (state.view === 'audit') hooks.renderAuditView();
+  } catch (err) {
+    if (!options.quiet && state.authenticated) toast(err.message || '加载快照备份失败', 'danger');
+  }
+}
+
 export async function loadAudit(options = {}) {
   try {
-    const [auditRes, storageRes] = await Promise.all([
+    const [auditRes, storageRes, backupRes] = await Promise.all([
       api('/api/v1/audit?limit=100'),
       api('/api/v1/system/storage').catch(() => null),
+      api('/api/v1/system/backups').catch(() => null),
     ]);
     if (!state.authenticated) return;
     state.auditEntries = auditRes.entries ?? [];
     if (storageRes?.storage) state.storageOverview = storageRes.storage;
+    if (backupRes) state.backupsOverview = backupRes;
     if (state.view === 'audit') hooks.renderAuditView();
   } catch (err) {
     if (!options.quiet && state.authenticated) toast(err.message || '加载审计日志失败', 'danger');

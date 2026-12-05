@@ -133,11 +133,14 @@
               <div class="panel-header">
                 <div class="filter-tabs" id="task-state-filters" role="tablist" aria-label="任务状态过滤">
                   <button type="button" class="chip-btn active" data-filter="all">全部</button>
+                  <button type="button" class="chip-btn" data-filter="exceptions">异常</button>
+                  <button type="button" class="chip-btn" data-filter="green_pool">绿灯池</button>
                   <button type="button" class="chip-btn" data-filter="attention">待处理</button>
                   <button type="button" class="chip-btn" data-filter="active">运行中</button>
                   <button type="button" class="chip-btn" data-filter="done">已完成</button>
                 </div>
               </div>
+              <div id="green-pool-bar" class="hidden"></div>
               <div id="task-list" class="task-list"></div>
             </div>
 
@@ -262,6 +265,16 @@
                 <div id="storage-panel-actions" class="row"></div>
               </div>
               <div id="storage-status-body" class="panel-body"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>SQLite 数据快照备份与隔离恢复</h3>
+                  <p class="muted">基于 VACUUM INTO 在线生成 WAL 一致性快照与 SHA-256 清单；恢复强制落到隔离目录，绝不覆盖活跃库。</p>
+                </div>
+                <div id="backup-panel-actions" class="row"></div>
+              </div>
+              <div id="backup-status-body" class="panel-body"></div>
             </div>
             <div class="panel">
               <div class="panel-header">

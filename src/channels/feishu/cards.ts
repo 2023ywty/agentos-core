@@ -1,4 +1,4 @@
-import type { AcceptanceKind, ApprovalKind, EffectClass, WriteEnforcementMode } from '../../domain/types.js';
+import type { AcceptanceKind, ApprovalKind, EffectClass, TruthVerdictLevel, WriteEnforcementMode } from '../../domain/types.js';
 
 function clip(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
@@ -183,9 +183,41 @@ export function buildReviewRequiredCard(input: {
   writeEnforcement: WriteEnforcementMode | null;
   ignoredTouched: string[];
   summary: string | null;
+  truthVerdict?: TruthVerdictLevel | null;
+  passedChecks?: number | null;
+  totalChecks?: number | null;
+  truthReasons?: string[];
 }): Record<string, unknown> {
-  const hasRisk = input.ignoredTouched.length > 0 || input.writeEnforcement === 'worktree-only-unverified';
+  const reasons = input.truthReasons ?? [];
+  const hasTruthFailure = input.truthVerdict === 'red';
+  const hasSensitiveTouch = reasons.some((r) => r.startsWith('sensitive_path_touched:'));
+  const hasGradingAborted = reasons.includes('grading_aborted');
+  const hasRisk =
+    hasTruthFailure
+    || hasSensitiveTouch
+    || hasGradingAborted
+    || input.ignoredTouched.length > 0
+    || input.writeEnforcement === 'worktree-only-unverified';
+
   const warnings: string[] = [];
+  if (input.truthVerdict === 'red') {
+    const score = typeof input.passedChecks === 'number' && typeof input.totalChecks === 'number'
+      ? ` (${input.passedChecks}/${input.totalChecks})`
+      : '';
+    warnings.push(`🔴 **自动真值未通过${score}**：${reasons.map((r) => `\`${r}\``).join(', ') || 'check_failed'}`);
+  } else if (input.truthVerdict === 'green') {
+    const score = typeof input.passedChecks === 'number' && typeof input.totalChecks === 'number'
+      ? ` (${input.passedChecks}/${input.totalChecks})`
+      : '';
+    warnings.push(`🟢 **自动真值全绿${score}**：全部项目检查已通过。`);
+  } else if (input.truthVerdict === 'amber' && reasons.length > 0) {
+    const nonDefault = reasons.filter((r) => r !== 'no_truth_checks_configured');
+    if (nonDefault.length > 0) {
+      warnings.push(`🟡 **真值待复核**：${nonDefault.map((r) => `\`${r}\``).join(', ')}`);
+    } else if (typeof input.totalChecks === 'number' && input.totalChecks === 0) {
+      warnings.push('ℹ️ **未配置项目真值检查**：可在项目设置中添加默认构建/测试检查以启用绿灯静默池。');
+    }
+  }
   if (input.writeEnforcement === 'worktree-only-unverified') {
     warnings.push('⚠️ **绕过写围栏**：该 Harness 以 `worktree-only-unverified` 运行，请在 Web 工作台审阅完整 Diff 后验收。');
   }
@@ -206,7 +238,7 @@ export function buildReviewRequiredCard(input: {
     },
   ];
 
-  // Only allow direct 1-click acceptance from mobile Feishu when there are no bypass/ignored risks
+  // Only allow direct 1-click acceptance from mobile Feishu when there are no bypass/ignored/truth risks
   if (!hasRisk) {
     elements.push({
       tag: 'button',
@@ -225,14 +257,29 @@ export function buildReviewRequiredCard(input: {
     });
   }
 
+  const headerTemplate = hasTruthFailure
+    ? 'red'
+    : hasRisk
+      ? 'orange'
+      : input.truthVerdict === 'green'
+        ? 'green'
+        : 'blue';
+  const headerTitle = hasTruthFailure
+    ? '🔴 真值未通过 · 待处理'
+    : hasRisk
+      ? '🔍 待验收（含风险提示）'
+      : input.truthVerdict === 'green'
+        ? '🟢 交付全绿 · 待验收'
+        : '📦 交付完成 · 待验收';
+
   return {
     schema: '2.0',
     config: { update_multi: true },
     header: {
-      template: hasRisk ? 'orange' : 'blue',
+      template: headerTemplate,
       title: {
         tag: 'plain_text',
-        content: hasRisk ? '🔍 待验收（含风险提示）' : '📦 交付完成 · 待验收',
+        content: headerTitle,
       },
     },
     body: { elements },

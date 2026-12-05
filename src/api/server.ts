@@ -239,6 +239,22 @@ const Schemas = {
     orphanCooldownMinutes: z.number().min(0).max(1440).optional(),
     warnDiskMb: z.number().min(1).max(1_048_576).optional(),
   }).strict(),
+  projectTruthProfile: z.object({
+    version: z.number().int().positive(),
+    checks: z.array(EvalCheckSchema).max(20).optional(),
+    sensitivePaths: z.array(z.string().trim().min(1).max(260)).max(50).optional(),
+    notifyMode: z.enum(['exception_only', 'all']).optional(),
+    allowBypassGreen: z.boolean().optional(),
+  }).strict(),
+  batchAcceptGreen: z.object({
+    projectId: z.string().uuid().optional(),
+    taskIds: z.array(z.string().uuid()).max(100).optional(),
+    decidedBy: z.string().trim().min(1).max(120).default('owner'),
+    feedbackTag: z.string().trim().min(1).max(64).optional(),
+  }).strict(),
+  backupRestore: z.object({
+    targetDir: z.string().trim().min(1).max(500).optional(),
+  }).strict(),
 };
 
 function safeEquals(candidate: string | undefined, expected: string): boolean {
@@ -483,6 +499,35 @@ export async function startServer(
         return;
       }
 
+      if (method === 'GET' && path === '/api/v1/system/backups') {
+        sendJson(res, 200, core.backups.list(), requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/system/backups') {
+        const created = core.backups.create(core.storage.db);
+        sendJson(res, 201, { ...created, backups: core.backups.list() }, requestId);
+        return;
+      }
+      let sysMatch = /^\/api\/v1\/system\/backups\/([^/]+)\/verify$/.exec(path);
+      if (method === 'POST' && sysMatch) {
+        const result = core.backups.verify(decodeURIComponent(sysMatch[1]!));
+        sendJson(res, result.ok ? 200 : 422, result, requestId);
+        return;
+      }
+      sysMatch = /^\/api\/v1\/system\/backups\/([^/]+)\/restore$/.exec(path);
+      if (method === 'POST' && sysMatch) {
+        const input = await readJsonBody(req, Schemas.backupRestore);
+        const result = core.backups.restore(decodeURIComponent(sysMatch[1]!), input.targetDir);
+        sendJson(res, 200, result, requestId);
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/digest') {
+        const projectId = url.searchParams.get('projectId') ?? url.searchParams.get('project') ?? undefined;
+        sendJson(res, 200, { digest: core.buildAttentionDigest(projectId) }, requestId);
+        return;
+      }
+
       if (method === 'GET' && path === '/api/v1/overview') {
         sendJson(res, 200, {
           info: core.runtimeInfo(),
@@ -495,6 +540,7 @@ export async function startServer(
           pendingTodos: core.listPendingTodos(),
           schedules: core.scheduler.list(),
           evalSuites: core.evals.listSuites(),
+          digest: core.buildAttentionDigest(),
           cursor: core.events.bounds().latest,
         }, requestId);
         return;
@@ -543,6 +589,18 @@ export async function startServer(
         const input = await readJsonBody(req, Schemas.projectRename);
         const project = core.projects.rename(match[1]!, input.version, input.name);
         sendJson(res, 200, { project }, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/projects\/([^/]+)\/truth-profile$/.exec(path);
+      if (method === 'GET' && match) {
+        sendJson(res, 200, core.getProjectTruthProfile(match[1]!), requestId);
+        return;
+      }
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.projectTruthProfile);
+        const { version, ...patch } = input;
+        const updated = core.updateProjectTruthProfile(match[1]!, version, patch);
+        sendJson(res, 200, updated, requestId);
         return;
       }
       match = /^\/api\/v1\/projects\/([^/]+)\/skills\/read$/.exec(path);
@@ -645,6 +703,12 @@ export async function startServer(
         sendJson(res, 202, result, requestId);
         return;
       }
+      if (method === 'POST' && path === '/api/v1/tasks/batch-accept-green') {
+        const input = await readJsonBody(req, Schemas.batchAcceptGreen);
+        const result = core.batchAcceptGreen(input);
+        sendJson(res, 200, result, requestId);
+        return;
+      }
       match = /^\/api\/v1\/tasks\/([^/]+)\/experiments$/.exec(path);
       if (method === 'POST' && match) {
         const input = await readJsonBody(req, Schemas.experimentCreate);
@@ -711,6 +775,12 @@ export async function startServer(
       if (method === 'POST' && match) {
         core.stopRun(match[1]!);
         sendJson(res, 200, { stopped: true }, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/runs\/([^/]+)\/verify$/.exec(path);
+      if (method === 'POST' && match) {
+        const verdict = await core.verifyRunTruth(match[1]!);
+        sendJson(res, 200, { verdict }, requestId);
         return;
       }
       match = /^\/api\/v1\/runs\/([^/]+)$/.exec(path);

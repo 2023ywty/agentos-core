@@ -387,6 +387,26 @@ export const migrations: readonly string[] = [
   ALTER TABLE eval_batch_items
     ADD COLUMN grading_claimed_at INTEGER;
   `,
+  `
+  ALTER TABLE projects
+    ADD COLUMN truth_profile_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(truth_profile_json));
+
+  CREATE TABLE run_truth_verdicts (
+    run_id            TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(id),
+    task_id           TEXT NOT NULL REFERENCES tasks(id),
+    project_id        TEXT NOT NULL REFERENCES projects(id),
+    tree_sha          TEXT NOT NULL,
+    verdict           TEXT NOT NULL CHECK (verdict IN ('green', 'amber', 'red')),
+    passed_checks     INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
+    total_checks      INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
+    reasons_json      TEXT NOT NULL CHECK (json_valid(reasons_json)),
+    results_json      TEXT NOT NULL CHECK (json_valid(results_json)),
+    duration_ms       INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    notify_suppressed INTEGER NOT NULL DEFAULT 0 CHECK (notify_suppressed IN (0, 1)),
+    evaluated_at      INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX run_truth_verdicts_by_project ON run_truth_verdicts(project_id, verdict, evaluated_at);
+  `,
 ];
 
 export const SCHEMA_VERSION = migrations.length;
