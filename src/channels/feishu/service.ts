@@ -335,6 +335,16 @@ export class FeishuChannelService {
       if (payload.isEvalReplay === true) {
         return null; // Suppress routine Eval Bench replay completions from pushing IM noise
       }
+      const isGoalChild = Boolean(
+        this.core.storage.db.prepare('SELECT 1 FROM goal_nodes WHERE task_id = ? LIMIT 1').get(task.id)
+        || this.core.storage.db
+          .prepare("SELECT 1 FROM events WHERE type = 'goal.node_dispatched' AND task_id = ? LIMIT 1")
+          .get(task.id),
+      );
+      if (isGoalChild) {
+        console.info(`[feishu] outbox suppressed goal-child review task=${task.id.slice(0, 8)} run=${run.id.slice(0, 8)}`);
+        return null; // Goal-level notifications replace individual child completion spam
+      }
       if (payload.notifySuppressed === true) {
         console.info(`[feishu] outbox suppressed green task=${task.id.slice(0, 8)} run=${run.id.slice(0, 8)}`);
         return null;
@@ -365,6 +375,24 @@ export class FeishuChannelService {
     }
 
     if (row.type === 'run.failed' || row.type === 'run.interrupted') {
+      if (row.task_id) {
+        const goalNode = this.core.storage.db
+          .prepare('SELECT state FROM goal_nodes WHERE task_id = ? LIMIT 1')
+          .get(row.task_id) as { state: string } | undefined;
+        if (goalNode && (goalNode.state === 'retrying' || goalNode.state === 'degraded' || goalNode.state === 'succeeded')) {
+          console.info(`[feishu] outbox suppressed goal-child ${row.type} task=${row.task_id.slice(0, 8)} node_state=${goalNode.state}`);
+          return null;
+        }
+        if (!goalNode) {
+          const supersededGoalAttempt = this.core.storage.db
+            .prepare("SELECT 1 FROM events WHERE type = 'goal.node_dispatched' AND task_id = ? LIMIT 1")
+            .get(row.task_id);
+          if (supersededGoalAttempt) {
+            console.info(`[feishu] outbox suppressed superseded goal-child ${row.type} task=${row.task_id.slice(0, 8)}`);
+            return null;
+          }
+        }
+      }
       const isFailed = row.type === 'run.failed';
       return buildNotificationCard({
         template: isFailed ? 'red' : 'orange',

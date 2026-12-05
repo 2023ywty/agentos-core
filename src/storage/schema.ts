@@ -407,6 +407,96 @@ export const migrations: readonly string[] = [
   ) STRICT;
   CREATE INDEX run_truth_verdicts_by_project ON run_truth_verdicts(project_id, verdict, evaluated_at);
   `,
+  `
+  CREATE TABLE goals (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    project_id          TEXT NOT NULL REFERENCES projects(id),
+    title               TEXT NOT NULL,
+    objective           TEXT NOT NULL,
+    base_sha            TEXT NOT NULL,
+    state               TEXT NOT NULL CHECK (state IN (
+                          'drafting','awaiting_approval','running','reducing',
+                          'conflict_escalated','partial_failed','review_required',
+                          'completed','halted_budget','cancelled')),
+    planner_harness_id  TEXT REFERENCES harnesses(id),
+    resolver_harness_id TEXT REFERENCES harnesses(id),
+    budget_json         TEXT NOT NULL CHECK (json_valid(budget_json)),
+    merged_tree_sha     TEXT,
+    summary_markdown    TEXT,
+    verdict             TEXT CHECK (verdict IS NULL OR verdict IN ('green','amber','red')),
+    error               TEXT,
+    version             INTEGER NOT NULL CHECK (version >= 1),
+    dispatch_paused     INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_paused IN (0, 1)),
+    created_at          INTEGER NOT NULL,
+    started_at          INTEGER,
+    ended_at            INTEGER
+  ) STRICT;
+  CREATE INDEX goals_by_project ON goals(project_id, state, created_at);
+
+  CREATE TABLE goal_nodes (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    goal_id             TEXT NOT NULL REFERENCES goals(id),
+    ordinal             INTEGER NOT NULL CHECK (ordinal >= 0),
+    node_key            TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    objective           TEXT NOT NULL,
+    deliverable         TEXT NOT NULL DEFAULT '',
+    output_mode         TEXT NOT NULL CHECK (output_mode IN ('workspace','artifact')),
+    criticality         TEXT NOT NULL CHECK (criticality IN ('critical','optional')),
+    context_mode        TEXT NOT NULL CHECK (context_mode IN ('isolated','upstream-summary','blind-diff')),
+    harness_id          TEXT NOT NULL REFERENCES harnesses(id),
+    fallback_harness_id TEXT REFERENCES harnesses(id),
+    agent_id            TEXT,
+    agent_version       INTEGER,
+    acceptance_kind     TEXT NOT NULL CHECK (acceptance_kind IN ('evidence-review','byte-review')),
+    scope_hints_json    TEXT NOT NULL CHECK (json_valid(scope_hints_json)),
+    checks_json         TEXT NOT NULL CHECK (json_valid(checks_json)),
+    task_id             TEXT REFERENCES tasks(id),
+    latest_run_id       TEXT REFERENCES task_runs(id),
+    state               TEXT NOT NULL CHECK (state IN (
+                          'pending','ready','running','retrying','succeeded',
+                          'degraded','failed','blocked','blocked_safety','skipped')),
+    attempt_count       INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    rework_count        INTEGER NOT NULL DEFAULT 0 CHECK (rework_count >= 0),
+    failure_category    TEXT CHECK (failure_category IS NULL OR failure_category IN (
+                          'transient','truth_failed','conflict','safety_denied','budget_or_cancelled')),
+    failure_detail      TEXT,
+    artifact_text       TEXT,
+    result_tree_sha     TEXT,
+    created_at          INTEGER NOT NULL,
+    started_at          INTEGER,
+    ended_at            INTEGER,
+    UNIQUE (goal_id, node_key),
+    UNIQUE (goal_id, id),
+    FOREIGN KEY (agent_id, agent_version) REFERENCES agent_revisions(agent_id, version)
+  ) STRICT;
+  CREATE INDEX goal_nodes_by_goal ON goal_nodes(goal_id, ordinal);
+  CREATE INDEX goal_nodes_by_task ON goal_nodes(task_id) WHERE task_id IS NOT NULL;
+
+  CREATE TABLE goal_node_edges (
+    goal_id      TEXT NOT NULL REFERENCES goals(id),
+    from_node_id TEXT NOT NULL,
+    to_node_id   TEXT NOT NULL,
+    PRIMARY KEY (goal_id, from_node_id, to_node_id),
+    CHECK (from_node_id != to_node_id),
+    FOREIGN KEY (goal_id, from_node_id) REFERENCES goal_nodes(goal_id, id),
+    FOREIGN KEY (goal_id, to_node_id) REFERENCES goal_nodes(goal_id, id)
+  ) STRICT;
+
+  CREATE TABLE goal_merge_attempts (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    goal_id             TEXT NOT NULL REFERENCES goals(id),
+    round               INTEGER NOT NULL CHECK (round >= 1),
+    strategy            TEXT NOT NULL CHECK (strategy IN ('deterministic','ai_resolve')),
+    conflict_files_json TEXT NOT NULL CHECK (json_valid(conflict_files_json)),
+    resolver_run_id     TEXT REFERENCES task_runs(id),
+    result_tree_sha     TEXT,
+    state               TEXT NOT NULL CHECK (state IN ('running','succeeded','conflict','failed')),
+    detail              TEXT,
+    created_at          INTEGER NOT NULL,
+    UNIQUE (goal_id, round)
+  ) STRICT;
+  `,
 ];
 
 export const SCHEMA_VERSION = migrations.length;

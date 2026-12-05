@@ -9,7 +9,7 @@ import type { FeishuReceiveIdType } from '../channels/feishu/client.js';
 import { FeishuChannelService } from '../channels/feishu/service.js';
 import { ControlPlane } from '../core/control-plane.js';
 import { initDomesticPresets } from '../core/presets.js';
-import type { AcceptanceKind, AdapterKind } from '../domain/types.js';
+import type { AcceptanceKind, AdapterKind, GoalBlueprintNodeInput, GoalBudgetEnvelope } from '../domain/types.js';
 import { AcpAdapter } from '../runtime/acp-adapter.js';
 import { RuntimeAdapterRegistry } from '../runtime/adapter.js';
 import { DaemonManager } from '../runtime/daemon.js';
@@ -71,6 +71,12 @@ function printHelp(): void {
     '  eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--data-dir <dir>]',
     '  eval report <batchId> [--data-dir <dir>]',
     '  eval cancel <batchId> [--data-dir <dir>]',
+    '  goal list [--project <id>] [--data-dir <dir>]',
+    '  goal create --project <id> --title <t> --desc <d> [--harness <plannerId>] [--file <blueprint.json|->] [--max-slots <n>] [--data-dir <dir>]',
+    '  goal plan <goalId> [--harness <id>] [--feedback <text>] [--data-dir <dir>]',
+    '  goal approve <goalId> --version <v> [--wait] [--data-dir <dir>]',
+    '  goal status <goalId> [--data-dir <dir>]',
+    '  goal stop <goalId> [--data-dir <dir>]',
     '  worktree status [--data-dir <dir>]',
     '  worktree gc [--dry-run] [--all] [--include-review] [--data-dir <dir>]',
     '  worktree config [--auto on|off] [--retention-hours <h>] [--interval-minutes <m>] [--orphan-cooldown <m>] [--warn-disk-mb <mb>] [--data-dir <dir>]',
@@ -787,6 +793,84 @@ async function main(): Promise<void> {
       const id = positionals[2];
       if (!id) throw new Error('Usage: backup restore <snapshotId> [--out <dir>]');
       console.log(JSON.stringify(core.backups.restore(id, values.out), null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && (sub === 'list' || !sub)) {
+      console.log(JSON.stringify({ goals: core.goals.listGoals(values.project) }, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'create') {
+      if (!values.project || !values.title || !values.desc) {
+        throw new Error('Usage: goal create --project <id> --title <t> --desc <d> [--harness <plannerId>] [--file <blueprint.json|->] [--max-slots <n>]');
+      }
+      let nodes: GoalBlueprintNodeInput[] | undefined;
+      let fileBudget: Partial<GoalBudgetEnvelope> | undefined;
+      if (values.file) {
+        const raw = values.file === '-' ? readFileSync(0, 'utf8') : readFileSync(values.file, 'utf8');
+        const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as unknown;
+        if (Array.isArray(parsed)) {
+          nodes = parsed as GoalBlueprintNodeInput[];
+        } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { nodes?: unknown }).nodes)) {
+          nodes = (parsed as { nodes: GoalBlueprintNodeInput[] }).nodes;
+          if ((parsed as { budget?: Partial<GoalBudgetEnvelope> }).budget) {
+            fileBudget = (parsed as { budget: Partial<GoalBudgetEnvelope> }).budget;
+          }
+        } else {
+          throw new Error('Blueprint file must be a JSON array of nodes or { nodes: [...] }');
+        }
+      }
+      const budget: Partial<GoalBudgetEnvelope> = {
+        ...(fileBudget ?? {}),
+        ...(values['max-slots'] ? { goalMaxSlots: Number(values['max-slots']) } : {}),
+      };
+      const detail = await core.goals.createGoal({
+        projectId: values.project,
+        title: values.title,
+        objective: values.desc,
+        plannerHarnessId: values.harness,
+        nodes,
+        ...(Object.keys(budget).length > 0 ? { budget } : {}),
+      });
+      console.log(JSON.stringify(detail, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'plan') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal plan <goalId> [--harness <id>] [--feedback <text>]');
+      const planned = await core.goals.planGoal(goalId, {
+        plannerHarnessId: values.harness,
+        feedback: values.feedback,
+      });
+      console.log(JSON.stringify(planned, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'approve') {
+      const goalId = positionals[2];
+      if (!goalId || !values.version) throw new Error('Usage: goal approve <goalId> --version <v> [--wait]');
+      let detail = await core.goals.approveAndStart(goalId, Number(values.version));
+      if (values.wait) {
+        core.start();
+        detail = await core.goals.waitForGoalSettled(goalId, 30 * 60_000);
+      }
+      console.log(JSON.stringify(detail, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'status') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal status <goalId>');
+      console.log(JSON.stringify(core.goals.getGoalDetail(goalId), null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'stop') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal stop <goalId>');
+      console.log(JSON.stringify(core.goals.stopGoal(goalId), null, 2));
       return;
     }
 

@@ -18,6 +18,13 @@ export const state = {
   suiteDetail: null,
   selectedBatchId: null,
   batchReport: null,
+  selectedGoalId: null,
+  goalDetail: null,
+  goalDraftGoalId: null,
+  goalDraftVersion: null,
+  goalDraftBudgetSlots: null,
+  goalDraftNodes: null,
+  goalDraftDirty: false,
   cursor: 0,
   ws: null,
   wsStatus: 'connecting',
@@ -38,6 +45,8 @@ export const hooks = {
   switchView: (_view) => {},
   renderTaskList: () => {},
   renderTaskDetail: () => {},
+  renderGoalsList: () => {},
+  renderGoalDetail: () => {},
   renderHarnessesView: () => {},
   renderEvalSuitesList: () => {},
   renderEvalDetail: () => {},
@@ -46,6 +55,7 @@ export const hooks = {
   closeWebSocket: () => {},
   loadOverview: async (_options) => {},
   openNewTaskModal: () => {},
+  openNewGoalModal: () => {},
   openHarnessModal: (_existing) => {},
   openAgentModal: (_existing) => {},
   openNewProjectModal: () => {},
@@ -69,6 +79,13 @@ export function resetState() {
   state.suiteDetail = null;
   state.selectedBatchId = null;
   state.batchReport = null;
+  state.selectedGoalId = null;
+  state.goalDetail = null;
+  state.goalDraftGoalId = null;
+  state.goalDraftVersion = null;
+  state.goalDraftBudgetSlots = null;
+  state.goalDraftNodes = null;
+  state.goalDraftDirty = false;
   state.cursor = 0;
   state.wsStatus = 'connecting';
   state.wsBackoffMs = 1000;

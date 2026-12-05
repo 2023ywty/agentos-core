@@ -15,11 +15,12 @@ import {
 } from './js/dom.js';
 import { closeWebSocket, connectWebSocket } from './js/realtime.js';
 import { hooks, resetState, state } from './js/state.js';
-import { loadAudit, loadBatchReport, loadOverview, loadSuiteDetail, loadTaskDetail } from './js/store.js';
+import { loadAudit, loadBatchReport, loadGoalDetail, loadOverview, loadSuiteDetail, loadTaskDetail } from './js/store.js';
 import { openAgentModal } from './js/views/agents.js';
 import { renderAuditView } from './js/views/audit.js';
 import { openNewEvalSuiteModal } from './js/views/evals-modals.js';
 import { renderEvalDetail, renderEvalSuitesList } from './js/views/evals.js';
+import { openNewGoalModal, renderGoalDetail, renderGoalsList } from './js/views/goals.js';
 import { openHarnessModal, openRecordCapabilityModal, renderHarnessesView } from './js/views/harnesses.js';
 import { openNewProjectModal, openNewScheduleModal } from './js/views/projects.js';
 import { openNewTaskModal } from './js/views/workbench-modals.js';
@@ -31,6 +32,8 @@ hooks.renderActiveView = renderActiveView;
 hooks.switchView = switchView;
 hooks.renderTaskList = renderTaskList;
 hooks.renderTaskDetail = renderTaskDetail;
+hooks.renderGoalsList = renderGoalsList;
+hooks.renderGoalDetail = renderGoalDetail;
 hooks.renderHarnessesView = renderHarnessesView;
 hooks.renderEvalSuitesList = renderEvalSuitesList;
 hooks.renderEvalDetail = renderEvalDetail;
@@ -39,6 +42,7 @@ hooks.connectWebSocket = connectWebSocket;
 hooks.closeWebSocket = closeWebSocket;
 hooks.loadOverview = loadOverview;
 hooks.openNewTaskModal = openNewTaskModal;
+hooks.openNewGoalModal = openNewGoalModal;
 hooks.openHarnessModal = openHarnessModal;
 hooks.openAgentModal = openAgentModal;
 hooks.openNewProjectModal = openNewProjectModal;
@@ -64,6 +68,8 @@ function wireEvents() {
       await loadOverview({ quiet: true });
       if (state.view === 'workbench' && state.selectedTaskId) {
         await loadTaskDetail(state.selectedTaskId, { keepRun: true, quiet: true });
+      } else if (state.view === 'goals' && state.selectedGoalId) {
+        await loadGoalDetail(state.selectedGoalId, { quiet: true });
       } else if (state.view === 'evals' && state.selectedSuiteId) {
         await loadSuiteDetail(state.selectedSuiteId, { keepBatch: true, quiet: true });
       } else if (state.view === 'audit') {
@@ -174,6 +180,7 @@ export {
   switchView,
   loadOverview,
   loadTaskDetail,
+  loadGoalDetail,
   loadSuiteDetail,
   loadBatchReport,
   formatRunTokens,

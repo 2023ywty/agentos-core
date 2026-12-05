@@ -54,6 +54,7 @@ export interface RunExecutorDeps {
   approvalTtlMs: number;
   lockLeaseMs: number;
   getTask: (id: string) => TaskRow;
+  onRunSettled?: (runId: string) => void;
 }
 
 /**
@@ -218,6 +219,7 @@ export class RunExecutor {
           : this.executeRun(selected.run, exec, abort.signal)
       ).finally(() => {
         this.executions.delete(selected.run.id);
+        this.deps.onRunSettled?.(selected.run.id);
         this.kick();
       });
     }

@@ -6,9 +6,11 @@ import { state } from './state.js';
 import {
   getFilteredAgents,
   getFilteredEvalSuites,
+  getFilteredGoals,
   getFilteredTasks,
   getFilteredTodos,
   loadAudit,
+  loadGoalDetail,
   loadSuiteDetail,
   runInitDomesticPresets,
 } from './store.js';
@@ -17,6 +19,7 @@ import { renderAuditView } from './views/audit.js';
 import { renderDecisionsView } from './views/decisions.js';
 import { openNewEvalSuiteModal } from './views/evals-modals.js';
 import { renderEvalsView } from './views/evals.js';
+import { openNewGoalModal, renderGoalsView } from './views/goals.js';
 import { openHarnessModal, renderHarnessesView } from './views/harnesses.js';
 import { openNewProjectModal, renderProjectsView } from './views/projects.js';
 import { openNewTaskModal } from './views/workbench-modals.js';
@@ -43,6 +46,8 @@ export function renderChrome() {
 
   // Nav counts
   $('nav-tasks-count').textContent = String(getFilteredTasks().length);
+  const goalsBadge = $('nav-goals-count');
+  if (goalsBadge) goalsBadge.textContent = String(getFilteredGoals().length);
   const pendingCount = getFilteredTodos().length;
   const decBadge = $('nav-decisions-count');
   decBadge.textContent = String(pendingCount);
@@ -70,6 +75,14 @@ export function renderHeaderActions() {
       class: 'btn btn-primary',
       text: '+ 新建任务',
       onClick: () => openNewTaskModal(),
+    }));
+  } else if (state.view === 'goals') {
+    box.appendChild(el('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      dataset: { action: 'new-goal' },
+      text: '+ 新建目标',
+      onClick: () => openNewGoalModal(),
     }));
   } else if (state.view === 'harnesses') {
     box.appendChild(el('button', {
@@ -122,6 +135,13 @@ export function switchView(view) {
   renderHeaderActions();
   if (view === 'audit') {
     loadAudit();
+  } else if (view === 'goals') {
+    const goals = getFilteredGoals();
+    if (!state.selectedGoalId && goals.length > 0) {
+      void loadGoalDetail(goals[0].id);
+    } else if (state.selectedGoalId) {
+      void loadGoalDetail(state.selectedGoalId, { quiet: true });
+    }
   } else if (view === 'evals') {
     const suites = getFilteredEvalSuites();
     if (!state.selectedSuiteId && suites.length > 0) {
@@ -136,6 +156,8 @@ export function renderActiveView() {
   if (state.view === 'workbench') {
     renderTaskList();
     renderTaskDetail();
+  } else if (state.view === 'goals') {
+    renderGoalsView();
   } else if (state.view === 'decisions') {
     renderDecisionsView();
   } else if (state.view === 'harnesses') {

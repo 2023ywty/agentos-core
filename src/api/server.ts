@@ -63,6 +63,34 @@ const SkillSchema = z.object({
   content: z.string().max(16 * 1024),
 }).strict();
 
+const GoalBudgetSchema = z.object({
+  goalMaxSlots: z.number().int().min(1).max(16).optional(),
+  maxNodes: z.number().int().min(1).max(20).optional(),
+  maxWallMs: z.number().int().min(10_000).max(24 * 60 * 60_000).optional(),
+  maxCostMicroUsd: z.number().int().nonnegative().nullable().optional(),
+  maxTransientRetries: z.number().int().min(0).max(5).optional(),
+  maxReworkAttempts: z.number().int().min(0).max(5).optional(),
+  maxConflictResolveRounds: z.number().int().min(0).max(5).optional(),
+}).strict();
+
+const GoalBlueprintNodeSchema = z.object({
+  nodeKey: z.string().trim().min(1).max(64),
+  title: z.string().trim().min(1).max(160),
+  objective: z.string().trim().min(1).max(16_000),
+  deliverable: z.string().max(4_000).optional(),
+  outputMode: z.enum(['workspace', 'artifact']).optional(),
+  criticality: z.enum(['critical', 'optional']).optional(),
+  contextMode: z.enum(['isolated', 'upstream-summary', 'blind-diff']).optional(),
+  dependsOn: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  harnessId: z.string().trim().min(1).max(64),
+  fallbackHarnessId: z.string().trim().min(1).max(64).nullable().optional(),
+  agentId: z.string().uuid().nullable().optional(),
+  agentVersion: z.number().int().positive().nullable().optional(),
+  acceptanceKind: z.enum(ACCEPTANCE_KINDS).optional(),
+  scopeHints: z.array(z.string().trim().min(1).max(260)).max(64).optional(),
+  checks: z.array(EvalCheckSchema).max(20).optional(),
+}).strict();
+
 const Schemas = {
   login: z.object({ token: z.string().min(1).max(256) }).strict(),
   projectCreate: z.object({
@@ -254,6 +282,39 @@ const Schemas = {
   }).strict(),
   backupRestore: z.object({
     targetDir: z.string().trim().min(1).max(500).optional(),
+  }).strict(),
+  goalCreate: z.object({
+    projectId: z.string().uuid(),
+    title: z.string().trim().min(1).max(160),
+    objective: z.string().trim().min(1).max(16_000),
+    plannerHarnessId: z.string().trim().min(1).max(64).nullable().optional(),
+    resolverHarnessId: z.string().trim().min(1).max(64).nullable().optional(),
+    budget: GoalBudgetSchema.optional(),
+    nodes: z.array(GoalBlueprintNodeSchema).max(20).optional(),
+    autoPlan: z.boolean().optional(),
+  }).strict(),
+  goalPlan: z.object({
+    plannerHarnessId: z.string().trim().min(1).max(64).optional(),
+    feedback: z.string().max(8_000).optional(),
+  }).strict(),
+  goalBlueprintUpdate: z.object({
+    version: z.number().int().positive(),
+    title: z.string().trim().min(1).max(160).optional(),
+    objective: z.string().trim().min(1).max(16_000).optional(),
+    plannerHarnessId: z.string().trim().min(1).max(64).nullable().optional(),
+    resolverHarnessId: z.string().trim().min(1).max(64).nullable().optional(),
+    budget: GoalBudgetSchema.optional(),
+    nodes: z.array(GoalBlueprintNodeSchema).min(1).max(20),
+  }).strict(),
+  goalApprove: z.object({
+    version: z.number().int().positive(),
+  }).strict(),
+  goalNodeRetry: z.object({
+    harnessId: z.string().trim().min(1).max(64).optional(),
+    instruction: z.string().max(8_000).optional(),
+  }).strict(),
+  goalAccept: z.object({
+    decidedBy: z.string().trim().min(1).max(120).default('owner'),
   }).strict(),
 };
 
@@ -540,6 +601,7 @@ export async function startServer(
           pendingTodos: core.listPendingTodos(),
           schedules: core.scheduler.list(),
           evalSuites: core.evals.listSuites(),
+          goals: core.goals.listGoals(),
           digest: core.buildAttentionDigest(),
           cursor: core.events.bounds().latest,
         }, requestId);
@@ -866,6 +928,70 @@ export async function startServer(
       match = /^\/api\/v1\/evals\/batches\/([^/]+)$/.exec(path);
       if (method === 'GET' && match) {
         sendJson(res, 200, await core.evals.getBatchReport(match[1]!), requestId);
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/goals') {
+        const projectId = url.searchParams.get('project') ?? url.searchParams.get('projectId') ?? undefined;
+        sendJson(res, 200, { goals: core.goals.listGoals(projectId) }, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/goals') {
+        const input = await readJsonBody(req, Schemas.goalCreate);
+        const detail = await core.goals.createGoal(input);
+        sendJson(res, 201, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/plan$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalPlan);
+        const planned = await core.goals.planGoal(match[1]!, input);
+        sendJson(res, 200, planned, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/blueprint$/.exec(path);
+      if (method === 'POST' && match) {
+        const { version, ...rest } = await readJsonBody(req, Schemas.goalBlueprintUpdate);
+        const detail = core.goals.updateBlueprint(match[1]!, version, rest);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/approve$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalApprove);
+        const detail = await core.goals.approveAndStart(match[1]!, input.version);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/retry$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalNodeRetry);
+        const detail = await core.goals.retryNode(match[1]!, match[2]!, input);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/skip$/.exec(path);
+      if (method === 'POST' && match) {
+        const detail = await core.goals.skipNode(match[1]!, match[2]!);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/stop$/.exec(path);
+      if (method === 'POST' && match) {
+        const detail = core.goals.stopGoal(match[1]!);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/accept$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalAccept);
+        const detail = core.goals.acceptGoal(match[1]!, input.decidedBy);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)$/.exec(path);
+      if (method === 'GET' && match) {
+        sendJson(res, 200, core.goals.getGoalDetail(match[1]!), requestId);
         return;
       }
 

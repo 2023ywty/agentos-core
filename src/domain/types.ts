@@ -457,6 +457,140 @@ export interface BackupManifest {
   sha256: string;
 }
 
+export type GoalState =
+  | 'drafting'
+  | 'awaiting_approval'
+  | 'running'
+  | 'reducing'
+  | 'conflict_escalated'
+  | 'partial_failed'
+  | 'review_required'
+  | 'completed'
+  | 'halted_budget'
+  | 'cancelled';
+
+export type GoalNodeState =
+  | 'pending'
+  | 'ready'
+  | 'running'
+  | 'retrying'
+  | 'succeeded'
+  | 'degraded'
+  | 'failed'
+  | 'blocked'
+  | 'blocked_safety'
+  | 'skipped';
+
+export type GoalOutputMode = 'workspace' | 'artifact';
+export type GoalCriticality = 'critical' | 'optional';
+export type GoalContextMode = 'isolated' | 'upstream-summary' | 'blind-diff';
+export type GoalFailureCategory =
+  | 'transient'
+  | 'truth_failed'
+  | 'conflict'
+  | 'safety_denied'
+  | 'budget_or_cancelled';
+
+export interface GoalBudgetEnvelope {
+  goalMaxSlots: number;
+  maxNodes: number;
+  maxWallMs: number;
+  maxCostMicroUsd?: number | null;
+  maxTransientRetries: number;
+  maxReworkAttempts: number;
+  maxConflictResolveRounds: number;
+}
+
+export interface GoalBlueprintNodeInput {
+  nodeKey: string;
+  title: string;
+  objective: string;
+  deliverable?: string;
+  outputMode?: GoalOutputMode;
+  criticality?: GoalCriticality;
+  contextMode?: GoalContextMode;
+  dependsOn?: string[];
+  harnessId: string;
+  fallbackHarnessId?: string | null;
+  agentId?: string | null;
+  agentVersion?: number | null;
+  acceptanceKind?: AcceptanceKind;
+  scopeHints?: string[];
+  checks?: EvalCheckSpec[];
+}
+
+export interface GoalRow {
+  id: string;
+  project_id: string;
+  title: string;
+  objective: string;
+  base_sha: string;
+  state: GoalState;
+  planner_harness_id: string | null;
+  resolver_harness_id: string | null;
+  budget_json: string;
+  merged_tree_sha: string | null;
+  summary_markdown: string | null;
+  verdict: TruthVerdictLevel | null;
+  error: string | null;
+  version: number;
+  dispatch_paused: number;
+  created_at: number;
+  started_at: number | null;
+  ended_at: number | null;
+}
+
+export interface GoalNodeRow {
+  id: string;
+  goal_id: string;
+  ordinal: number;
+  node_key: string;
+  title: string;
+  objective: string;
+  deliverable: string;
+  output_mode: GoalOutputMode;
+  criticality: GoalCriticality;
+  context_mode: GoalContextMode;
+  harness_id: string;
+  fallback_harness_id: string | null;
+  agent_id: string | null;
+  agent_version: number | null;
+  acceptance_kind: AcceptanceKind;
+  scope_hints_json: string;
+  checks_json: string;
+  task_id: string | null;
+  latest_run_id: string | null;
+  state: GoalNodeState;
+  attempt_count: number;
+  rework_count: number;
+  failure_category: GoalFailureCategory | null;
+  failure_detail: string | null;
+  artifact_text: string | null;
+  result_tree_sha: string | null;
+  created_at: number;
+  started_at: number | null;
+  ended_at: number | null;
+}
+
+export interface GoalNodeEdgeRow {
+  goal_id: string;
+  from_node_id: string;
+  to_node_id: string;
+}
+
+export interface GoalMergeAttemptRow {
+  id: string;
+  goal_id: string;
+  round: number;
+  strategy: 'deterministic' | 'ai_resolve';
+  conflict_files_json: string;
+  resolver_run_id: string | null;
+  result_tree_sha: string | null;
+  state: 'running' | 'succeeded' | 'conflict' | 'failed';
+  detail: string | null;
+  created_at: number;
+}
+
 export function currentEnvPlatform(): EnvPlatform {
   if (process.platform === 'win32') return 'win32';
   if (process.platform === 'darwin') return 'darwin';

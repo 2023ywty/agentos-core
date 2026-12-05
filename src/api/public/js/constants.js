@@ -7,6 +7,10 @@ export const VIEW_META = {
     title: '工作台',
     subtitle: '按任务审阅交付 Diff、宿主实证时间线、Checkpoint 分叉与多 Harness 对比实验',
   },
+  goals: {
+    title: '目标团队',
+    subtitle: '由 Commander 按语义拆解高层目标为有向无环图（DAG），经人工微调批准后复用工作树与真值门并发协作执行',
+  },
   decisions: {
     title: '决策中心',
     subtitle: '统一处理待审批写入提案与外部副作用工具调用，所有审批强制携带 acceptance_kind 与摘要校验',

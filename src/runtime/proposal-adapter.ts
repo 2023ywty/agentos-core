@@ -14,7 +14,7 @@ const ProposalOutputSchema = z.object({
   ).max(32),
 }).strict();
 
-function extractTextFromApiResponse(payload: Record<string, unknown>): string {
+export function extractTextFromApiResponse(payload: Record<string, unknown>): string {
   // OpenAI / DeepSeek Responses API format (`output_text` or `output[].content[].text`)
   if (typeof payload.output_text === 'string' && payload.output_text.trim()) {
     return payload.output_text;

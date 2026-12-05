@@ -33,7 +33,7 @@ async function initTempGitRepo(root: string): Promise<string> {
 
 describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-Platform Backup', () => {
   it('upgrades a live v4 SQLite database to v5 without losing existing rows', () => {
-    assert.equal(SCHEMA_VERSION, 5);
+    assert.equal(SCHEMA_VERSION, 6);
     const db = new DatabaseSync(':memory:');
     try {
       for (let i = 0; i < 4; i += 1) {
@@ -47,7 +47,7 @@ describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-
       `).run();
 
       migrateSchema(db);
-      assert.equal(assertStorageSchema(db), 5);
+      assert.equal(assertStorageSchema(db), 6);
       const row = db.prepare('SELECT name, version, truth_profile_json FROM projects WHERE id = ?').get('p1') as {
         name: string;
         version: number;
@@ -473,7 +473,7 @@ describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-
       });
       assert.equal(createRes.status, 201);
       const created = (await createRes.json()) as { manifest: { id: string; schemaVersion: number; sha256: string }; path: string };
-      assert.equal(created.manifest.schemaVersion, 5);
+      assert.equal(created.manifest.schemaVersion, 6);
 
       const listRes = await fetch(`${apiSrv.origin}/api/v1/system/backups`, { headers });
       const listed = (await listRes.json()) as { snapshots: Array<{ id: string; damaged: boolean }> };

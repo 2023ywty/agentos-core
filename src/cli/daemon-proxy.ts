@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { FeishuReceiveIdType } from '../channels/feishu/client.js';
-import type { AcceptanceKind, AdapterKind } from '../domain/types.js';
+import type { AcceptanceKind, AdapterKind, GoalBlueprintNodeInput } from '../domain/types.js';
 import type { WorktreeGcConfig } from '../core/worktree-gc.js';
 import type { DaemonClient } from './daemon-client.js';
 
@@ -489,6 +489,100 @@ export async function dispatchViaDaemon(
       `/api/v1/system/backups/${encodeURIComponent(id)}/restore`,
       values.out ? { targetDir: resolve(values.out) } : {},
       { timeoutMs: 120_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && (sub === 'list' || !sub)) {
+    const qs = values.project ? `?project=${encodeURIComponent(values.project)}` : '';
+    const res = await client.getJson<{ goals: unknown[] }>(`/api/v1/goals${qs}`);
+    console.log(JSON.stringify({ via: 'daemon', goals: res.goals }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'create') {
+    if (!values.project || !values.title || !values.desc) {
+      throw new Error('Usage: goal create --project <id> --title <t> --desc <d> [--harness <plannerId>] [--file <blueprint.json|->] [--max-slots <n>]');
+    }
+    let nodes: GoalBlueprintNodeInput[] | undefined;
+    let fileBudget: Record<string, unknown> | undefined;
+    if (values.file) {
+      const raw = values.file === '-' ? readFileSync(0, 'utf8') : readFileSync(values.file, 'utf8');
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as unknown;
+      if (Array.isArray(parsed)) {
+        nodes = parsed as GoalBlueprintNodeInput[];
+      } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { nodes?: unknown }).nodes)) {
+        nodes = (parsed as { nodes: GoalBlueprintNodeInput[] }).nodes;
+        if ((parsed as { budget?: Record<string, unknown> }).budget) {
+          fileBudget = (parsed as { budget: Record<string, unknown> }).budget;
+        }
+      } else {
+        throw new Error('Blueprint file must be a JSON array of nodes or { nodes: [...] }');
+      }
+    }
+    const budget = {
+      ...(fileBudget ?? {}),
+      ...(values['max-slots'] ? { goalMaxSlots: Number(values['max-slots']) } : {}),
+    };
+    const res = await client.postJson<Record<string, unknown>>(
+      '/api/v1/goals',
+      {
+        projectId: values.project,
+        title: values.title,
+        objective: values.desc,
+        ...(values.harness ? { plannerHarnessId: values.harness } : {}),
+        ...(nodes ? { nodes } : {}),
+        ...(Object.keys(budget).length > 0 ? { budget } : {}),
+      },
+      { timeoutMs: 180_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'plan') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal plan <goalId> [--harness <id>] [--feedback <text>]');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/plan`,
+      {
+        ...(values.harness ? { plannerHarnessId: values.harness } : {}),
+        ...(values.feedback ? { feedback: values.feedback } : {}),
+      },
+      { timeoutMs: 180_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'approve') {
+    const goalId = positionals[2];
+    if (!goalId || !values.version) throw new Error('Usage: goal approve <goalId> --version <v>');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/approve`,
+      { version: Number(values.version) },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'status') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal status <goalId>');
+    const res = await client.getJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}`,
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'stop') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal stop <goalId>');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/stop`,
+      {},
     );
     console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
     return true;

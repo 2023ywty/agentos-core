@@ -45,6 +45,11 @@ export function getFilteredEvalSuites() {
   return state.projectFilter ? suites.filter((s) => s.project_id === state.projectFilter) : suites;
 }
 
+export function getFilteredGoals() {
+  const goals = state.overview?.goals ?? [];
+  return state.projectFilter ? goals.filter((g) => g.project_id === state.projectFilter) : goals;
+}
+
 export async function loadOverview(options = {}) {
   const data = await api('/api/v1/overview');
   state.overview = data;
@@ -191,6 +196,19 @@ export async function loadBatchReport(batchId, options = {}) {
     if (state.view === 'evals') hooks.renderEvalDetail();
   } catch (err) {
     if (!options.quiet) toast(err.message || '加载评估批次报告失败', 'danger');
+  }
+}
+
+export async function loadGoalDetail(goalId, options = {}) {
+  state.selectedGoalId = goalId;
+  if (state.view === 'goals') hooks.renderGoalsList();
+  try {
+    const detail = await api(`/api/v1/goals/${encodeURIComponent(goalId)}`);
+    if (!state.authenticated) return;
+    state.goalDetail = detail;
+    if (state.view === 'goals') hooks.renderGoalDetail();
+  } catch (err) {
+    if (!options.quiet) toast(err.message || '加载目标团队详情失败', 'danger');
   }
 }
 

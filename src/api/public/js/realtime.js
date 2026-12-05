@@ -2,7 +2,7 @@
 
 import { $ } from './dom.js';
 import { state } from './state.js';
-import { loadAudit, loadOverview, loadSuiteDetail, loadTaskDetail } from './store.js';
+import { loadAudit, loadGoalDetail, loadOverview, loadSuiteDetail, loadTaskDetail } from './store.js';
 
 export function setWsStatus(status) {
   state.wsStatus = status;
@@ -46,6 +46,8 @@ export function scheduleRefreshFromEvents() {
       await loadOverview({ quiet: true });
       if (state.view === 'workbench' && state.selectedTaskId) {
         await loadTaskDetail(state.selectedTaskId, { keepRun: true, quiet: true });
+      } else if (state.view === 'goals' && state.selectedGoalId) {
+        await loadGoalDetail(state.selectedGoalId, { quiet: true });
       } else if (state.view === 'evals' && state.selectedSuiteId) {
         await loadSuiteDetail(state.selectedSuiteId, { keepBatch: true, quiet: true });
       } else if (state.view === 'audit') {

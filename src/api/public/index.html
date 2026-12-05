@@ -67,6 +67,10 @@
             <span>工作台</span>
             <span id="nav-tasks-count" class="nav-count">0</span>
           </button>
+          <button type="button" class="nav-item" data-view="goals">
+            <span>目标团队</span>
+            <span id="nav-goals-count" class="nav-count">0</span>
+          </button>
           <button type="button" class="nav-item" data-view="decisions">
             <span>决策中心</span>
             <span id="nav-decisions-count" class="nav-count nav-count-alert hidden">0</span>
@@ -148,6 +152,25 @@
               <div class="empty-state">
                 <h3>选择一个任务</h3>
                 <p class="muted">从左侧列表点击任务以查看 Diff、证据来源、Checkpoint 时间线和交付操作，或点击右上角「新建任务」。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 1b: Goals (Multi-Agent Goal Teams) -->
+        <section id="view-goals" class="view-pane hidden">
+          <div class="workbench-grid">
+            <div class="panel task-list-panel">
+              <div class="panel-header">
+                <h3>目标列表</h3>
+              </div>
+              <div id="goals-list" class="task-list"></div>
+            </div>
+
+            <div id="goal-detail-panel" class="panel task-detail-panel">
+              <div class="empty-state">
+                <h3>选择一个目标团队</h3>
+                <p class="muted">从左侧选择目标查看 DAG 拓扑、微调子目标蓝图、观察并发进度，或点击右上角「+ 新建目标」。</p>
               </div>
             </div>
           </div>
