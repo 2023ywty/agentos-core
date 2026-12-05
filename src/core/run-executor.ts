@@ -524,6 +524,14 @@ export class RunExecutor {
             exitCode: ev.exitCode,
             outputSummary: ev.outputSummary,
           });
+        } else if (ev.kind === 'policy_violation') {
+          audit.denied('runtime', ev.operation, ev.denial, { runId: run.id });
+          this.appendRunEvent(run.id, 'error', 'client-executed', {
+            message: ev.message,
+            denial: ev.denial,
+            toolName: ev.toolName,
+            callId: ev.callId ?? null,
+          });
         } else if (ev.kind === 'usage') {
           costMicroUsd += ev.costMicroUsd ?? 0;
           if (ev.source === 'provider-usage') {
@@ -578,6 +586,44 @@ export class RunExecutor {
         for (const edit of edits) {
           checkPathScope(edit.path, allowedPaths, 'byte-review');
         }
+        const usageSummary = resolveUsageSummary();
+        // Zero-change proposal (`edits.length === 0`): complete directly into review_required without creating an empty approval!
+        if (edits.length === 0) {
+          const endTs = now();
+          storage.transaction(() => {
+            this.appendRunEvent(
+              run.id,
+              'terminal',
+              'client-executed',
+              { summary: output.summary, noChanges: true },
+              { treeSha: undefined, ignoredTouched: [] },
+            );
+            storage.db.prepare(`
+              UPDATE task_runs
+              SET state = 'succeeded', result_tree_sha = NULL, summary = ?,
+                  ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
+              WHERE id = ?
+            `).run(
+              output.summary,
+              endTs,
+              endTs - startTs,
+              usageSummary.tokenIn,
+              usageSummary.tokenOut,
+              usageSummary.tokenSource,
+              costMicroUsd,
+              run.id,
+            );
+            storage.db.prepare("UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?").run(task.id);
+            events.emit({
+              type: 'task.review_required',
+              projectId: run.project_id,
+              taskId: run.task_id,
+              runId: run.id,
+              payload: { treeSha: null, noChanges: true, ignoredTouched: [] },
+            });
+          });
+          return;
+        }
         const proposalPayload = {
           edits,
           summary: output.summary,
@@ -602,7 +648,6 @@ export class RunExecutor {
             JSON.stringify(proposalPayload),
             ts + approvalTtlMs,
           );
-          const usageSummary = resolveUsageSummary();
           storage.db.prepare(`
             UPDATE task_runs
             SET state = 'waiting_approval', summary = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
@@ -676,11 +721,15 @@ export class RunExecutor {
       if (error instanceof CoreError && error.denial) {
         audit.denied('runtime', 'execute_run', error.denial, { runId: run.id });
       }
+      const rawPartial = (error as { partialSummary?: unknown } | null)?.partialSummary;
+      const partialSummary = typeof rawPartial === 'string' && rawPartial.trim()
+        ? rawPartial.trim().slice(0, 8_000)
+        : null;
       const msg = error instanceof Error ? error.message.slice(0, 500) : String(error);
       if (signal.aborted) {
-        this.cancelOrInterruptRun(run, this.stopping ? 'interrupted' : 'cancelled', msg, startTs);
+        this.cancelOrInterruptRun(run, this.stopping ? 'interrupted' : 'cancelled', msg, startTs, partialSummary);
       } else {
-        this.failRun(run, msg, startTs);
+        this.failRun(run, msg, startTs, partialSummary);
       }
     } finally {
       clearInterval(leaseTimer);
@@ -793,21 +842,24 @@ export class RunExecutor {
     }
   }
 
-  private failRun(run: TaskRunRow, message: string, startTs: number): void {
+  private failRun(run: TaskRunRow, message: string, startTs: number, partialSummary: string | null = null): void {
     const { storage, events, now } = this.deps;
     const ts = now();
     storage.transaction(() => {
-      this.appendRunEvent(run.id, 'error', 'client-executed', { message });
+      this.appendRunEvent(run.id, 'error', 'client-executed', {
+        message,
+        ...(partialSummary ? { partialSummary } : {}),
+      });
       storage.db.prepare(
-        "UPDATE task_runs SET state = 'failed', error = ?, ended_at = ?, duration_ms = ? WHERE id = ?",
-      ).run(message, ts, ts - startTs, run.id);
+        "UPDATE task_runs SET state = 'failed', error = ?, summary = COALESCE(?, summary), ended_at = ?, duration_ms = ? WHERE id = ?",
+      ).run(message, partialSummary, ts, ts - startTs, run.id);
       storage.db.prepare("UPDATE tasks SET state = 'failed', version = version + 1 WHERE id = ?").run(run.task_id);
       events.emit({
         type: 'run.failed',
         projectId: run.project_id,
         taskId: run.task_id,
         runId: run.id,
-        payload: { message },
+        payload: { message, hasPartialSummary: Boolean(partialSummary) },
       });
     });
   }
@@ -817,14 +869,19 @@ export class RunExecutor {
     state: 'cancelled' | 'interrupted',
     message: string,
     startTs: number,
+    partialSummary: string | null = null,
   ): void {
     const { storage, events, now } = this.deps;
     const ts = now();
     storage.transaction(() => {
-      this.appendRunEvent(run.id, 'error', 'client-executed', { message, state });
+      this.appendRunEvent(run.id, 'error', 'client-executed', {
+        message,
+        state,
+        ...(partialSummary ? { partialSummary } : {}),
+      });
       storage.db.prepare(
-        'UPDATE task_runs SET state = ?, error = ?, ended_at = ?, duration_ms = ? WHERE id = ?',
-      ).run(state, message, ts, ts - startTs, run.id);
+        'UPDATE task_runs SET state = ?, error = ?, summary = COALESCE(?, summary), ended_at = ?, duration_ms = ? WHERE id = ?',
+      ).run(state, message, partialSummary, ts, ts - startTs, run.id);
       const taskState = state === 'interrupted' ? 'blocked' : 'cancelled';
       storage.db.prepare('UPDATE tasks SET state = ?, version = version + 1 WHERE id = ?').run(taskState, run.task_id);
       events.emit({

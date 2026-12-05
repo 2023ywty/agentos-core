@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path';
-import { CoreError } from '../domain/errors.js';
+import { CoreError, type DenialReason } from '../domain/errors.js';
 import type {
   AcceptanceKind,
   AdapterKind,
@@ -36,7 +36,15 @@ export type RuntimeStreamEvent =
     }
   | { kind: 'verification'; command: string; exitCode: number; outputSummary: string; evidenceSource: EvidenceSource }
   | { kind: 'usage'; tokenIn: number; tokenOut: number; costMicroUsd?: number; source: 'provider-usage' | 'context-delta' }
-  | { kind: 'proposal'; edits: ProposedEdit[]; summary: string };
+  | { kind: 'proposal'; edits: ProposedEdit[]; summary: string }
+  | {
+      kind: 'policy_violation';
+      operation: string;
+      denial: DenialReason;
+      toolName: string;
+      callId?: string;
+      message: string;
+    };
 
 export interface PermissionBridge {
   requestToolApproval(input: {

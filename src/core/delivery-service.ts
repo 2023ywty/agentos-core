@@ -194,6 +194,10 @@ export class DeliveryService {
     }
 
     const project = projects.get(task.project_id);
+    const changedFiles = await ledger.listChangedFiles(project.workspace_root, run.run_base, run.result_tree_sha);
+    if (changedFiles.length === 0) {
+      throw new CoreError(422, `Run ${runId} produced zero file changes; refusing to create an empty commit/branch`);
+    }
     const branchName = options.branchName ?? `agentos/${task.id.slice(0, 8)}-${run.id.slice(0, 8)}`;
     const commitMsg = `agentos: ${task.title}\n\nTask-Id: ${task.id}\nRun-Id: ${run.id}\nRun-Base: ${run.run_base}\nTree-Sha: ${run.result_tree_sha}`;
 

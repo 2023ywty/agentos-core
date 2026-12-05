@@ -55,6 +55,28 @@ export function renderHarnessesView() {
               text: '编辑 / 升版本',
               onClick: () => openHarnessModal(h),
             }),
+            el('button', {
+              type: 'button',
+              class: h.enabled ? 'btn btn-ghost btn-sm' : 'btn btn-secondary btn-sm',
+              text: h.enabled ? '停用' : '重新启用',
+              onClick: async () => {
+                try {
+                  if (h.enabled) {
+                    await api(`/api/v1/harnesses/${encodeURIComponent(h.harnessId)}`, { method: 'DELETE' });
+                    toast(`已停用 Harness ${h.harnessId}`, 'ok');
+                  } else {
+                    await api(`/api/v1/harnesses/${encodeURIComponent(h.harnessId)}`, {
+                      method: 'POST',
+                      body: { version: h.version, enabled: true },
+                    });
+                    toast(`已重新启用 Harness ${h.harnessId}`, 'ok');
+                  }
+                  await loadOverview({ quiet: true });
+                } catch (err) {
+                  toast(err.message || '切换 Harness 状态失败', 'danger');
+                }
+              },
+            }),
           ]),
         ]),
       ]));

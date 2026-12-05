@@ -300,6 +300,18 @@ export function renderEvalDetail() {
         ]),
         ...row.cells.map((cell) => {
           if (!cell) return el('td', { text: '—' });
+          const enforcementMeta = cell.writeEnforcement === 'worktree-only-unverified'
+            ? { label: '绕过围栏', cls: 'badge-warn' }
+            : cell.writeEnforcement === 'client-fenced'
+              ? { label: '客户端围栏', cls: 'badge-ok' }
+              : cell.writeEnforcement === 'readonly-proposal'
+                ? { label: '只读提案', cls: 'badge-info' }
+                : null;
+          const tokenText = report.tokenComparison?.comparable === false
+            ? `口径: ${cell.tokenSource ?? '—'} · —`
+            : cell.tokenIn != null
+              ? `${cell.tokenIn}/${cell.tokenOut ?? 0} (${cell.tokenSource ?? '—'})`
+              : `口径: ${cell.tokenSource ?? '—'}`;
           return el('td', {}, [
             el('div', { class: 'stack-sm' }, [
               el('div', { class: 'row' }, [
@@ -307,6 +319,10 @@ export function renderEvalDetail() {
                 el('span', { class: 'mono text-sm', text: `${cell.passedChecks}/${cell.totalChecks}` }),
               ]),
               el('div', { class: 'text-sm muted mono', text: formatDuration(cell.durationMs) }),
+              el('div', { class: 'text-sm muted mono', text: tokenText }),
+              enforcementMeta
+                ? el('div', { class: 'row' }, [el('span', { class: `badge ${enforcementMeta.cls} mono`, text: enforcementMeta.label })])
+                : null,
               el('button', {
                 type: 'button',
                 class: 'btn btn-ghost btn-sm',

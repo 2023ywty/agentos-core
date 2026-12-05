@@ -1,4 +1,4 @@
-import { closeSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isAsyncFunction } from 'node:util/types';
@@ -108,7 +108,19 @@ export function openStorage(directory: string): StorageDatabase {
   } catch (error) {
     lock.close();
     if ((error as { errcode?: number }).errcode === 5) {
-      throw new Error('Data directory is already locked by another AgentOS instance', { cause: error });
+      let holderHint = ' (run "daemon status" to inspect)';
+      try {
+        const statePath = join(canonical, 'daemon-state.json');
+        if (existsSync(statePath)) {
+          const st = JSON.parse(readFileSync(statePath, 'utf8')) as { pid?: number; origin?: string };
+          if (typeof st.pid === 'number') {
+            holderHint = ` (held by daemon pid=${st.pid}${st.origin ? `, origin=${st.origin}` : ''}; run "daemon status" or omit --local to auto-proxy)`;
+          }
+        }
+      } catch {
+        // Ignore unreadable state file when formatting lock hint
+      }
+      throw new Error(`Data directory is already locked by another AgentOS instance${holderHint}`, { cause: error });
     }
     throw error;
   }

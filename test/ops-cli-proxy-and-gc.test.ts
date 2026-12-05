@@ -395,6 +395,10 @@ describe('Direction A Ops: Worktree Auto-GC, Storage Observability & CLI Auto-Pr
       });
       assert.equal(started.status.running, true);
       assert.equal(started.status.healthy, true);
+      // P1-3: --port 0 must persist the actual resolved port (> 0), never 0, into daemon-config.json
+      const savedCfg = daemon.readConfig();
+      assert.ok(savedCfg && savedCfg.port > 0, `Expected resolved port > 0 in daemon-config.json, got ${savedCfg?.port}`);
+      assert.equal(savedCfg.port, started.status.state!.port);
 
       const cliEntry = resolve(process.cwd(), 'dist', 'src', 'cli', 'main.js');
       const runCli = async (args: string[]) => {
@@ -446,13 +450,13 @@ describe('Direction A Ops: Worktree Auto-GC, Storage Observability & CLI Auto-Pr
       assert.equal(wtGc.dryRun, true);
       assert.equal(wtGc.removedCount, 0);
 
-      // Verify --local genuinely hits the daemon's exclusive lock (proving auto-proxy was what bypassed contention)
+      // Verify --local genuinely hits the daemon's exclusive lock AND reports holder PID/origin (P2-4)
       await assert.rejects(
         () => execFileAsync(process.execPath, [cliEntry, 'status', '--local', '--data-dir', dataDir], {
           timeout: 10_000,
           windowsHide: true,
         }),
-        /locked|already running|busy|SQLITE/i,
+        /held by daemon pid=\d+.*origin=http:\/\/127\.0\.0\.1:/i,
       );
 
       // Verify --require-daemon fails fast when no daemon runs for that dataDir
@@ -680,10 +684,52 @@ describe('Direction A Ops: Worktree Auto-GC, Storage Observability & CLI Auto-Pr
       const beforeAge = core.worktrees.inspect();
       assert.equal(beforeAge.worktrees.reviewRequiredCount, 0, 'Completed Eval worktrees must not stay trapped in review_required');
       assert.equal(beforeAge.worktrees.retentionCount, 2);
+      // P2-1 / P3: Default warnDiskMb is 512 (and audit.js uses step='1' so 1024 is never rejected)
+      assert.equal(beforeAge.config.warnDiskMb, 512);
+
+      // P1-1: Zero-change byte-review proposal must NOT create an empty waiting_approval, and zero-change applyRunToBranch must 422!
+      fake.setHarnessScript('zero-change-harness', {
+        summary: 'No changes needed after inspection',
+        steps: [{ op: 'proposal', summary: 'No changes needed', edits: [] }],
+      });
+      core.harnesses.create({ id: 'zero-change-harness', adapterKind: 'fake', name: 'Zero Change', binOrUrl: 'fake' });
+      const zeroProp = await core.submitTask({
+        projectId: project.id,
+        title: 'Inspect README (zero edits)',
+        description: 'Review only',
+        paths: ['README.md'],
+        acceptanceKind: 'byte-review',
+        harnessId: 'zero-change-harness',
+      }, 'zero-prop-1');
+      await core.waitForIdle();
+      const zeroDetail = core.getTaskDetail(zeroProp.taskId);
+      assert.equal(zeroDetail.task.state, 'review_required');
+      assert.equal(zeroDetail.runs[0]!.state, 'succeeded');
+      assert.equal(zeroDetail.runs[0]!.result_tree_sha, null);
+      assert.equal(zeroDetail.approvals.length, 0, 'Zero-change proposal must not create an empty approval');
+
+      fake.setHarnessScript('zero-evidence-harness', {
+        summary: 'Read-only inspection completed',
+        steps: [],
+      });
+      core.harnesses.create({ id: 'zero-evidence-harness', adapterKind: 'fake', name: 'Zero Evidence', binOrUrl: 'fake' });
+      const zeroEv = await core.submitTask({
+        projectId: project.id,
+        title: 'Read-only evidence check',
+        description: 'Do not edit files',
+        acceptanceKind: 'evidence-review',
+        harnessId: 'zero-evidence-harness',
+      }, 'zero-ev-1');
+      await core.waitForIdle();
+      core.acceptDelivery(zeroEv.taskId, zeroEv.runId, 'owner');
+      await assert.rejects(
+        () => core.applyRunToBranch(zeroEv.runId, { branchName: 'agentos/empty-should-fail' }),
+        /zero file changes/i,
+      );
 
       clock += 25 * 3_600_000;
       const gcRes = await core.worktrees.gc({ trigger: 'auto' });
-      assert.equal(gcRes.removedCount, 2, 'Auto-GC must reclaim completed Eval worktrees after retention TTL');
+      assert.ok(gcRes.removedCount >= 2, 'Auto-GC must reclaim completed Eval worktrees after retention TTL');
       // History & report remain 100% intact post-GC
       const postGcDiff = await core.getRunDiff(cell.runId);
       assert.ok(postGcDiff.diff.includes('v2-built'));

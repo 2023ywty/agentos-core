@@ -482,6 +482,7 @@ export class FeishuChannelService {
 
     if (!this.isOperatorAuthorized(openId, false)) {
       this.core.audit.denied(source, 'feishu:card_action', 'auth_required');
+      console.info(`[feishu] card_action denied (source=${source}, reason=unauthorized_operator)`);
       return {
         toast: { type: 'error', content: '无审批权限：当前飞书账号未在授权所有者名单中' },
       };
@@ -493,6 +494,7 @@ export class FeishuChannelService {
       const digest = String(value.digest ?? '');
       const decision = value.decision === 'approve' ? 'approve' : value.decision === 'reject' ? 'reject' : null;
       if (!approvalId || !digest || !decision) {
+        console.info(`[feishu] card_action invalid_params (action=decide_approval, approval=${approvalId.slice(0, 8) || 'missing'})`);
         return { toast: { type: 'error', content: '无效的审批回调参数' } };
       }
 
@@ -502,6 +504,7 @@ export class FeishuChannelService {
 
       try {
         const decided = this.core.decideApproval(approvalId, digest, decision, `feishu:${openId}`);
+        console.info(`[feishu] card_action ok (action=decide_approval, approval=${approvalId.slice(0, 8)}, decision=${decision}, state=${decided.state})`);
         return {
           toast: {
             type: 'success',
@@ -520,6 +523,8 @@ export class FeishuChannelService {
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : '审批处理失败';
+        const outcome = approvalRow && approvalRow.state !== 'pending' ? `skipped_already_${approvalRow.state}` : 'error';
+        console.info(`[feishu] card_action ${outcome} (action=decide_approval, approval=${approvalId.slice(0, 8)}, detail=${msg.slice(0, 120)})`);
         return {
           toast: { type: 'warning', content: msg.slice(0, 120) },
           ...(approvalRow && approvalRow.state !== 'pending'
@@ -550,6 +555,7 @@ export class FeishuChannelService {
       try {
         this.core.acceptDelivery(taskId, runId, `feishu:${openId}`);
         const task = this.core.getTask(taskId);
+        console.info(`[feishu] card_action ok (action=accept_delivery, task=${taskId.slice(0, 8)}, run=${runId.slice(0, 8)})`);
         return {
           toast: { type: 'success', content: '已验收该交付快照' },
           card: {
@@ -567,6 +573,7 @@ export class FeishuChannelService {
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : '验收失败';
+        console.info(`[feishu] card_action error (action=accept_delivery, task=${taskId.slice(0, 8)}, run=${runId.slice(0, 8)}, detail=${msg.slice(0, 120)})`);
         return { toast: { type: 'warning', content: msg.slice(0, 120) } };
       }
     }

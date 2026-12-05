@@ -221,7 +221,7 @@ AgentOS Core 内置零依赖 Windows 常驻方案，适合 7×24 挂机跑定时
 | `& npm.cmd run daemon:open` | 用默认浏览器打开带一次性访问令牌的 Workbench |
 | `& npm.cmd run daemon:logs -- --lines 100 --follow` | 查看或实时追踪轮转日志（类似 `tail -f`） |
 | `& npm.cmd run daemon:tray` | 单独拉起 Windows 系统托盘伴侣图标（`.NET NotifyIcon`） |
-| `& npm.cmd run daemon:restart` | 优雅重启后台进程（保留已保存的 `daemon-config.json` 参数） |
+| `& npm.cmd run daemon:restart` | 优雅重启后台进程（保留已保存的 `daemon-config.json` 参数；遇到 PID 身份不匹配 409 时可加 `--force`） |
 | `& npm.cmd run daemon:stop` | 鉴权调用 `POST /api/v1/system/shutdown` 优雅关闭飞书、活跃 Run 与 SQLite WAL；必要时加 `--force` |
 | `& npm.cmd run daemon:autostart -- enable --allow D:\Projects` | 在当前用户 Windows Startup 目录写入无窗口 `AgentOS-Core.vbs` 开机自启（**无需管理员权限**） |
 | `& npm.cmd run daemon:autostart -- disable` | 移除开机自启 |
@@ -352,11 +352,11 @@ Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试�
 通过 CLI 建集、回放并等待评分报告（或在 Workbench **评估基准** 页面点选操作）：
 
 ```powershell
-# 1) 创建评估集
+# 1) 创建评估集（支持 --file - 从 stdin 读取，避免在仓库留下临时文件）
 & npm.cmd run agentos -- eval suite-create `
   --project <projectId> `
   --name "TS 回归评估集" `
-  --file .\eval-cases.json
+  --file "$env:TEMP\eval-cases.json"
 
 # 2) 跨双 Harness 并行回放并等待最终报告
 & npm.cmd run agentos -- eval run <suiteId> `
@@ -452,7 +452,7 @@ AgentOS Core 内置零依赖原生 `pbbp2` WebSocket 长连接客户端，**只�
   --retention-hours 24 `
   --interval-minutes 30 `
   --orphan-cooldown 10 `
-  --warn-disk-mb 1024
+  --warn-disk-mb 512
 
 # 干跑预览（不删任何文件）
 & npm.cmd run agentos -- worktree gc --dry-run
@@ -475,7 +475,7 @@ AgentOS Core 内置零依赖原生 `pbbp2` WebSocket 长连接客户端，**只�
 serve [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu]
 daemon start [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu] [--open] [--tray]
 daemon stop [--force]
-daemon restart [--allow <root> ...] [--port 8765] [--env-file .env] [--no-feishu]
+daemon restart [--allow <root> ...] [--port 8765] [--env-file .env] [--no-feishu] [--force]
 daemon status
 daemon logs [--lines 100] [--follow]
 daemon url

@@ -93,7 +93,10 @@ export interface AgentProfile {
 }
 
 export interface HarnessPolicy {
+  /** Hard total wall-clock ceiling (ms). Defaults to 600_000 (10m) on ACP adapters. */
   timeoutMs?: number;
+  /** Maximum silent interval between ACP events before timing out as idle (ms). Defaults to min(90_000, timeoutMs). */
+  idleTimeoutMs?: number;
   maxOutputBytes?: number;
   sandboxMode?: 'worktree' | 'container' | 'readonly';
   model?: string;

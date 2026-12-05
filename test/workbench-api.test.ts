@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 import { startServer } from '../src/api/server.js';
@@ -48,7 +48,25 @@ describe('Web Workbench API, Cookie Auth, Static Assets & Skills/Schedule Contra
     const http = await startServer(core, { port: 0 });
 
     try {
-      // 1. Static UI assets (including every allowlisted ES module) & strict CSP enforcement
+      // 1. Bidirectional static allowlist check: EVERY *.js file on disk under src/api/public MUST match STATIC_JS_MODULES 1:1
+      const publicRoot = resolve(process.cwd(), 'src', 'api', 'public');
+      const walkJs = (dir: string): string[] => {
+        const out: string[] = [];
+        for (const ent of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, ent.name);
+          if (ent.isDirectory()) out.push(...walkJs(full));
+          else if (ent.name.endsWith('.js')) out.push('/' + relative(publicRoot, full).replace(/\\/g, '/'));
+        }
+        return out;
+      };
+      const diskJsRoutes = walkJs(publicRoot).sort();
+      assert.deepEqual(
+        diskJsRoutes,
+        [...STATIC_JS_MODULES].sort(),
+        'STATIC_JS_MODULES allowlist must match actual JS files on disk (bidirectional set equality)',
+      );
+
+      // Static UI assets (including every allowlisted ES module) & strict CSP enforcement
       const staticChecks: Array<readonly [string, string]> = [
         ['/', 'text/html'],
         ['/index.html', 'text/html'],
@@ -207,6 +225,30 @@ describe('Web Workbench API, Cookie Auth, Static Assets & Skills/Schedule Contra
       const { capabilities } = (await capsRes.json()) as { capabilities: Array<{ harnessId: string; fsDelegate: boolean }> };
       assert.equal(capabilities.length, 1);
       assert.equal(capabilities[0]!.fsDelegate, true);
+
+      // P2-5: Soft-delete (`DELETE /api/v1/harnesses/:id`) + re-enable via partial update
+      const tempCreate = await fetch(`${http.origin}/api/v1/harnesses`, {
+        method: 'POST',
+        headers: cookieHeaders,
+        body: JSON.stringify({ id: 'temp-mock-harness', adapterKind: 'fake', name: 'Temp Mock', binOrUrl: 'fake' }),
+      });
+      assert.equal(tempCreate.status, 201);
+      const delRes = await fetch(`${http.origin}/api/v1/harnesses/temp-mock-harness`, {
+        method: 'DELETE',
+        headers: { Cookie: cookiePair, Origin: http.origin },
+      });
+      assert.equal(delRes.status, 200);
+      const delJson = (await delRes.json()) as { disabled: boolean; harness: { enabled: boolean; version: number } };
+      assert.equal(delJson.disabled, true);
+      assert.equal(delJson.harness.enabled, false);
+      const reEnableRes = await fetch(`${http.origin}/api/v1/harnesses/temp-mock-harness`, {
+        method: 'POST',
+        headers: cookieHeaders,
+        body: JSON.stringify({ version: delJson.harness.version, enabled: true }),
+      });
+      assert.equal(reEnableRes.status, 200);
+      const reEnableJson = (await reEnableRes.json()) as { harness: { enabled: boolean } };
+      assert.equal(reEnableJson.harness.enabled, true);
 
       // Create agent -> update to v2 with skill -> verify stale version 1 gets 409
       const agentCreate = await fetch(`${http.origin}/api/v1/agents`, {

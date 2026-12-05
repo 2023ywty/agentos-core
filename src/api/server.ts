@@ -90,8 +90,8 @@ const Schemas = {
   }).strict(),
   harnessUpdate: z.object({
     version: z.number().int().positive(),
-    name: z.string().trim().min(1).max(120),
-    binOrUrl: z.string().trim().min(1).max(1024),
+    name: z.string().trim().min(1).max(120).optional(),
+    binOrUrl: z.string().trim().min(1).max(1024).optional(),
     args: z.array(z.string().max(512)).max(64).optional(),
     envRefs: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).max(32).optional(),
     policy: z.record(z.string(), z.unknown()).optional(),
@@ -603,6 +603,14 @@ export async function startServer(
         const input = await readJsonBody(req, Schemas.harnessUpdate);
         const harness = core.harnesses.update(match[1]!, input.version, input);
         sendJson(res, 200, { harness }, requestId);
+        return;
+      }
+      if (method === 'DELETE' && match) {
+        const cur = core.harnesses.current(match[1]!);
+        const harness = cur.enabled
+          ? core.harnesses.update(cur.harnessId, cur.version, { enabled: false })
+          : cur;
+        sendJson(res, 200, { harness, disabled: true }, requestId);
         return;
       }
 

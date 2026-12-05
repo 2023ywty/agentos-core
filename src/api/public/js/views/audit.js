@@ -371,7 +371,7 @@ function openStorageConfigModal(cfg) {
   const retentionInput = el('input', { type: 'number', min: '0', max: '8760', step: '1', required: true, value: String(cfg.retentionHours) });
   const intervalInput = el('input', { type: 'number', min: '5', max: '1440', step: '1', required: true, value: String(cfg.intervalMinutes) });
   const orphanInput = el('input', { type: 'number', min: '0', max: '1440', step: '1', required: true, value: String(cfg.orphanCooldownMinutes) });
-  const warnInput = el('input', { type: 'number', min: '1', max: '1048576', step: '64', required: true, value: String(cfg.warnDiskMb) });
+  const warnInput = el('input', { type: 'number', min: '1', max: '1048576', step: '1', required: true, value: String(cfg.warnDiskMb) });
 
   const form = el('form', {
     class: 'stack-md',
@@ -404,7 +404,7 @@ function openStorageConfigModal(cfg) {
     ]),
     el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '孤儿目录冷静期（分钟，默认 10）' }), orphanInput]),
-      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '磁盘水位告警阈值（MiB，默认 1024）' }), warnInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '磁盘水位告警阈值（MiB，默认 512）' }), warnInput]),
     ]),
     el('p', { class: 'muted text-sm', text: '说明：活跃任务、持有资源锁及待验收（review_required）任务默认绝不会被自动 GC 删除。' }),
     el('div', { class: 'modal-footer' }, [

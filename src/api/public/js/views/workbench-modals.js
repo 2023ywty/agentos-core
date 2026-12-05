@@ -54,12 +54,45 @@ export function openNewTaskModal() {
     el('option', { value: 'byte-review', text: 'byte-review（Proposal 只读提案 + 逐字节审批）' }),
   ]);
   const inferredHint = el('div', { class: 'field-hint', text: '当前自动推断：evidence-review' });
+  const gateWarnBanner = el('div', { class: 'banner banner-warn text-sm hidden' });
 
   const updateInfer = () => {
     const paths = parseLinesOrComma(pathsInput.value);
-    inferredHint.textContent = `当前自动推断：${inferAcceptance(paths)}`;
+    const effectiveKind = kindSel.value || inferAcceptance(paths);
+    inferredHint.textContent = kindSel.value
+      ? `已手动指定：${kindSel.value}`
+      : `当前自动推断：${effectiveKind}`;
+
+    // Proactive compatibility hint before submitting so doomed Harness x acceptanceKind combos are caught upfront
+    const chosenAgent = ov.agents.find((a) => a.id === agentSel.value);
+    const chosenHarnessId = harnessSel.value || chosenAgent?.defaultHarnessId || '';
+    const h = ov.harnesses.find((x) => x.harnessId === chosenHarnessId);
+    let warn = '';
+    if (h) {
+      const cap = ov.capabilities.find((c) => c.harnessId === h.harnessId && c.env === ov.info.env);
+      if (h.adapterKind === 'proposal' && paths.length === 0) {
+        warn = `提示：${h.harnessId} 为只读 ProposalAdapter，必须在「限定文件路径」中填写至少一个目标文件（例如 README.md）。`;
+      } else if (h.adapterKind === 'acp') {
+        if (!cap) {
+          warn = `提示：${h.harnessId} 在 ${ov.info.env} 尚未完成实测探针（unmeasured），提交后将被能力闸门拦截；请先到 Harness Studio 运行「在线实测探针」。`;
+        } else if (effectiveKind === 'byte-review' && (!cap.fsDelegate || cap.directDiskWriteBypass)) {
+          warn = `提示：${h.harnessId} 实测绕过客户端文件围栏（direct_disk_write_bypass=1），不支持 byte-review；请改选 deepseek-proposal-flash / codebuddy-hy4-flash，或将验收模式改为 evidence-review。`;
+        }
+      }
+    }
+    if (warn) {
+      gateWarnBanner.textContent = warn;
+      gateWarnBanner.classList.remove('hidden');
+    } else {
+      gateWarnBanner.textContent = '';
+      gateWarnBanner.classList.add('hidden');
+    }
   };
   pathsInput.addEventListener('input', updateInfer);
+  kindSel.addEventListener('change', updateInfer);
+  harnessSel.addEventListener('change', updateInfer);
+  agentSel.addEventListener('change', updateInfer);
+  updateInfer();
 
   const form = el('form', {
     class: 'stack-md',
@@ -104,6 +137,7 @@ export function openNewTaskModal() {
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '任务级 Harness 覆盖（可选）' }), harnessSel]),
     ]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '限定文件路径（可选）' }), pathsInput, inferredHint]),
+    gateWarnBanner,
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: '提交任务' }),

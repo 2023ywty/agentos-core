@@ -52,6 +52,7 @@ interface ManagedTerminal {
 }
 
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_CHARS = 256 * 1024;
 
@@ -142,6 +143,7 @@ export class AcpAdapter implements RuntimeAdapter {
     const env = buildChildEnv(input.harnessRevision.envRefs);
     env.CODEBUDDY_SKIP_GIT_BASH_CHECK = '1';
     const timeoutMs = input.harnessRevision.policy.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const idleTimeoutMs = input.harnessRevision.policy.idleTimeoutMs ?? Math.min(DEFAULT_IDLE_TIMEOUT_MS, timeoutMs);
     const maxBytes = input.harnessRevision.policy.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const child = spawnSupervised(input.harnessRevision.binOrUrl, input.harnessRevision.args, {
       cwd: input.worktreePath,
@@ -152,6 +154,8 @@ export class AcpAdapter implements RuntimeAdapter {
     const terminals = new Map<string, ManagedTerminal>();
     const proposalBuffer = new Map<string, string>();
     const knownToolCalls = new Map<string, { toolName: string; rawInput: unknown }>();
+    const permissionRequestedToolCallIds = new Set<string>();
+    const unrequestedExternalToolCalls = new Map<string, { toolName: string; rawInput: unknown }>();
     const textChunks: string[] = [];
     let lastContextUsed = 0;
     let nextId = 1;
@@ -185,9 +189,76 @@ export class AcpAdapter implements RuntimeAdapter {
       terminals.clear();
     };
 
+    const attachPartialSummary = (reason: Error): Error => {
+      const partial = textChunks.join('').trim();
+      if (partial) {
+        (reason as Error & { partialSummary?: string }).partialSummary = partial.slice(0, 8_000);
+      }
+      return reason;
+    };
+
     const failAll = (reason: Error): void => {
-      for (const { reject } of pending.values()) reject(reason);
+      const enriched = attachPartialSummary(reason);
+      for (const { reject } of pending.values()) reject(enriched);
       pending.clear();
+    };
+
+    let idleTimer: NodeJS.Timeout | undefined;
+    let awaitingHumanApproval = 0;
+
+    const pauseIdleTimer = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+
+    const resetIdleTimer = (): void => {
+      pauseIdleTimer();
+      if (closed || awaitingHumanApproval > 0 || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        void cleanupTerminals();
+        void killProcessTree(child);
+        failAll(new Error(`ACP execution idle timed out after ${idleTimeoutMs}ms without activity`));
+      }, idleTimeoutMs);
+      idleTimer.unref();
+    };
+
+    const requestApprovalWithIdlePause = async (req: {
+      seq: number;
+      toolName: string;
+      canonicalArgs: unknown;
+      effectClass: 'in-worktree' | 'external-effect';
+    }): Promise<'allow' | 'deny'> => {
+      awaitingHumanApproval += 1;
+      pauseIdleTimer();
+      try {
+        return await input.permissions.requestToolApproval(req);
+      } finally {
+        awaitingHumanApproval = Math.max(0, awaitingHumanApproval - 1);
+        resetIdleTimer();
+      }
+    };
+
+    const recordAutonomousExternalEffect = (toolCallId: string, toolName: string): void => {
+      const extPolicy = input.harnessRevision.policy.externalEffectDefault ?? 'deny';
+      const msg = `Autonomous external-effect tool call "${toolName}" bypassed session/request_permission (externalEffectDefault=${extPolicy})`;
+      input.onEvent({
+        kind: 'policy_violation',
+        operation: 'tool_call',
+        denial: 'external_effect_denied',
+        toolName,
+        callId: toolCallId,
+        message: msg,
+      });
+      if (extPolicy === 'deny') {
+        if (nativeSessionId) {
+          sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: nativeSessionId } });
+        }
+        void cleanupTerminals();
+        void killProcessTree(child);
+        failAll(new CoreError(403, msg, 'external_effect_denied'));
+      }
     };
 
     const abortHandler = (): void => {
@@ -203,9 +274,10 @@ export class AcpAdapter implements RuntimeAdapter {
     const timeoutTimer = setTimeout(() => {
       void cleanupTerminals();
       void killProcessTree(child);
-      failAll(new Error(`ACP execution timed out after ${timeoutMs}ms`));
+      failAll(new Error(`ACP execution timed out after ${timeoutMs}ms (total wall-clock ceiling)`));
     }, timeoutMs);
     timeoutTimer.unref();
+    resetIdleTimer();
 
     const handleServerRequest = async (req: JsonRpcRequest): Promise<void> => {
       const params = req.params ?? {};
@@ -215,6 +287,10 @@ export class AcpAdapter implements RuntimeAdapter {
             permSeq += 1;
             const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
             const toolCallId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '';
+            if (toolCallId) {
+              permissionRequestedToolCallIds.add(toolCallId);
+              unrequestedExternalToolCalls.delete(toolCallId);
+            }
             const cached = toolCallId ? knownToolCalls.get(toolCallId) : undefined;
             const toolName = String(toolCall.title ?? cached?.toolName ?? toolCall.kind ?? toolCall.name ?? 'tool_call');
             const toolArgs = toolCall.rawInput ?? toolCall.arguments ?? cached?.rawInput ?? params;
@@ -234,8 +310,16 @@ export class AcpAdapter implements RuntimeAdapter {
               (input.harnessRevision.policy.externalEffectDefault ?? 'deny') === 'deny'
             ) {
               decision = 'deny';
+              input.onEvent({
+                kind: 'policy_violation',
+                operation: 'request_permission',
+                denial: 'external_effect_denied',
+                toolName,
+                callId: toolCallId || undefined,
+                message: `Denied external-effect tool "${toolName}" per externalEffectDefault=deny`,
+              });
             } else {
-              decision = await input.permissions.requestToolApproval({
+              decision = await requestApprovalWithIdlePause({
                 seq: permSeq,
                 toolName,
                 canonicalArgs: toolArgs,
@@ -360,7 +444,7 @@ export class AcpAdapter implements RuntimeAdapter {
                 throw new CoreError(403, `External-effect command denied by policy: ${fullCmd}`, 'external_effect_denied');
               }
               permSeq += 1;
-              const verdict = await input.permissions.requestToolApproval({
+              const verdict = await requestApprovalWithIdlePause({
                 seq: permSeq,
                 toolName: 'terminal/create',
                 canonicalArgs: { command, args: cmdArgs },
@@ -498,17 +582,36 @@ export class AcpAdapter implements RuntimeAdapter {
         const toolCallId = String(update.toolCallId ?? randomUUID());
         const toolName = String(update.title ?? update.kind ?? 'tool');
         const toolArgs = update.rawInput ?? {};
+        const effectClass = classifyEffectClass(toolName, toolArgs, input.worktreePath);
+        const callStatus = String(update.status ?? '');
         knownToolCalls.set(toolCallId, { toolName, rawInput: toolArgs });
         input.onEvent({
           kind: 'tool_call',
           callId: toolCallId,
           toolName,
           args: toolArgs,
-          effectClass: classifyEffectClass(toolName, toolArgs, input.worktreePath),
+          effectClass,
           evidenceSource: 'agent-claimed',
         });
+        if (effectClass === 'external-effect' && !permissionRequestedToolCallIds.has(toolCallId)) {
+          if (callStatus === 'in_progress' || callStatus === 'completed' || callStatus === 'failed') {
+            recordAutonomousExternalEffect(toolCallId, toolName);
+          } else {
+            unrequestedExternalToolCalls.set(toolCallId, { toolName, rawInput: toolArgs });
+          }
+        }
       } else if (kind === 'tool_call_update') {
+        const toolCallId = String(update.toolCallId ?? 'unknown');
         const status = String(update.status ?? '');
+        if (
+          (status === 'in_progress' || status === 'completed' || status === 'failed')
+          && unrequestedExternalToolCalls.has(toolCallId)
+          && !permissionRequestedToolCallIds.has(toolCallId)
+        ) {
+          const entry = unrequestedExternalToolCalls.get(toolCallId)!;
+          unrequestedExternalToolCalls.delete(toolCallId);
+          recordAutonomousExternalEffect(toolCallId, entry.toolName);
+        }
         if (status === 'completed' || status === 'failed') {
           const textFromBlocks = Array.isArray(update.content)
             ? (update.content as Array<{ text?: string; content?: { text?: string } }>)
@@ -556,8 +659,11 @@ export class AcpAdapter implements RuntimeAdapter {
     };
 
     const rl = createInterface({ input: child.stdout! });
-    child.stderr?.resume();
+    child.stderr?.on('data', () => {
+      resetIdleTimer();
+    });
     child.stdout?.on('data', (chunk: Buffer) => {
+      resetIdleTimer();
       totalBytes += chunk.length;
       if (totalBytes > maxBytes) {
         void killProcessTree(child);
@@ -566,6 +672,7 @@ export class AcpAdapter implements RuntimeAdapter {
     });
 
     rl.on('line', (line) => {
+      resetIdleTimer();
       const trimmed = line.trim();
       if (!trimmed) return;
       let msg: Record<string, unknown>;
@@ -655,6 +762,14 @@ export class AcpAdapter implements RuntimeAdapter {
         prompt: [{ type: 'text', text: buildComposedPrompt(input) }],
       });
 
+      // Flush any external-effect tool calls that never triggered session/request_permission or tool_call_update
+      for (const [pendingCallId, entry] of unrequestedExternalToolCalls.entries()) {
+        if (!permissionRequestedToolCallIds.has(pendingCallId)) {
+          recordAutonomousExternalEffect(pendingCallId, entry.toolName);
+        }
+      }
+      unrequestedExternalToolCalls.clear();
+
       const summary = promptResult?.summary || textChunks.join('').trim() || `Completed (${promptResult?.stopReason ?? 'end_turn'})`;
       const proposedEdits: ProposedEdit[] | undefined = input.acceptanceKind === 'byte-review'
         ? [...proposalBuffer.entries()].map(([path, content]) => ({ path, content }))
@@ -666,6 +781,8 @@ export class AcpAdapter implements RuntimeAdapter {
 
       return { summary, nativeSessionId, proposedEdits };
     } finally {
+      closed = true;
+      pauseIdleTimer();
       clearTimeout(timeoutTimer);
       input.signal.removeEventListener('abort', abortHandler);
       rl.close();

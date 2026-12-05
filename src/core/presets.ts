@@ -61,7 +61,8 @@ export function buildDomesticPresets(toolsRoot = process.cwd()): DomesticPresetS
         envRefs: ['DEEPSEEK_API_KEY'],
         policy: {
           model: 'deepseek-flash',
-          timeoutMs: 90_000,
+          timeoutMs: 300_000,
+          idleTimeoutMs: 90_000,
           autoApproveInWorktree: true,
           allowDirectDiskWrite: true,
           externalEffectDefault: 'ask',
@@ -84,7 +85,8 @@ export function buildDomesticPresets(toolsRoot = process.cwd()): DomesticPresetS
         envRefs: [],
         policy: {
           model: 'hy4flash-free',
-          timeoutMs: 90_000,
+          timeoutMs: 300_000,
+          idleTimeoutMs: 90_000,
           autoApproveInWorktree: true,
           externalEffectDefault: 'ask',
           checkpointEveryToolCalls: 3,

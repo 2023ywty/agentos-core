@@ -1,7 +1,7 @@
 // View 5: Projects & Schedules (authorized Git repos, optimistic-lock rename, and Cron schedules).
 
 import { api } from '../api.js';
-import { $, clear, closeModal, el, formatTime, openModal, stateBadge, toast } from '../dom.js';
+import { $, clear, closeModal, el, formatTime, openModal, parseLinesOrComma, stateBadge, toast } from '../dom.js';
 import { state } from '../state.js';
 import { loadOverview } from '../store.js';
 
@@ -176,8 +176,14 @@ export function openNewScheduleModal() {
 
   const projectSel = el('select', {}, ov.projects.map((p) => el('option', { value: p.id, text: p.name })));
   const harnessSel = el('select', {}, ov.harnesses.filter((h) => h.enabled).map((h) => el('option', { value: h.harnessId, text: `${h.name} (${h.harnessId})` })));
+  const kindSel = el('select', {}, [
+    el('option', { value: '', text: '自动推断（按路径后缀）' }),
+    el('option', { value: 'evidence-review', text: 'evidence-review（工作树自动执行）' }),
+    el('option', { value: 'byte-review', text: 'byte-review（提案审批落盘）' }),
+  ]);
   const titleInput = el('input', { type: 'text', required: true, placeholder: '例如：每日巡检依赖更新' });
   const descInput = el('textarea', { required: true, placeholder: '定时任务的执行指令...' });
+  const pathsInput = el('textarea', { placeholder: '可选，逗号或换行分隔相对路径（使用 ProposalAdapter 时必填，如 README.md）' });
   const ruleKindSel = el('select', {}, [
     el('option', { value: 'cron', text: 'Cron 表达式' }),
     el('option', { value: 'interval', text: '固定间隔 (分钟)' }),
@@ -215,6 +221,7 @@ export function openNewScheduleModal() {
       }
 
       try {
+        const paths = parseLinesOrComma(pathsInput.value);
         await api('/api/v1/schedules', {
           method: 'POST',
           idempotent: true,
@@ -225,6 +232,8 @@ export function openNewScheduleModal() {
               title: titleInput.value.trim(),
               description: descInput.value.trim(),
               acceptance: '',
+              acceptanceKind: kindSel.value || undefined,
+              paths: paths.length ? paths : undefined,
               harnessId: harnessSel.value,
             },
             rule,
@@ -242,8 +251,10 @@ export function openNewScheduleModal() {
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '项目' }), projectSel]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Harness' }), harnessSel]),
     ]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '验收模式' }), kindSel]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '定时任务标题' }), titleInput]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '执行指令' }), descInput]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '限定文件路径（可选，Proposal 必填）' }), pathsInput]),
     el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '调度类型' }), ruleKindSel]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '时区（仅 Cron）' }), tzInput]),

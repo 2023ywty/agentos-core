@@ -27,7 +27,7 @@ export const DEFAULT_WORKTREE_GC_CONFIG: WorktreeGcConfig = {
   retentionHours: 24,
   intervalMinutes: 30,
   orphanCooldownMinutes: 10,
-  warnDiskMb: 1024,
+  warnDiskMb: 512,
 };
 
 export type WorktreeCategory =

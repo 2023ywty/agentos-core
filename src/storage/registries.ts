@@ -170,7 +170,7 @@ export class HarnessRegistry {
   update(
     harnessId: string,
     expectedVersion: number,
-    input: Omit<HarnessInput, 'id' | 'adapterKind'>,
+    input: Partial<Omit<HarnessInput, 'id' | 'adapterKind'>>,
   ): HarnessRevision {
     return this.storage.transaction(() => {
       const prev = this.current(harnessId);
@@ -186,8 +186,8 @@ export class HarnessRegistry {
       `).run(
         harnessId,
         nextVersion,
-        input.name.trim(),
-        input.binOrUrl.trim(),
+        (input.name ?? prev.name).trim(),
+        (input.binOrUrl ?? prev.binOrUrl).trim(),
         JSON.stringify(input.args ?? prev.args),
         JSON.stringify(input.envRefs ?? prev.envRefs),
         JSON.stringify(input.policy ?? prev.policy),

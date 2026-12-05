@@ -475,6 +475,10 @@ export class DaemonManager {
       if (state && state.instanceId === expectedInstanceId) {
         const health = await fetchHealth(state.origin, 1000);
         if (health?.ok && health.instanceId === expectedInstanceId) {
+          // Persist the actual resolved listening port when started with ephemeral `--port 0` so future restarts/autostart stay stable
+          if (merged.port === 0 && state.port > 0) {
+            this.writeConfig({ ...merged, port: state.port });
+          }
           const status = await this.getStatus({ includeOverview: true });
           const token = this.readToken();
           return {
@@ -561,9 +565,10 @@ export class DaemonManager {
     return { stopped: true, wasRunning: true, method: 'force-kill', pid: state.pid };
   }
 
-  async restart(overrides: Partial<DaemonConfig> & { readyTimeoutMs?: number } = {}) {
-    const stopRes = await this.stop({ graceMs: 8_000 });
-    const startRes = await this.start(overrides);
+  async restart(overrides: Partial<DaemonConfig> & { readyTimeoutMs?: number; force?: boolean } = {}) {
+    const { force, ...startOverrides } = overrides;
+    const stopRes = await this.stop({ graceMs: 8_000, force: Boolean(force) });
+    const startRes = await this.start(startOverrides);
     return { stop: stopRes, start: startRes };
   }
 
