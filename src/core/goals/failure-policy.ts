@@ -8,8 +8,8 @@ import type {
 } from '../../domain/types.js';
 import { HARD_MAX_GOAL_NODES } from './dag.js';
 
-export const DEFAULT_GOAL_WALL_MS = 30 * 60_000; // 30 minutes
-export const MAX_GOAL_WALL_MS = 6 * 60 * 60_000; // 6 hours
+export const DEFAULT_GOAL_WALL_MS = 2 * 60 * 60_000; // 2 hours
+export const MAX_GOAL_WALL_MS = 24 * 60 * 60_000; // 24 hours
 
 export function normalizeGoalBudget(
   raw: Partial<GoalBudgetEnvelope> | null | undefined,
@@ -21,10 +21,13 @@ export function normalizeGoalBudget(
     Math.min(maxConcurrentRuns, Math.trunc(raw?.goalMaxSlots ?? defaultSlots)),
   );
   const maxNodes = Math.max(1, Math.min(HARD_MAX_GOAL_NODES, Math.trunc(raw?.maxNodes ?? 12)));
-  const maxWallMs = Math.max(
-    10_000,
-    Math.min(MAX_GOAL_WALL_MS, Math.trunc(raw?.maxWallMs ?? DEFAULT_GOAL_WALL_MS)),
-  );
+  const rawWall = raw?.maxWallMs;
+  const maxWallMs = rawWall === 0
+    ? 0
+    : Math.max(
+        10_000,
+        Math.min(MAX_GOAL_WALL_MS, Math.trunc(rawWall ?? DEFAULT_GOAL_WALL_MS)),
+      );
   const maxCostMicroUsd =
     typeof raw?.maxCostMicroUsd === 'number' && Number.isFinite(raw.maxCostMicroUsd) && raw.maxCostMicroUsd > 0
       ? Math.trunc(raw.maxCostMicroUsd)
@@ -48,12 +51,21 @@ export interface ClassifyNodeFailureInput {
   runState: RunState;
   errorText?: string | null;
   truthVerdict?: TruthVerdictLevel | null;
-  auditDenialCount: number;
+  /** Legacy total count; treated as `hardDenialCount` when `hardDenialCount` is omitted. */
+  auditDenialCount?: number;
+  /** Hard execution-blocking security denials (capability gate, file scope, deny-mode kill, lock fence). */
+  hardDenialCount?: number;
+  /** Post-hoc advisory audit alerts logged under `externalEffectDefault='ask'` while the run kept running. */
+  advisoryAuditCount?: number;
+  /** True when the run stopped due to wall-clock or idle timeout (never masked by earlier advisory audits). */
+  isTimeout?: boolean;
   approvalRejectedOrExpired: boolean;
   isBudgetExhausted?: boolean;
   isManualStop?: boolean;
   isMergeConflict?: boolean;
 }
+
+const TIMEOUT_ERROR_RE = /\b(idle timed out|timed out after \d+ms)\b/i;
 
 const SAFETY_ERROR_PATTERNS = [
   /capability gate blocked/i,
@@ -69,8 +81,10 @@ const SAFETY_ERROR_PATTERNS = [
 ];
 
 /**
- * Deterministically maps a failed/cancelled/red run outcome into one of the 5 GoalFailureCategory buckets.
- * Zero LLM judgment is ever involved in failure classification.
+ * Deterministically maps a failed/interrupted/cancelled/red/advisory run outcome into one of the 5 GoalFailureCategory buckets.
+ * Iron Law:
+ * - Timeouts (`isTimeout` or timeout message on `interrupted`/`failed`) classify as `transient` BEFORE advisory audits
+ *   so an earlier `ask`-mode audit alert never masks a real timeout as `safety_denied`!
  */
 export function classifyNodeFailure(input: ClassifyNodeFailureInput): GoalFailureCategory {
   if (input.isMergeConflict) {
@@ -79,26 +93,38 @@ export function classifyNodeFailure(input: ClassifyNodeFailureInput): GoalFailur
   if (input.isBudgetExhausted || input.isManualStop) {
     return 'budget_or_cancelled';
   }
-  if (input.auditDenialCount > 0 || input.approvalRejectedOrExpired) {
+  const err = input.errorText ?? '';
+  const hardDenials = input.hardDenialCount ?? input.auditDenialCount ?? 0;
+  const advisoryAudits = input.advisoryAuditCount ?? 0;
+  const timedOut = input.isTimeout === true || ((input.runState === 'interrupted' || input.runState === 'failed') && TIMEOUT_ERROR_RE.test(err));
+
+  if (timedOut && hardDenials === 0 && !input.approvalRejectedOrExpired) {
+    return 'transient';
+  }
+  if (hardDenials > 0 || input.approvalRejectedOrExpired) {
     return 'safety_denied';
   }
-  const err = input.errorText ?? '';
   if (SAFETY_ERROR_PATTERNS.some((rx) => rx.test(err))) {
     return 'safety_denied';
   }
   if (input.runState === 'cancelled') {
     return 'budget_or_cancelled';
   }
+  if (input.runState === 'succeeded' && advisoryAudits > 0) {
+    return 'safety_denied';
+  }
   if (input.runState === 'succeeded' && input.truthVerdict === 'red') {
     return 'truth_failed';
   }
-  // `interrupted` or `failed` without safety denials -> transient (timeout, crash, network, 429/5xx)
+  // `interrupted` or `failed` without hard safety denials -> transient (timeout, crash, network, 429/5xx)
   return 'transient';
 }
 
 export interface FailureDecisionInput {
   criticality: GoalCriticality;
   category: GoalFailureCategory;
+  /** True when the run actually succeeded and only post-hoc `ask`-mode advisory audit warnings were logged. */
+  advisoryAuditOnly?: boolean;
   /** Number of transient retries already performed (`attempt_count - 1 - rework_count`). */
   transientRetriesUsed: number;
   /** Number of truth-failure rework attempts already performed. */
@@ -164,6 +190,7 @@ export function decideNodeFailureAction(input: FailureDecisionInput): FailureAct
   const {
     criticality,
     category,
+    advisoryAuditOnly = false,
     transientRetriesUsed,
     reworkAttemptsUsed,
     conflictRoundsUsed = 0,
@@ -172,17 +199,33 @@ export function decideNodeFailureAction(input: FailureDecisionInput): FailureAct
   } = input;
 
   if (category === 'safety_denied') {
+    // Optional branches with post-hoc `ask`-mode advisory audits degrade cleanly with amber warning (never deadlock critical path).
+    if (advisoryAuditOnly && criticality === 'optional') {
+      return {
+        kind: 'terminal',
+        nextNodeState: 'degraded',
+        useFallbackHarness: false,
+        blockDownstream: false,
+        pauseGoalDispatch: false,
+        haltGoal: false,
+        notifyLevel: 'silent',
+        reason: 'optional_advisory_audit_degraded',
+      };
+    }
     return {
       kind: 'terminal',
       nextNodeState: 'blocked_safety',
       useFallbackHarness: false,
-      blockDownstream: true,
+      // Iron Law (Decision #4): optional branch failures NEVER block critical downstream nodes!
+      blockDownstream: criticality === 'critical',
       pauseGoalDispatch: criticality === 'critical',
       haltGoal: false,
       notifyLevel: 'high',
-      reason: criticality === 'critical'
-        ? 'critical_safety_denied_no_retry_pause_dispatch'
-        : 'optional_safety_denied_no_retry_isolated',
+      reason: advisoryAuditOnly
+        ? 'critical_advisory_audit_awaiting_confirm'
+        : criticality === 'critical'
+          ? 'critical_safety_denied_no_retry_pause_dispatch'
+          : 'optional_safety_denied_no_retry_isolated',
     };
   }
 

@@ -8,12 +8,12 @@ import { api } from '../api.js';
 import {
   $,
   clear,
-  closeModal,
   el,
+  formatCostUsd,
   formatDuration,
   formatTime,
-  openModal,
   parseLinesOrComma,
+  pricingTierBadge,
   shortSha,
   stateBadge,
   toast,
@@ -21,6 +21,18 @@ import {
 } from '../dom.js';
 import { hooks, state } from '../state.js';
 import { getFilteredGoals, loadGoalDetail, loadOverview, loadTaskDetail } from '../store.js';
+import {
+  buildSortedHarnessOptions,
+  getDefaultHarnessId,
+  getSortedHarnesses,
+  openConfirmArtifactModal,
+  openForkNodeModal,
+  openNewGoalModal as openNewGoalDialog,
+  openNodeExperimentModal,
+  openReplanModal,
+  openResumeNodeModal,
+  openRetryNodeModal,
+} from './goals-modals.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -68,13 +80,57 @@ function isEditableGoalState(goalState) {
 }
 
 function isRetryableGoalState(goalState) {
-  return ['running', 'partial_failed', 'conflict_escalated', 'review_required'].includes(goalState);
+  return ['running', 'partial_failed', 'conflict_escalated', 'review_required', 'halted_budget'].includes(goalState);
+}
+
+function findHarnessObj(harnessId) {
+  return (state.overview?.harnesses ?? []).find((h) => h.harnessId === harnessId) ?? null;
+}
+
+function formatWallBudget(maxWallMs) {
+  if (maxWallMs === 0) return '不限';
+  const mins = Math.round((maxWallMs ?? 7_200_000) / 60_000);
+  if (mins >= 60 && mins % 60 === 0) return `${mins / 60}h`;
+  return `${mins}m`;
+}
+
+function formatCountShort(n) {
+  const num = Number(n ?? 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
+  return String(num);
+}
+
+async function downloadGoalSummaryMarkdown(goalId) {
+  try {
+    const res = await fetch(`/api/v1/goals/${encodeURIComponent(goalId)}/summary.md`, {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agentos-goal-${goalId.slice(0, 8)}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已导出完整 .md 汇总报告', 'ok');
+  } catch (err) {
+    toast(err.message || '导出汇总报告失败', 'danger');
+  }
 }
 
 export function syncGoalDraftFromDetail(detail, force = false) {
   if (!detail?.goal) {
     state.goalDraftNodes = null;
     state.goalDraftBudgetSlots = null;
+    state.goalDraftWallMin = null;
+    state.goalDraftMaxCostUsd = '';
     state.goalDraftVersion = null;
     state.goalDraftDirty = false;
     return;
@@ -87,6 +143,10 @@ export function syncGoalDraftFromDetail(detail, force = false) {
   state.goalDraftGoalId = detail.goal.id;
   state.goalDraftVersion = detail.goal.version;
   state.goalDraftBudgetSlots = detail.goal.budget?.goalMaxSlots ?? 2;
+  const wallMs = detail.goal.budget?.maxWallMs;
+  state.goalDraftWallMin = wallMs === 0 ? 0 : Math.round((wallMs ?? 7_200_000) / 60_000);
+  const costMicro = detail.goal.budget?.maxCostMicroUsd;
+  state.goalDraftMaxCostUsd = typeof costMicro === 'number' && costMicro > 0 ? String(costMicro / 1_000_000) : '';
   state.goalDraftNodes = (detail.nodes ?? []).map((n) => ({
     nodeKey: n.node_key,
     title: n.title,
@@ -328,24 +388,6 @@ function buildDagBoard(nodes, isPreview) {
   return wrap;
 }
 
-function getDefaultHarnessId() {
-  const list = state.overview?.harnesses ?? [];
-  return list.find((h) => h.enabled)?.harnessId ?? list[0]?.harnessId ?? '';
-}
-
-function buildHarnessOptions(includeBlankLabel) {
-  const list = state.overview?.harnesses ?? [];
-  const opts = [];
-  if (includeBlankLabel) {
-    opts.push(el('option', { value: '', text: includeBlankLabel }));
-  }
-  for (const h of list) {
-    const suffix = h.enabled ? '' : ' [已停用]';
-    opts.push(el('option', { value: h.harnessId, text: `${h.harnessId} (${h.adapterKind})${suffix}` }));
-  }
-  return opts;
-}
-
 function renderBlueprintEditor(detail) {
   const goal = detail.goal;
   const draftNodes = state.goalDraftNodes ?? [];
@@ -394,6 +436,36 @@ function renderBlueprintEditor(detail) {
     }
   });
 
+  const wallMinInput = el('input', {
+    type: 'number',
+    min: '0',
+    max: '1440',
+    value: String(state.goalDraftWallMin ?? 120),
+    class: 'goal-slots-input',
+    title: '团队总时长预算（分钟，0 = 不限）',
+  });
+  wallMinInput.addEventListener('input', () => {
+    const v = Number(wallMinInput.value);
+    if (Number.isFinite(v) && v >= 0) {
+      state.goalDraftWallMin = Math.trunc(v);
+      markDirtyAndRefreshDag();
+    }
+  });
+
+  const maxCostInput = el('input', {
+    type: 'number',
+    min: '0',
+    step: '0.01',
+    value: String(state.goalDraftMaxCostUsd ?? ''),
+    placeholder: '不限',
+    class: 'goal-slots-input',
+    title: '可选费用熔断上限（USD，留空 = 仅观测）',
+  });
+  maxCostInput.addEventListener('input', () => {
+    state.goalDraftMaxCostUsd = maxCostInput.value.trim();
+    markDirtyAndRefreshDag();
+  });
+
   const toolbar = el('div', { class: 'goal-section-head' }, [
     el('div', { class: 'row-inline' }, [
       el('h4', { text: `蓝图编辑器（${draftNodes.length} / ${maxAllowed} 节点）` }),
@@ -405,8 +477,16 @@ function renderBlueprintEditor(detail) {
     ]),
     el('div', { class: 'row-inline' }, [
       el('label', { class: 'goal-inline-field' }, [
-        el('span', { class: 'muted', text: '团队并发槽' }),
+        el('span', { class: 'muted', text: '并发槽' }),
         slotsInput,
+      ]),
+      el('label', { class: 'goal-inline-field' }, [
+        el('span', { class: 'muted', text: '总时长(分,0不限)' }),
+        wallMinInput,
+      ]),
+      el('label', { class: 'goal-inline-field' }, [
+        el('span', { class: 'muted', text: '费用上限($)' }),
+        maxCostInput,
       ]),
       el('button', {
         type: 'button',
@@ -490,7 +570,7 @@ function renderBlueprintEditor(detail) {
       markDirtyAndRefreshDag();
     });
 
-    const harnessSelect = el('select', {}, buildHarnessOptions(null));
+    const harnessSelect = el('select', {}, buildSortedHarnessOptions(null));
     if (node.harnessId && ![...harnessSelect.options].some((o) => o.value === node.harnessId)) {
       harnessSelect.appendChild(el('option', { value: node.harnessId, text: node.harnessId }));
     }
@@ -500,7 +580,7 @@ function renderBlueprintEditor(detail) {
       markDirtyAndRefreshDag();
     });
 
-    const fallbackSelect = el('select', {}, buildHarnessOptions('无备选 (none)'));
+    const fallbackSelect = el('select', {}, buildSortedHarnessOptions('无备选 (none)'));
     if (node.fallbackHarnessId && ![...fallbackSelect.options].some((o) => o.value === node.fallbackHarnessId)) {
       fallbackSelect.appendChild(el('option', { value: node.fallbackHarnessId, text: node.fallbackHarnessId }));
     }
@@ -690,156 +770,81 @@ function renderBlueprintEditor(detail) {
   return section;
 }
 
-function openReplanModal(detail) {
-  const goal = detail.goal;
-  const harnessSelect = el('select', {}, buildHarnessOptions('自动选择默认 Planner'));
-  if (goal.planner_harness_id) harnessSelect.value = goal.planner_harness_id;
-
-  const feedbackArea = el('textarea', {
-    rows: '4',
-    placeholder: '可选：给出修改意见，例如「把文档和测试拆成两个并行节点」「某个模块设为 optional 支线」...',
-  });
-
-  const errEl = el('p', { class: 'inline-error hidden', role: 'alert' });
-  const submitBtn = el('button', { type: 'submit', class: 'btn btn-primary', text: '开始拆解蓝图' });
-
-  const form = el('form', { class: 'stack-md' }, [
-    el('label', { class: 'field' }, [
-      el('span', { class: 'field-label', text: 'Commander Planner Harness' }),
-      harnessSelect,
-    ]),
-    el('label', { class: 'field' }, [
-      el('span', { class: 'field-label', text: '拆解反馈 / 约束补充（可选）' }),
-      feedbackArea,
-    ]),
-    errEl,
-    el('div', { class: 'modal-footer' }, [
-      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
-      submitBtn,
-    ]),
-  ]);
-
-  form.addEventListener('submit', async (evt) => {
-    evt.preventDefault();
-    errEl.classList.add('hidden');
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Commander 拆解中...';
-    try {
-      const body = {};
-      if (harnessSelect.value) body.plannerHarnessId = harnessSelect.value;
-      const fb = feedbackArea.value.trim();
-      if (fb) body.feedback = fb;
-      const res = await api(`/api/v1/goals/${encodeURIComponent(goal.id)}/plan`, {
-        method: 'POST',
-        body,
-      });
-      closeModal();
-      state.goalDetail = res.detail;
-      syncGoalDraftFromDetail(res.detail, true);
-      toast(`蓝图已生成（${res.detail.nodes.length} 个子目标）`, 'ok');
-      await loadOverview({ quiet: true });
-      renderGoalDetail();
-    } catch (err) {
-      errEl.textContent = err.message || 'Commander 拆解失败';
-      errEl.classList.remove('hidden');
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = '开始拆解蓝图';
-    }
-  });
-
-  openModal(detail.nodes.length > 0 ? '反馈重拆蓝图' : '调用 Commander 生成蓝图', form);
-}
-
-function openRetryNodeModal(goalId, node) {
-  const harnessSelect = el('select', {}, buildHarnessOptions(`保持原 Harness (${node.harness_id})`));
-  if (node.fallback_harness_id) {
-    harnessSelect.value = node.fallback_harness_id;
-  }
-  const extraInput = el('textarea', {
-    rows: '3',
-    placeholder: '可选：补充重跑指导（例如修复刚才失败的具体原因）...',
-  });
-  const errEl = el('p', { class: 'inline-error hidden', role: 'alert' });
-  const submitBtn = el('button', { type: 'submit', class: 'btn btn-primary', text: '确认重跑节点' });
-
-  const form = el('form', { class: 'stack-md' }, [
-    el('p', { class: 'muted', text: `将重跑节点「${node.node_key} · ${node.title}」并解除因此阻塞的下游节点。` }),
-    el('label', { class: 'field' }, [
-      el('span', { class: 'field-label', text: '执行 Harness（可选切换）' }),
-      harnessSelect,
-    ]),
-    el('label', { class: 'field' }, [
-      el('span', { class: 'field-label', text: '补充指令（可选）' }),
-      extraInput,
-    ]),
-    errEl,
-    el('div', { class: 'modal-footer' }, [
-      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
-      submitBtn,
-    ]),
-  ]);
-
-  form.addEventListener('submit', async (evt) => {
-    evt.preventDefault();
-    errEl.classList.add('hidden');
-    submitBtn.disabled = true;
-    try {
-      const body = {};
-      if (harnessSelect.value) body.harnessId = harnessSelect.value;
-      const ins = extraInput.value.trim();
-      if (ins) body.instruction = ins;
-      const updated = await api(
-        `/api/v1/goals/${encodeURIComponent(goalId)}/nodes/${encodeURIComponent(node.id)}/retry`,
-        { method: 'POST', body },
-      );
-      closeModal();
-      state.goalDetail = updated;
-      toast(`已重新派发节点 ${node.node_key}`, 'ok');
-      await loadOverview({ quiet: true });
-      renderGoalDetail();
-    } catch (err) {
-      errEl.textContent = err.message || '重跑节点失败';
-      errEl.classList.remove('hidden');
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
-
-  openModal(`重跑子目标：${node.node_key}`, form);
-}
-
 function renderRuntimeNodes(detail) {
   const goal = detail.goal;
   const canRecover = isRetryableGoalState(goal.state);
+  const enabledHarnessCount = getSortedHarnesses().filter((h) => h.enabled).length;
   const section = el('div', { class: 'stack-sm' }, [
     el('div', { class: 'goal-section-head' }, [
-      el('h4', { text: `子目标执行明细（${detail.nodes.length}）` }),
+      el('h4', { text: `子目标执行明细与 6 合 1 恢复动作箱（${detail.nodes.length}）` }),
+      el('span', { class: 'muted text-sm', text: '1 节点 = 1 持久化任务；工作台验收 / 续跑 / 分叉 / 实验选胜者自动回流推进' }),
     ]),
   ]);
 
   for (const node of detail.nodes) {
     const active = node.state === 'running' || node.state === 'retrying';
-    const actions = el('div', { class: 'row-inline' });
-    if (node.task_id) {
+    const runs = node.runs ?? [];
+    const ckpts = node.checkpoints ?? [];
+    const hasResumable = runs.some((r) => r.canResumeL1 || r.canResumeL2);
+    const hasConfirmableArtifact = Boolean(
+      (node.artifact_text && node.artifact_text.trim())
+      || node.result_tree_sha
+      || runs.some((r) => r.hasSummary || r.resultTreeSha),
+    );
+    const harnessObj = findHarnessObj(node.harness_id);
+
+    const actions = el('div', { class: 'goal-actions-bar' });
+    if (canRecover && !active && node.state !== 'succeeded' && hasConfirmableArtifact) {
       actions.appendChild(
         el('button', {
           type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          text: '查看任务详情',
-          onClick: () => {
-            hooks.switchView('workbench');
-            void loadTaskDetail(node.task_id);
-          },
+          class: node.advisoryAuditOnly ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm',
+          dataset: { action: 'node-confirm', nodeKey: node.node_key },
+          text: '确认产物继续',
+          onClick: () => openConfirmArtifactModal(goal.id, node),
         }),
       );
     }
-    if (canRecover && !active && node.state !== 'succeeded') {
+    if (canRecover && !active && hasResumable) {
       actions.appendChild(
         el('button', {
           type: 'button',
           class: 'btn btn-secondary btn-sm',
-          text: '重跑',
+          dataset: { action: 'node-resume', nodeKey: node.node_key },
+          text: 'L1/L2 续跑',
+          onClick: () => openResumeNodeModal(goal.id, node),
+        }),
+      );
+    }
+    if (canRecover && !active && ckpts.length > 0) {
+      actions.appendChild(
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          dataset: { action: 'node-fork', nodeKey: node.node_key },
+          text: `检查点分叉 (${ckpts.length})`,
+          onClick: () => openForkNodeModal(goal.id, node),
+        }),
+      );
+    }
+    if (canRecover && !active && enabledHarnessCount >= 2) {
+      actions.appendChild(
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          dataset: { action: 'node-experiment', nodeKey: node.node_key },
+          text: '对比实验',
+          onClick: () => openNodeExperimentModal(goal.id, node),
+        }),
+      );
+    }
+    if (canRecover && !active) {
+      actions.appendChild(
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          dataset: { action: 'node-retry', nodeKey: node.node_key },
+          text: '干净重跑',
           onClick: () => openRetryNodeModal(goal.id, node),
         }),
       );
@@ -849,6 +854,7 @@ function renderRuntimeNodes(detail) {
         el('button', {
           type: 'button',
           class: 'btn btn-ghost btn-sm',
+          dataset: { action: 'node-skip', nodeKey: node.node_key },
           text: '跳过',
           onClick: async () => {
             try {
@@ -857,7 +863,12 @@ function renderRuntimeNodes(detail) {
                 { method: 'POST', body: {} },
               );
               state.goalDetail = updated;
-              toast(`已跳过节点 ${node.node_key}`, 'ok');
+              toast(
+                node.criticality === 'critical'
+                  ? `已跳过主线节点 ${node.node_key}（最终结论将降为 amber）`
+                  : `已跳过节点 ${node.node_key}`,
+                'ok',
+              );
               await loadOverview({ quiet: true });
               renderGoalDetail();
             } catch (err) {
@@ -867,6 +878,38 @@ function renderRuntimeNodes(detail) {
         }),
       );
     }
+    if (node.task_id) {
+      actions.appendChild(
+        el('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          dataset: { action: 'node-open-task', nodeKey: node.node_key },
+          text: '工作台详情 →',
+          onClick: () => {
+            hooks.switchView('workbench');
+            void loadTaskDetail(node.task_id);
+          },
+        }),
+      );
+    }
+
+    const totalTcs = Number(node.totalToolCalls ?? 0);
+    const totalIn = Number(node.totalTokenIn ?? 0);
+    const totalOut = Number(node.totalTokenOut ?? 0);
+    const tcBadge = totalTcs >= 80
+      ? el('span', { class: 'badge badge-usage-danger mono', text: `⚠ ${totalTcs} calls` })
+      : totalTcs >= 40
+        ? el('span', { class: 'badge badge-usage-warn mono', text: `${totalTcs} calls` })
+        : totalTcs > 0
+          ? el('span', { class: 'badge badge-neutral mono', text: `${totalTcs} calls` })
+          : null;
+    const tokBadge = totalIn >= 400_000
+      ? el('span', { class: 'badge badge-usage-danger mono', text: `⚠ ${formatCountShort(totalIn)} tok` })
+      : totalIn >= 200_000
+        ? el('span', { class: 'badge badge-usage-warn mono', text: `${formatCountShort(totalIn)} tok` })
+        : totalIn > 0
+          ? el('span', { class: 'badge badge-neutral mono', text: `${formatCountShort(totalIn)}/${formatCountShort(totalOut)} tok` })
+          : null;
 
     const badges = el('div', { class: 'row-inline' }, [
       stateBadge(node.state),
@@ -877,8 +920,54 @@ function renderRuntimeNodes(detail) {
       el('span', { class: 'badge badge-neutral mono', text: node.output_mode }),
       el('span', { class: 'badge badge-neutral mono', text: node.context_mode }),
       el('span', { class: 'badge badge-neutral mono', text: node.harness_id }),
+      harnessObj ? pricingTierBadge(harnessObj) : null,
+      tcBadge,
+      tokBadge,
       truthVerdictBadge(node.truthVerdict, node.truthPassed, node.truthTotal),
     ]);
+
+    const metaParts = [
+      `尝试 ${node.attempt_count} 次${runs.length > 0 ? `（同一 Task 下 ${runs.length} Run）` : ''}`,
+      node.rework_count > 0 ? ` · 返工 ${node.rework_count} 次` : '',
+      node.durationMs !== null ? ` · 耗时 ${formatDuration(node.durationMs)}` : '',
+      node.totalCostMicroUsd > 0 ? ` · 费用 ${formatCostUsd(node.totalCostMicroUsd, node.hasContextDeltaEstimate)}` : '',
+      node.dependsOnKeys.length > 0 ? ` · 依赖: ${node.dependsOnKeys.join(', ')}` : ' · 根层节点',
+      node.result_tree_sha ? ` · tree ${shortSha(node.result_tree_sha)}` : '',
+    ];
+
+    const auditDetails = node.auditDetails ?? [];
+    const issuePanel = node.pendingExperimentGroupId
+      ? el('div', { class: 'goal-exp-box' }, [
+          el('strong', { text: '🧪 Fork-Run 对比实验待决出胜出者' }),
+          el('div', { class: 'text-sm', text: '请点「工作台详情 →」对比各变体并验收胜出 Run，目标团队将自动推进下游；或直接点「确认产物继续」。' }),
+        ])
+      : node.advisoryAuditOnly
+        ? el('div', { class: 'goal-advisory-box stack-xs' }, [
+            el('strong', { text: `⚠ 产物已完整生成（${(node.artifact_text ?? '').length} 字），检测到 ${auditDetails.length} 条 ask 旁路审计告警，确认无风险可一键「确认产物继续」：` }),
+            ...auditDetails.slice(0, 5).map((a) =>
+              el('div', {
+                class: 'mono text-sm',
+                text: `• ${a.toolName ?? a.operation} (${a.reason})${a.message ? `: ${a.message.slice(0, 140)}` : ''}`,
+              }),
+            ),
+          ])
+        : (node.failure_category || node.failure_detail)
+          ? el('div', { class: 'goal-failure-box' }, [
+              node.failure_category
+                ? el('div', {
+                    class: 'goal-failure-cat',
+                    text: FAILURE_CATEGORY_LABELS[node.failure_category] ?? node.failure_category,
+                  })
+                : null,
+              node.failure_detail ? el('div', { class: 'mono', text: node.failure_detail }) : null,
+              ...auditDetails.slice(0, 4).map((a) =>
+                el('div', {
+                  class: 'mono text-sm',
+                  text: `• [${a.severity}] ${a.toolName ?? a.operation}: ${a.reason}`,
+                }),
+              ),
+            ])
+          : null;
 
     const card = el('div', { class: `goal-runtime-card state-${node.state}` }, [
       el('div', { class: 'goal-runtime-head' }, [
@@ -889,29 +978,13 @@ function renderRuntimeNodes(detail) {
           ]),
           badges,
         ]),
-        actions,
       ]),
-      el('div', { class: 'goal-runtime-meta muted mono' }, [
-        `尝试 ${node.attempt_count} 次`,
-        node.rework_count > 0 ? ` · 返工 ${node.rework_count} 次` : '',
-        node.durationMs !== null ? ` · 耗时 ${formatDuration(node.durationMs)}` : '',
-        node.dependsOnKeys.length > 0 ? ` · 依赖: ${node.dependsOnKeys.join(', ')}` : ' · 根层节点',
-        node.result_tree_sha ? ` · tree ${shortSha(node.result_tree_sha)}` : '',
-      ]),
-      node.failure_category || node.failure_detail
-        ? el('div', { class: 'goal-failure-box' }, [
-            node.failure_category
-              ? el('div', {
-                  class: 'goal-failure-cat',
-                  text: FAILURE_CATEGORY_LABELS[node.failure_category] ?? node.failure_category,
-                })
-              : null,
-            node.failure_detail ? el('div', { class: 'mono', text: node.failure_detail }) : null,
-          ])
-        : null,
+      el('div', { class: 'goal-runtime-meta muted mono' }, metaParts),
+      actions,
+      issuePanel,
       node.artifact_text
         ? el('details', { class: 'goal-artifact-details' }, [
-            el('summary', { text: '查看节点产出摘要 (artifact_text)' }),
+            el('summary', { text: `查看节点产出全文（${node.artifact_text.length.toLocaleString()} 字）` }),
             el('pre', { class: 'goal-artifact-pre', text: node.artifact_text }),
           ])
         : null,
@@ -1004,7 +1077,7 @@ export function renderGoalDetail() {
         class: 'btn btn-secondary btn-sm',
         dataset: { action: 'goal-plan' },
         text: detail.nodes.length > 0 ? '反馈重拆' : '生成蓝图',
-        onClick: () => openReplanModal(detail),
+        onClick: () => openReplanModal(detail, syncGoalDraftFromDetail),
       }),
     );
 
@@ -1031,11 +1104,19 @@ export function renderGoalDetail() {
             acceptanceKind: n.acceptanceKind,
             scopeHints: n.scopeHints,
           }));
+          const wallMin = Number(state.goalDraftWallMin);
+          const maxWallMs = wallMin === 0 ? 0 : Math.max(60_000, Math.round((wallMin || 120) * 60_000));
+          const costStr = String(state.goalDraftMaxCostUsd ?? '').trim();
+          const maxCostMicroUsd = costStr !== '' && Number(costStr) > 0 ? Math.round(Number(costStr) * 1_000_000) : null;
           const updated = await api(`/api/v1/goals/${encodeURIComponent(goal.id)}/blueprint`, {
             method: 'POST',
             body: {
               version: goal.version,
-              budget: { goalMaxSlots: Number(state.goalDraftBudgetSlots ?? goal.budget.goalMaxSlots) },
+              budget: {
+                goalMaxSlots: Number(state.goalDraftBudgetSlots ?? goal.budget.goalMaxSlots),
+                maxWallMs,
+                maxCostMicroUsd,
+              },
               nodes: payloadNodes,
             },
           });
@@ -1141,17 +1222,32 @@ export function renderGoalDetail() {
     }),
   );
 
+  const usage = detail.budgetUsage;
+  const totalTcs = Number(usage.totalToolCalls ?? 0);
+  const totalIn = Number(usage.totalTokenIn ?? 0);
+  const totalOut = Number(usage.totalTokenOut ?? 0);
+
   container.appendChild(
     el('div', { class: 'goal-detail-header' }, [
       el('div', { class: 'stack-xs' }, [
         el('div', { class: 'row-inline' }, [
           el('h3', { text: goal.title }),
           stateBadge(goal.state),
+          goal.verdict ? truthVerdictBadge(goal.verdict, null, null) : null,
           el('span', { class: 'badge badge-neutral mono', text: `v${goal.version}` }),
+          totalTcs >= 120
+            ? el('span', { class: 'badge badge-usage-danger mono', text: `⚠ 累计 ${totalTcs} tool calls` })
+            : totalTcs >= 60
+              ? el('span', { class: 'badge badge-usage-warn mono', text: `累计 ${totalTcs} calls` })
+              : null,
         ]),
         el('div', { class: 'muted mono goal-meta-line' }, [
-          `${goal.project_name} · base ${shortSha(goal.base_sha)} · 并发槽 ${detail.budgetUsage.activeSlots}/${goal.budget.goalMaxSlots} · 节点 ${detail.budgetUsage.nodeCount}/${goal.budget.maxNodes}`,
-          detail.budgetUsage.elapsedMs > 0 ? ` · 已耗时 ${formatDuration(detail.budgetUsage.elapsedMs)}` : '',
+          `${goal.project_name} · base ${shortSha(goal.base_sha)} · 并发槽 ${usage.activeSlots}/${goal.budget.goalMaxSlots} · 节点 ${usage.nodeCount}/${goal.budget.maxNodes} · 时长上限 ${formatWallBudget(goal.budget.maxWallMs)}`,
+          usage.elapsedMs > 0 ? ` · 已耗时 ${formatDuration(usage.elapsedMs)}` : '',
+          totalTcs > 0 ? ` · calls ${totalTcs}` : '',
+          totalIn > 0 ? ` · tok ${formatCountShort(totalIn)}/${formatCountShort(totalOut)}` : '',
+          usage.totalCostMicroUsd > 0 ? ` · 费用 ${formatCostUsd(usage.totalCostMicroUsd, usage.hasContextDeltaEstimate)}` : '',
+          goal.budget.maxCostMicroUsd ? ` (上限 ${formatCostUsd(goal.budget.maxCostMicroUsd)})` : '',
           ` · 创建于 ${formatTime(goal.created_at)}`,
         ]),
       ]),
@@ -1215,15 +1311,45 @@ export function renderGoalDetail() {
     container.appendChild(renderRuntimeNodes(detail));
   }
 
-  // Final aggregated Markdown report
-  if (goal.summary_markdown) {
+  // Final aggregated Markdown report (full un-truncated + copy & .md download!)
+  const hasAnyArtifact = detail.nodes.some((n) => n.artifact_text && n.artifact_text.trim());
+  if (goal.summary_markdown || hasAnyArtifact) {
+    const summaryText = goal.summary_markdown || '';
     container.appendChild(
       el('div', { class: 'stack-xs' }, [
         el('div', { class: 'goal-section-head' }, [
-          el('h4', { text: '团队汇总报告（Markdown）' }),
-          el('span', { class: 'muted', text: 'v1.1-a 只读汇总；Git 3-way 自动合并将在 v1.1-b 上线' }),
+          el('h4', {
+            text: summaryText
+              ? `团队汇总报告（${summaryText.length.toLocaleString()} 字 · 支持导出完整全文）`
+              : '团队汇总报告（可导出当前已产出全文）',
+          }),
+          el('div', { class: 'row-inline' }, [
+            summaryText
+              ? el('button', {
+                  type: 'button',
+                  class: 'btn btn-secondary btn-sm',
+                  dataset: { action: 'goal-copy-summary' },
+                  text: '复制报告',
+                  onClick: async () => {
+                    try {
+                      await navigator.clipboard.writeText(summaryText);
+                      toast('已复制汇总报告到剪贴板', 'ok');
+                    } catch {
+                      toast('剪贴板不可用，请点击「下载 .md」导出', 'danger');
+                    }
+                  },
+                })
+              : null,
+            el('button', {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              dataset: { action: 'goal-download-summary' },
+              text: '下载完整 .md',
+              onClick: () => void downloadGoalSummaryMarkdown(goal.id),
+            }),
+          ]),
         ]),
-        el('pre', { class: 'goal-summary-box', text: goal.summary_markdown }),
+        summaryText ? el('pre', { class: 'goal-summary-box', text: summaryText }) : null,
       ]),
     );
   }
@@ -1237,107 +1363,5 @@ export function renderGoalsView() {
 }
 
 export function openNewGoalModal() {
-  const projects = state.overview?.projects ?? [];
-  if (projects.length === 0) {
-    toast('请先在「项目与定时」中注册至少一个 Git 项目', 'danger');
-    return;
-  }
-
-  const projectSelect = el(
-    'select',
-    { required: true },
-    projects.map((p) => el('option', { value: p.id, text: `${p.name} (${p.workspace_root})` })),
-  );
-  if (state.projectFilter && projects.some((p) => p.id === state.projectFilter)) {
-    projectSelect.value = state.projectFilter;
-  }
-
-  const titleInput = el('input', {
-    type: 'text',
-    required: true,
-    maxlength: '160',
-    placeholder: '例如：重构认证模块并补齐边界测试',
-  });
-  const objectiveArea = el('textarea', {
-    rows: '4',
-    required: true,
-    placeholder: '描述高层目标、约束边界与期望交付物；Commander 将据此语义拆解出并行/串行子目标 DAG...',
-  });
-  const plannerSelect = el('select', {}, buildHarnessOptions('自动选择（优先 proposal 只读规划）'));
-  const maxConc = state.overview?.info?.maxConcurrentRuns ?? 3;
-  const defaultSlots = Math.min(2, maxConc);
-  const slotsInput = el('input', {
-    type: 'number',
-    min: '1',
-    max: String(maxConc),
-    value: String(defaultSlots),
-  });
-  const autoPlanCheck = el('input', { type: 'checkbox' });
-
-  const errEl = el('p', { class: 'inline-error hidden', role: 'alert' });
-  const submitBtn = el('button', { type: 'submit', class: 'btn btn-primary', text: '创建目标' });
-
-  const form = el('form', { class: 'stack-md' }, [
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '所属项目' }), projectSelect]),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '目标标题' }), titleInput]),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '目标描述与约束' }), objectiveArea]),
-    el('div', { class: 'form-grid-2' }, [
-      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Commander 规划 Harness' }), plannerSelect]),
-      el('label', { class: 'field' }, [
-        el('span', { class: 'field-label', text: `团队最大并发槽（上限 ${maxConc}）` }),
-        slotsInput,
-      ]),
-    ]),
-    el('label', { class: 'goal-dep-chip' }, [
-      autoPlanCheck,
-      el('span', { text: '创建后立即调用 Commander 自动拆解蓝图（否则先创建草稿）' }),
-    ]),
-    errEl,
-    el('div', { class: 'modal-footer' }, [
-      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
-      submitBtn,
-    ]),
-  ]);
-
-  form.addEventListener('submit', async (evt) => {
-    evt.preventDefault();
-    errEl.classList.add('hidden');
-    const title = titleInput.value.trim();
-    const objective = objectiveArea.value.trim();
-    if (!title || !objective) {
-      errEl.textContent = '请填写目标标题和描述';
-      errEl.classList.remove('hidden');
-      return;
-    }
-    submitBtn.disabled = true;
-    submitBtn.textContent = autoPlanCheck.checked ? '创建并拆解中...' : '创建中...';
-    try {
-      const detail = await api('/api/v1/goals', {
-        method: 'POST',
-        body: {
-          projectId: projectSelect.value,
-          title,
-          objective,
-          ...(plannerSelect.value ? { plannerHarnessId: plannerSelect.value } : {}),
-          budget: { goalMaxSlots: Number(slotsInput.value) || defaultSlots },
-          autoPlan: autoPlanCheck.checked,
-        },
-      });
-      closeModal();
-      state.selectedGoalId = detail.goal.id;
-      state.goalDetail = detail;
-      syncGoalDraftFromDetail(detail, true);
-      toast(autoPlanCheck.checked ? `已创建并拆解 ${detail.nodes.length} 个子目标` : '目标草稿已创建', 'ok');
-      await loadOverview({ quiet: true });
-      renderGoalsView();
-    } catch (err) {
-      errEl.textContent = err.message || '创建目标失败';
-      errEl.classList.remove('hidden');
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = '创建目标';
-    }
-  });
-
-  openModal('新建多 Agent 目标团队', form);
+  openNewGoalDialog(syncGoalDraftFromDetail);
 }

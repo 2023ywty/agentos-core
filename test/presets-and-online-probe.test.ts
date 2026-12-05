@@ -148,9 +148,10 @@ describe('Domestic Presets Initializer & Online Live Capability Prober (CLI, API
     const http = await startServer(core, { port: 0, toolsRoot: fakeToolsRoot });
 
     try {
-      // 1. initDomesticPresets creates 3 presets idempotently & leaves capabilities unmeasured (fail-closed)
+      // 1. initDomesticPresets creates 4 presets (incl. local-qwen35-4b) idempotently & leaves capabilities unmeasured (fail-closed)
       const firstInit = await initDomesticPresets(core, { toolsRoot: fakeToolsRoot });
-      assert.equal(firstInit.items.length, 3);
+      assert.equal(firstInit.items.length, 4);
+      assert.ok(firstInit.items.some((i) => i.harnessId === 'local-qwen35-4b'));
       assert.ok(firstInit.items.every((i) => i.action === 'created' && i.detectedBinary === true));
       assert.equal(core.harnesses.listCapabilities().length, 0, 'initDomesticPresets without --probe must NOT fabricate capability rows');
 

@@ -66,7 +66,7 @@ const SkillSchema = z.object({
 const GoalBudgetSchema = z.object({
   goalMaxSlots: z.number().int().min(1).max(16).optional(),
   maxNodes: z.number().int().min(1).max(20).optional(),
-  maxWallMs: z.number().int().min(10_000).max(24 * 60 * 60_000).optional(),
+  maxWallMs: z.union([z.literal(0), z.number().int().min(10_000).max(24 * 60 * 60_000)]).optional(),
   maxCostMicroUsd: z.number().int().nonnegative().nullable().optional(),
   maxTransientRetries: z.number().int().min(0).max(5).optional(),
   maxReworkAttempts: z.number().int().min(0).max(5).optional(),
@@ -313,6 +313,33 @@ const Schemas = {
     harnessId: z.string().trim().min(1).max(64).optional(),
     instruction: z.string().max(8_000).optional(),
   }).strict(),
+  goalNodeConfirm: z.object({
+    runId: z.string().uuid().optional(),
+    artifactText: z.string().max(512_000).optional(),
+    markAs: z.enum(['succeeded', 'degraded']).default('succeeded'),
+    decidedBy: z.string().trim().min(1).max(120).default('owner'),
+    feedbackTag: z.string().trim().min(1).max(64).optional(),
+  }).strict(),
+  goalNodeResume: z.object({
+    runId: z.string().uuid().optional(),
+    instruction: z.string().max(8_000).optional(),
+  }).strict(),
+  goalNodeFork: z.object({
+    runId: z.string().uuid().optional(),
+    ckptSeq: z.number().int().positive().optional(),
+    harnessId: z.string().trim().min(1).max(64).optional(),
+    instruction: z.string().max(8_000).optional(),
+  }).strict(),
+  goalNodeExperiment: z.object({
+    createdBy: z.string().trim().min(1).max(120).default('owner'),
+    maxSlots: z.number().int().min(1).max(2).default(1),
+    variants: z.array(z.object({
+      harnessId: z.string().trim().min(1).max(64),
+      agentId: z.string().uuid().optional(),
+      agentVersion: z.number().int().positive().optional(),
+      instruction: z.string().max(16_000).optional(),
+    }).strict()).min(2).max(8),
+  }).strict(),
   goalAccept: z.object({
     decidedBy: z.string().trim().min(1).max(120).default('owner'),
   }).strict(),
@@ -528,6 +555,11 @@ export async function startServer(
       if (!isAuthorized(req)) {
         core.audit.denied('http', path, 'auth_required', { requestId });
         sendJson(res, 401, { error: 'Unauthorized', requestId }, requestId);
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/session') {
+        sendJson(res, 200, { ok: true, instanceId }, requestId);
         return;
       }
 
@@ -970,10 +1002,51 @@ export async function startServer(
         sendJson(res, 200, detail, requestId);
         return;
       }
+      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/confirm$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalNodeConfirm);
+        const detail = await core.goals.confirmNodeArtifact(match[1]!, match[2]!, input);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/resume$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalNodeResume);
+        const resumed = await core.goals.resumeNode(match[1]!, match[2]!, input);
+        sendJson(res, 200, resumed, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/fork$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalNodeFork);
+        const forked = await core.goals.forkNodeFromCheckpoint(match[1]!, match[2]!, input);
+        sendJson(res, 200, forked, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/experiment$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalNodeExperiment);
+        const started = await core.goals.startNodeExperiment(match[1]!, match[2]!, input);
+        sendJson(res, 201, started, requestId);
+        return;
+      }
       match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/skip$/.exec(path);
       if (method === 'POST' && match) {
         const detail = await core.goals.skipNode(match[1]!, match[2]!);
         sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/summary\.md$/.exec(path);
+      if (method === 'GET' && match) {
+        const exported = core.goals.getFullSummaryMarkdown(match[1]!);
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${exported.filename}"`,
+          'X-Request-Id': requestId,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        });
+        res.end(exported.markdown, 'utf8');
         return;
       }
       match = /^\/api\/v1\/goals\/([^/]+)\/stop$/.exec(path);

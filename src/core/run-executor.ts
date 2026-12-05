@@ -6,6 +6,7 @@ import {
   currentEnvPlatform,
   type ApprovalRow,
   type EvidenceSource,
+  type HarnessPolicy,
   type RunEventKind,
   type SessionRow,
   type TaskRow,
@@ -13,7 +14,13 @@ import {
   type TokenUsageSource,
   type WriteEnforcementMode,
 } from '../domain/types.js';
-import type { PermissionBridge, ProposedEdit, RuntimeAdapterRegistry, RuntimeStreamEvent } from '../runtime/adapter.js';
+import {
+  isRuntimeTimeoutError,
+  type PermissionBridge,
+  type ProposedEdit,
+  type RuntimeAdapterRegistry,
+  type RuntimeStreamEvent,
+} from '../runtime/adapter.js';
 import type { EventLedger, SecurityAudit } from '../storage/audit.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ResourceLockManager } from '../storage/locks.js';
@@ -23,6 +30,39 @@ import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
 import { evaluateCapabilityGate } from './gates.js';
 import type { SchedulingPolicy } from './policy.js';
 import { computeTruthVerdict, evaluateChecksAgainstSnapshot } from './truth-grader.js';
+
+const MAX_PARTIAL_SUMMARY_CHARS = 32_000;
+
+export interface UsageSnapshot {
+  tokenIn: number;
+  tokenOut: number;
+  tokenSource: TokenUsageSource | null;
+  costMicroUsd: number;
+}
+
+/**
+ * Computes micro-USD cost honestly:
+ * - Uses provider-reported `reportedCostMicroUsd` verbatim when > 0.
+ * - Otherwise computes `round(tokenIn * inputUsdPer1M + tokenOut * outputUsdPer1M)`
+ *   (exact because `1 USD = 1_000_000 micro-USD`, cancelling `/ 1_000_000`).
+ * - Note: when `tokenSource === 'context-delta'`, this represents a single-window lower-bound estimate.
+ */
+export function computeRunCostMicroUsd(
+  usage: { tokenIn: number; tokenOut: number; tokenSource: TokenUsageSource | null },
+  policy: HarnessPolicy,
+  reportedCostMicroUsd: number,
+): number {
+  if (reportedCostMicroUsd > 0) return Math.round(reportedCostMicroUsd);
+  if (usage.tokenSource === null) return 0;
+  const inRate = typeof policy.inputUsdPer1M === 'number' && Number.isFinite(policy.inputUsdPer1M) && policy.inputUsdPer1M >= 0
+    ? policy.inputUsdPer1M
+    : 0;
+  const outRate = typeof policy.outputUsdPer1M === 'number' && Number.isFinite(policy.outputUsdPer1M) && policy.outputUsdPer1M >= 0
+    ? policy.outputUsdPer1M
+    : 0;
+  if (inRate === 0 && outRate === 0) return 0;
+  return Math.max(0, Math.round(usage.tokenIn * inRate + usage.tokenOut * outRate));
+}
 
 interface PendingToolGate {
   approvalId: string;
@@ -306,6 +346,49 @@ export class RunExecutor {
     let wtToken = wtLock.token;
     let keepLocksSuspended = false;
 
+    // Hoisted so `catch` (timeout / failure / cancel) persists accumulated tokens, cost, and timeout checkpoints!
+    let providerTokenIn = 0;
+    let providerTokenOut = 0;
+    let hasProviderUsage = false;
+    let contextDeltaTokenIn = 0;
+    let contextDeltaTokenOut = 0;
+    let hasContextDeltaUsage = false;
+    let otherTokenIn = 0;
+    let otherTokenOut = 0;
+    let hasOtherUsage = false;
+    let costMicroUsd = 0;
+    let toolCallCounter = 0;
+    let prevCkptCommit = run.run_base;
+    let baselineIgnored = new Set<string>();
+    let worktreeReady = false;
+    let writeEnforcement: WriteEnforcementMode | null = null;
+    let pendingCkpt: Promise<void> = Promise.resolve();
+
+    const resolveUsageSummary = (): UsageSnapshot => {
+      // Authoritative provider billing usage (`_meta.usage`) supersedes estimated `context-delta` window deltas
+      // so dual-reporting adapters (e.g. CodeBuddy ACP) are never double-counted as `'mixed'`.
+      let base: { tokenIn: number; tokenOut: number; tokenSource: TokenUsageSource | null };
+      if (hasProviderUsage) {
+        base = { tokenIn: providerTokenIn, tokenOut: providerTokenOut, tokenSource: 'provider-usage' };
+      } else if (hasContextDeltaUsage && !hasOtherUsage) {
+        base = { tokenIn: contextDeltaTokenIn, tokenOut: contextDeltaTokenOut, tokenSource: 'context-delta' };
+      } else if (hasOtherUsage && !hasContextDeltaUsage) {
+        base = { tokenIn: otherTokenIn, tokenOut: otherTokenOut, tokenSource: 'mixed' };
+      } else if (hasContextDeltaUsage && hasOtherUsage) {
+        base = {
+          tokenIn: contextDeltaTokenIn + otherTokenIn,
+          tokenOut: contextDeltaTokenOut + otherTokenOut,
+          tokenSource: 'mixed',
+        };
+      } else {
+        base = { tokenIn: 0, tokenOut: 0, tokenSource: null };
+      }
+      return {
+        ...base,
+        costMicroUsd: computeRunCostMicroUsd(base, harness.policy, costMicroUsd),
+      };
+    };
+
     const leaseTimer = setInterval(() => {
       locks.renew(sessKey, run.id, sessToken, lockLeaseMs);
       locks.renew(wtKey, run.id, wtToken, lockLeaseMs);
@@ -323,7 +406,8 @@ export class RunExecutor {
 
       // 2. Ensure worktree exists & capture baseline ignored files (Gap A)
       await ledger.ensureWorktree(project.workspace_root, session.worktree_path, run.run_base);
-      const baselineIgnored = await ledger.listIgnoredFiles(session.worktree_path);
+      worktreeReady = true;
+      baselineIgnored = await ledger.listIgnoredFiles(session.worktree_path);
 
       // 3. Probe harness binary version, fail-closed capability lookup, and active capability gate
       const adapter = adapters.get(harness.adapterKind);
@@ -344,47 +428,13 @@ export class RunExecutor {
       if (!gate.allowed) {
         throw new CoreError(409, gate.reason, gate.denial);
       }
-      const writeEnforcement = gate.writeEnforcement;
+      writeEnforcement = gate.writeEnforcement;
 
       storage.db.prepare(
         "UPDATE task_runs SET state = 'running', write_enforcement = ? WHERE id = ?",
       ).run(writeEnforcement, run.id);
 
-      let providerTokenIn = 0;
-      let providerTokenOut = 0;
-      let hasProviderUsage = false;
-      let contextDeltaTokenIn = 0;
-      let contextDeltaTokenOut = 0;
-      let hasContextDeltaUsage = false;
-      let otherTokenIn = 0;
-      let otherTokenOut = 0;
-      let hasOtherUsage = false;
-      let costMicroUsd = 0;
-      let toolCallCounter = 0;
-      let prevCkptCommit = run.run_base;
       const ckptEvery = harness.policy.checkpointEveryToolCalls ?? 5;
-
-      const resolveUsageSummary = (): { tokenIn: number; tokenOut: number; tokenSource: TokenUsageSource | null } => {
-        // Authoritative provider billing usage (`_meta.usage`) supersedes estimated `context-delta` window deltas
-        // so dual-reporting adapters (e.g. CodeBuddy ACP) are never double-counted as `'mixed'`.
-        if (hasProviderUsage) {
-          return { tokenIn: providerTokenIn, tokenOut: providerTokenOut, tokenSource: 'provider-usage' };
-        }
-        if (hasContextDeltaUsage && !hasOtherUsage) {
-          return { tokenIn: contextDeltaTokenIn, tokenOut: contextDeltaTokenOut, tokenSource: 'context-delta' };
-        }
-        if (hasOtherUsage && !hasContextDeltaUsage) {
-          return { tokenIn: otherTokenIn, tokenOut: otherTokenOut, tokenSource: 'mixed' };
-        }
-        if (hasContextDeltaUsage && hasOtherUsage) {
-          return {
-            tokenIn: contextDeltaTokenIn + otherTokenIn,
-            tokenOut: contextDeltaTokenOut + otherTokenOut,
-            tokenSource: 'mixed',
-          };
-        }
-        return { tokenIn: 0, tokenOut: 0, tokenSource: null };
-      };
 
       const permissions: PermissionBridge = {
         assertWriteFence: () => {
@@ -472,7 +522,6 @@ export class RunExecutor {
         },
       };
 
-      let pendingCkpt = Promise.resolve();
       const onEvent = (ev: RuntimeStreamEvent): void => {
         if (ev.kind === 'started') {
           if (ev.nativeSessionId) {
@@ -560,10 +609,18 @@ export class RunExecutor {
           ? 'session_resume'
           : 'fresh';
 
+      const goalNodeMeta = harness.adapterKind === 'proposal'
+        ? (storage.db.prepare('SELECT output_mode FROM goal_nodes WHERE task_id = ? LIMIT 1').get(task.id) as { output_mode: string } | undefined)
+        : undefined;
+      const isReportOnly =
+        harness.adapterKind === 'proposal'
+        && (task.acceptance_kind === 'evidence-review' || goalNodeMeta?.output_mode === 'artifact');
+
       const output = await adapter.run({
         runId: run.id,
         worktreePath: session.worktree_path,
         acceptanceKind: task.acceptance_kind,
+        reportOnly: isReportOnly,
         instruction: run.instruction,
         agentInstructions: agent?.instructions ?? '',
         skills: agent?.skills ?? [],
@@ -584,14 +641,14 @@ export class RunExecutor {
         storage.db.prepare('UPDATE sessions SET native_session_id = ? WHERE id = ?').run(output.nativeSessionId, session.id);
       }
 
-      // Proposal mode (`byte-review`): pause for human exact-byte approval before mutating disk!
-      if (task.acceptance_kind === 'byte-review') {
-        const edits = output.proposedEdits ?? [];
+      // Proposal mode (`byte-review`) OR read-only `reportOnly` Proposal synthesis
+      if (task.acceptance_kind === 'byte-review' || isReportOnly) {
+        const edits = isReportOnly ? [] : (output.proposedEdits ?? []);
         for (const edit of edits) {
           checkPathScope(edit.path, allowedPaths, 'byte-review');
         }
         const usageSummary = resolveUsageSummary();
-        // Zero-change proposal (`edits.length === 0`): complete directly into review_required without creating an empty approval!
+        // Zero-change proposal or read-only artifact report: complete directly into review_required without empty approval!
         if (edits.length === 0) {
           const endTs = now();
           storage.transaction(() => {
@@ -599,7 +656,7 @@ export class RunExecutor {
               run.id,
               'terminal',
               'client-executed',
-              { summary: output.summary, noChanges: true },
+              { summary: output.summary, noChanges: true, ...(isReportOnly ? { reportOnly: true } : {}) },
               { treeSha: undefined, ignoredTouched: [] },
             );
             storage.db.prepare(`
@@ -614,7 +671,7 @@ export class RunExecutor {
               usageSummary.tokenIn,
               usageSummary.tokenOut,
               usageSummary.tokenSource,
-              costMicroUsd,
+              usageSummary.costMicroUsd,
               run.id,
             );
             storage.db.prepare("UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?").run(task.id);
@@ -623,7 +680,7 @@ export class RunExecutor {
               projectId: run.project_id,
               taskId: run.task_id,
               runId: run.id,
-              payload: { treeSha: null, noChanges: true, ignoredTouched: [] },
+              payload: { treeSha: null, noChanges: true, ignoredTouched: [], ...(isReportOnly ? { reportOnly: true } : {}) },
             });
           });
           return;
@@ -656,7 +713,7 @@ export class RunExecutor {
             UPDATE task_runs
             SET state = 'waiting_approval', summary = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
             WHERE id = ?
-          `).run(output.summary, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, costMicroUsd, run.id);
+          `).run(output.summary, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, usageSummary.costMicroUsd, run.id);
           storage.db.prepare("UPDATE tasks SET state = 'waiting_approval', version = version + 1 WHERE id = ?").run(task.id);
           locks.suspend(sessKey, run.id, sessToken, approvalTtlMs + 60_000);
           locks.suspend(wtKey, run.id, wtToken, approvalTtlMs + 60_000);
@@ -775,7 +832,7 @@ export class RunExecutor {
           SET state = 'succeeded', result_tree_sha = ?, summary = ?,
               ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
           WHERE id = ?
-        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, costMicroUsd, run.id);
+        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, usageSummary.costMicroUsd, run.id);
         storage.db.prepare(
           "UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?",
         ).run(task.id);
@@ -843,13 +900,50 @@ export class RunExecutor {
       }
       const rawPartial = (error as { partialSummary?: unknown } | null)?.partialSummary;
       const partialSummary = typeof rawPartial === 'string' && rawPartial.trim()
-        ? rawPartial.trim().slice(0, 8_000)
+        ? rawPartial.trim().slice(0, MAX_PARTIAL_SUMMARY_CHARS)
         : null;
       const msg = error instanceof Error ? error.message.slice(0, 500) : String(error);
-      if (signal.aborted) {
-        this.cancelOrInterruptRun(run, this.stopping ? 'interrupted' : 'cancelled', msg, startTs, partialSummary);
+      const usageSummary = resolveUsageSummary();
+
+      if (isRuntimeTimeoutError(error)) {
+        let timeoutTreeSha: string | null = null;
+        await pendingCkpt.catch(() => {});
+        if (worktreeReady && writeEnforcement !== 'readonly-proposal') {
+          try {
+            const snap = await ledger.captureSnapshot(
+              project.workspace_root,
+              session.worktree_path,
+              run.id,
+              this.nextEventSeq(run.id),
+              prevCkptCommit,
+              { baselineIgnored },
+            );
+            prevCkptCommit = snap.ckptCommitSha;
+            timeoutTreeSha = snap.treeSha;
+            this.appendRunEvent(
+              run.id,
+              'checkpoint',
+              'client-executed',
+              {
+                ckptCommitSha: snap.ckptCommitSha,
+                refName: snap.refName,
+                trigger: 'timeout',
+                timeoutKind: error.timeoutKind,
+              },
+              { treeSha: snap.treeSha, ignoredTouched: snap.ignoredTouched },
+            );
+          } catch {
+            // Preserve original timeout error if final snapshot capture fails
+          }
+        }
+        this.cancelOrInterruptRun(run, 'interrupted', msg, startTs, partialSummary, usageSummary, timeoutTreeSha, {
+          isTimeout: true,
+          timeoutKind: error.timeoutKind,
+        });
+      } else if (signal.aborted) {
+        this.cancelOrInterruptRun(run, this.stopping ? 'interrupted' : 'cancelled', msg, startTs, partialSummary, usageSummary);
       } else {
-        this.failRun(run, msg, startTs, partialSummary);
+        this.failRun(run, msg, startTs, partialSummary, usageSummary);
       }
     } finally {
       clearInterval(leaseTimer);
@@ -962,17 +1056,44 @@ export class RunExecutor {
     }
   }
 
-  private failRun(run: TaskRunRow, message: string, startTs: number, partialSummary: string | null = null): void {
+  private failRun(
+    run: TaskRunRow,
+    message: string,
+    startTs: number,
+    partialSummary: string | null = null,
+    usage: UsageSnapshot | null = null,
+  ): void {
     const { storage, events, now } = this.deps;
     const ts = now();
+    const hasUsage = Boolean(usage && usage.tokenSource !== null);
     storage.transaction(() => {
       this.appendRunEvent(run.id, 'error', 'client-executed', {
         message,
         ...(partialSummary ? { partialSummary } : {}),
       });
-      storage.db.prepare(
-        "UPDATE task_runs SET state = 'failed', error = ?, summary = COALESCE(?, summary), ended_at = ?, duration_ms = ? WHERE id = ?",
-      ).run(message, partialSummary, ts, ts - startTs, run.id);
+      storage.db.prepare(`
+        UPDATE task_runs
+        SET state = 'failed',
+            error = ?,
+            summary = COALESCE(?, summary),
+            ended_at = ?,
+            duration_ms = ?,
+            token_in = COALESCE(?, token_in),
+            token_out = COALESCE(?, token_out),
+            token_source = COALESCE(?, token_source),
+            cost_micro_usd = COALESCE(?, cost_micro_usd)
+        WHERE id = ?
+      `).run(
+        message,
+        partialSummary,
+        ts,
+        ts - startTs,
+        hasUsage ? usage!.tokenIn : null,
+        hasUsage ? usage!.tokenOut : null,
+        hasUsage ? usage!.tokenSource : null,
+        hasUsage ? usage!.costMicroUsd : null,
+        run.id,
+      );
       storage.db.prepare("UPDATE tasks SET state = 'failed', version = version + 1 WHERE id = ?").run(run.task_id);
       events.emit({
         type: 'run.failed',
@@ -990,18 +1111,46 @@ export class RunExecutor {
     message: string,
     startTs: number,
     partialSummary: string | null = null,
+    usage: UsageSnapshot | null = null,
+    resultTreeSha: string | null = null,
+    extra: { isTimeout?: boolean; timeoutKind?: 'idle' | 'wall' } = {},
   ): void {
     const { storage, events, now } = this.deps;
     const ts = now();
+    const hasUsage = Boolean(usage && usage.tokenSource !== null);
     storage.transaction(() => {
       this.appendRunEvent(run.id, 'error', 'client-executed', {
         message,
         state,
+        ...(extra.isTimeout ? { isTimeout: true, timeoutKind: extra.timeoutKind ?? 'wall' } : {}),
         ...(partialSummary ? { partialSummary } : {}),
       });
-      storage.db.prepare(
-        'UPDATE task_runs SET state = ?, error = ?, summary = COALESCE(?, summary), ended_at = ?, duration_ms = ? WHERE id = ?',
-      ).run(state, message, partialSummary, ts, ts - startTs, run.id);
+      storage.db.prepare(`
+        UPDATE task_runs
+        SET state = ?,
+            error = ?,
+            summary = COALESCE(?, summary),
+            result_tree_sha = COALESCE(?, result_tree_sha),
+            ended_at = ?,
+            duration_ms = ?,
+            token_in = COALESCE(?, token_in),
+            token_out = COALESCE(?, token_out),
+            token_source = COALESCE(?, token_source),
+            cost_micro_usd = COALESCE(?, cost_micro_usd)
+        WHERE id = ?
+      `).run(
+        state,
+        message,
+        partialSummary,
+        resultTreeSha,
+        ts,
+        ts - startTs,
+        hasUsage ? usage!.tokenIn : null,
+        hasUsage ? usage!.tokenOut : null,
+        hasUsage ? usage!.tokenSource : null,
+        hasUsage ? usage!.costMicroUsd : null,
+        run.id,
+      );
       const taskState = state === 'interrupted' ? 'blocked' : 'cancelled';
       storage.db.prepare('UPDATE tasks SET state = ?, version = version + 1 WHERE id = ?').run(taskState, run.task_id);
       events.emit({
@@ -1009,7 +1158,12 @@ export class RunExecutor {
         projectId: run.project_id,
         taskId: run.task_id,
         runId: run.id,
-        payload: { message },
+        payload: {
+          message,
+          ...(extra.isTimeout ? { isTimeout: true, timeoutKind: extra.timeoutKind ?? 'wall' } : {}),
+          ...(partialSummary ? { hasPartialSummary: true } : {}),
+          ...(resultTreeSha ? { treeSha: resultTreeSha } : {}),
+        },
       });
     });
   }

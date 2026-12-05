@@ -588,5 +588,33 @@ export async function dispatchViaDaemon(
     return true;
   }
 
+  if (cmd === 'goal' && sub === 'confirm') {
+    const goalId = positionals[2];
+    const nodeId = positionals[3];
+    if (!goalId || !nodeId) throw new Error('Usage: goal confirm <goalId> <nodeId> [--feedback <tag>]');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/nodes/${encodeURIComponent(nodeId)}/confirm`,
+      {
+        decidedBy: 'cli-owner',
+        ...(values.feedback ? { feedbackTag: values.feedback } : {}),
+        ...(values.desc ? { artifactText: values.desc } : {}),
+      },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'resume') {
+    const goalId = positionals[2];
+    const nodeId = positionals[3];
+    if (!goalId || !nodeId) throw new Error('Usage: goal resume <goalId> <nodeId> [--desc <instruction>]');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/nodes/${encodeURIComponent(nodeId)}/resume`,
+      { ...(values.desc ? { instruction: values.desc } : {}) },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
   return false;
 }

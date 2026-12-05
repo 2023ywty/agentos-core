@@ -10,7 +10,8 @@ import {
   type ProjectRow,
 } from '../../domain/types.js';
 import type { PermissionBridge, RuntimeAdapterRegistry } from '../../runtime/adapter.js';
-import { extractTextFromApiResponse, parseJsonPayload } from '../../runtime/proposal-adapter.js';
+import { callHttpLlm } from '../../runtime/http-llm.js';
+import { parseJsonPayload } from '../../runtime/proposal-adapter.js';
 import type { GitLedger } from '../../workspace/git-ledger.js';
 import { runGit } from '../../workspace/safe-git.js';
 import { validateBlueprintNodes, type ValidatedBlueprint } from './dag.js';
@@ -91,9 +92,14 @@ async function gatherRepoContext(ledger: GitLedger, workspaceRoot: string, baseS
 }
 
 function buildPlannerPrompt(params: GenerateGoalBlueprintParams, repoContext: string): string {
-  const harnessList = params.availableHarnesses
+  const tierRank = (tier?: string): number => (tier === 'local' ? 0 : tier === 'free' ? 1 : 2);
+  const harnessList = [...params.availableHarnesses]
     .filter((h) => h.enabled)
-    .map((h) => `- ${h.harnessId} (kind=${h.adapterKind}, name=${h.name})`)
+    .sort((a, b) => tierRank(a.policy.pricingTier) - tierRank(b.policy.pricingTier))
+    .map((h) => {
+      const tier = h.policy.pricingTier ?? (h.adapterKind === 'fake' ? 'local' : 'paid');
+      return `- ${h.harnessId} (kind=${h.adapterKind}, tier=${tier}, name=${h.name})`;
+    })
     .join('\n');
   const agentList = params.availableAgents
     .filter((a) => a.enabled)
@@ -112,11 +118,13 @@ function buildPlannerPrompt(params: GenerateGoalBlueprintParams, repoContext: st
     '- Dependencies (dependsOn) MUST be strictly acyclic (DAG).',
     '- Use outputMode="artifact" for read-only investigation, architecture audits, or review reports (zero merge conflict); use outputMode="workspace" for sub-goals that modify repository files.',
     '- Use contextMode="isolated" for parallel siblings so they stay independent without anchoring; use "upstream-summary" or "blind-diff" only when dependsOn is non-empty.',
-    '- Mark core deliverables criticality="critical" and nice-to-have / secondary deliverables criticality="optional".',
-    `- Choose harnessId strictly from the enabled Harnesses below (never invent IDs).`,
+    '- Mark core deliverables criticality="critical" and nice-to-have / secondary deliverables criticality="optional". Avoid making critical nodes depend on optional nodes unless strictly necessary.',
+    '- Prefer tier=local or tier=free harnesses (e.g. local proposal for read-only synthesis/reports, free acp for multi-file tool inspection) unless the user goal explicitly asks for a paid harness.',
+    '- For kind=proposal nodes with outputMode="workspace", scopeHints MUST contain exact regular file paths (never bare directories like "src").',
+    '- Choose harnessId strictly from the enabled Harnesses below (never invent IDs).',
     '- Do NOT edit any files during planning.',
     '',
-    '## Enabled Harnesses',
+    '## Enabled Harnesses (ordered local -> free -> paid)',
     harnessList || `(none; fallback to ${params.plannerHarness.harnessId})`,
   ];
 
@@ -144,56 +152,23 @@ async function callProposalHttpPlanner(
   prompt: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const endpoint = revision.binOrUrl;
-  if (!/^https?:\/\//i.test(endpoint)) {
-    throw new CoreError(422, `Planner HTTP harness endpoint must be http(s): ${endpoint}`);
-  }
   const apiKeyEnv = revision.envRefs[0];
   const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
-  const timeoutMs = revision.policy.timeoutMs ?? 90_000;
-  const controller = new AbortController();
-  const onAbort = () => controller.abort(signal?.reason);
-  signal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(new Error(`Planner timed out after ${timeoutMs}ms`)), timeoutMs);
-  timer.unref();
-
-  const isChatCompletions = /\/chat\/completions\/?$/i.test(endpoint);
   const model = revision.policy.model ?? 'deepseek-flash';
-  const body = isChatCompletions
-    ? {
-        model,
-        messages: [
-          { role: 'system', content: 'Return ONLY valid JSON matching the requested schema.' },
-          { role: 'user', content: prompt },
-        ],
-        temperature: 0.2,
-      }
-    : {
-        model,
-        instructions: 'Return ONLY valid JSON matching the requested schema.',
-        input: prompt,
-      };
-
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      throw new CoreError(502, `Planner HTTP API returned ${res.status}: ${text.slice(0, 300)}`);
-    }
-    const parsed = JSON.parse(text) as Record<string, unknown>;
-    return extractTextFromApiResponse(parsed);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-  }
+  const res = await callHttpLlm({
+    endpoint: revision.binOrUrl,
+    apiKey,
+    model,
+    systemPrompt: 'Return ONLY valid JSON matching the requested schema. Do not wrap in commentary.',
+    userPrompt: prompt,
+    temperature: 0.2,
+    stream: revision.policy.stream === true,
+    timeoutMs: revision.policy.timeoutMs,
+    idleTimeoutMs: revision.policy.idleTimeoutMs,
+    label: 'Planner HTTP API',
+    signal,
+  });
+  return res.text;
 }
 
 /**

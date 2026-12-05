@@ -242,6 +242,38 @@ describe('Web Workbench UI DOM behavior (real index.html + app.js + live HTTP/WS
       assert.ok(matrixText.includes('1 (fail-closed)'));
       assert.ok(matrixText.includes('1 (绕过)'));
       assert.ok(matrixText.includes('0 (无绕过)'));
+
+      // 7. v1.1-a2: Modal anti-misclick (backdrop click ignored) + dirty-state inline confirmation bar
+      env.document.querySelector('button[data-view="goals"]')!.click();
+      const newGoalBtn = env.document.querySelector('button[data-action="new-goal"]');
+      assert.ok(newGoalBtn, 'Expected + 新建目标 header action button');
+      newGoalBtn!.click();
+      const modalOverlay = env.document.getElementById('modal-overlay')!;
+      assert.equal(modalOverlay.classList.contains('hidden'), false, 'Modal should be open');
+
+      // Clicking backdrop overlay MUST NOT close modal
+      modalOverlay.click();
+      assert.equal(modalOverlay.classList.contains('hidden'), false, 'Clicking backdrop must never dismiss modal');
+
+      // Typing into form marks modal dirty -> clicking Cancel or modal-close shows inline confirm bar instead of discarding!
+      const titleInput = env.document.querySelector('#modal-body input[type="text"]') as { value: string; dispatchEvent: (e: unknown) => void } | null;
+      assert.ok(titleInput, 'Expected goal title input inside modal');
+      titleInput!.value = 'Draft goal that must not be lost';
+      env.document.getElementById('modal-body')!.dispatchEvent({ type: 'input', target: titleInput });
+
+      env.document.getElementById('modal-close')!.click();
+      assert.equal(modalOverlay.classList.contains('hidden'), false, 'Dirty modal must pause for confirmation');
+      assert.ok(env.document.getElementById('modal-confirm-bar'), 'Inline confirm bar must appear');
+
+      // "继续编辑" hides confirm bar and preserves typed draft
+      env.document.querySelector('button[data-action="modal-keep-editing"]')!.click();
+      assert.equal(env.document.getElementById('modal-confirm-bar'), null);
+      assert.equal(titleInput!.value, 'Draft goal that must not be lost');
+
+      // Trigger close again -> "放弃并关闭" actually closes modal
+      env.document.getElementById('modal-close')!.click();
+      env.document.querySelector('button[data-action="modal-discard-close"]')!.click();
+      assert.equal(modalOverlay.classList.contains('hidden'), true, 'Discard button must close modal');
     } finally {
       ui?.resetForTest();
       env.restore();

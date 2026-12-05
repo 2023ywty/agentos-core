@@ -216,17 +216,124 @@ export function toast(message, tone = 'default') {
   if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref();
 }
 
-export function openModal(title, contentNode) {
+let modalDirty = false;
+let modalReadOnly = false;
+let modalDirtyBound = false;
+
+function dismissModalConfirmBar() {
+  const existing = $('modal-confirm-bar');
+  if (existing) existing.remove();
+}
+
+function showModalConfirmBar() {
+  const body = $('modal-body');
+  if (!body) return;
+  if ($('modal-confirm-bar')) return;
+  const bar = el('div', { id: 'modal-confirm-bar', class: 'modal-confirm-bar', role: 'alert' }, [
+    el('span', { text: '当前表单有未保存的修改，确定放弃并关闭吗？' }),
+    el('div', { class: 'row-inline' }, [
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        dataset: { action: 'modal-keep-editing' },
+        text: '继续编辑',
+        onClick: () => dismissModalConfirmBar(),
+      }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-danger btn-sm',
+        dataset: { action: 'modal-discard-close' },
+        text: '放弃并关闭',
+        onClick: () => closeModal({ force: true }),
+      }),
+    ]),
+  ]);
+  if (typeof body.insertBefore === 'function') {
+    body.insertBefore(bar, body.firstChild);
+  } else {
+    body.appendChild(bar);
+  }
+  if (typeof body.scrollTop === 'number') body.scrollTop = 0;
+}
+
+export function isModalDirty() {
+  return modalDirty;
+}
+
+export function markModalClean() {
+  modalDirty = false;
+  dismissModalConfirmBar();
+}
+
+export function openModal(title, contentNode, options = {}) {
   $('modal-title').textContent = title;
   const body = $('modal-body');
+  if (!modalDirtyBound && body) {
+    const onEdit = (evt) => {
+      if (modalReadOnly) return;
+      const target = evt.target;
+      if (!target) return;
+      const tag = String(target.tagName ?? '').toUpperCase();
+      if ((tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') && !target.readOnly) {
+        modalDirty = true;
+      }
+    };
+    body.addEventListener('input', onEdit);
+    body.addEventListener('change', onEdit);
+    modalDirtyBound = true;
+  }
+  modalDirty = false;
+  modalReadOnly = Boolean(options.readOnly);
   clear(body);
   body.appendChild(contentNode);
   $('modal-overlay').classList.remove('hidden');
 }
 
-export function closeModal() {
+export function requestCloseModal() {
+  const overlay = $('modal-overlay');
+  if (!overlay || overlay.classList.contains('hidden')) return;
+  if (modalDirty && !modalReadOnly) {
+    showModalConfirmBar();
+    return;
+  }
+  closeModal({ force: true });
+}
+
+export function closeModal(arg) {
+  // All 22 existing Cancel buttons bind `onClick: closeModal`, passing a DOM Event:
+  // treat event-triggered close as `requestCloseModal()` so unsaved drafts are never silently lost!
+  const isDomEvent = Boolean(arg && typeof arg === 'object' && ('target' in arg || 'preventDefault' in arg));
+  if (isDomEvent && modalDirty && !modalReadOnly) {
+    showModalConfirmBar();
+    return;
+  }
+  modalDirty = false;
+  modalReadOnly = false;
+  dismissModalConfirmBar();
   $('modal-overlay').classList.add('hidden');
   clear($('modal-body'));
+}
+
+export function formatCostUsd(costMicroUsd, hasContextDelta = false) {
+  const val = Number(costMicroUsd ?? 0);
+  if (!Number.isFinite(val) || val <= 0) return hasContextDelta ? '—' : '$0';
+  const usd = val / 1_000_000;
+  const formatted = usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+  return hasContextDelta ? `≥ ${formatted} (下界)` : formatted;
+}
+
+export function pricingTierMeta(harness) {
+  const tier = harness?.policy?.pricingTier
+    ?? (harness?.adapterKind === 'fake' ? 'local' : null);
+  if (tier === 'local') return { tier: 'local', label: '本地 · 零费', short: '本地', cls: 'badge-tier-local', rank: 0 };
+  if (tier === 'free') return { tier: 'free', label: '免费', short: '免费', cls: 'badge-tier-free', rank: 1 };
+  if (tier === 'paid') return { tier: 'paid', label: '付费 API', short: '付费', cls: 'badge-tier-paid', rank: 2 };
+  return { tier: 'unknown', label: '未标档位', short: '', cls: 'badge-neutral', rank: 3 };
+}
+
+export function pricingTierBadge(harness) {
+  const m = pricingTierMeta(harness);
+  return el('span', { class: `badge ${m.cls}`, text: m.label });
 }
 
 export function closeMobileSidebar() {

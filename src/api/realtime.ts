@@ -11,6 +11,7 @@ const SubscribeSchema = z.object({
 
 const MAX_PENDING_BYTES = 256 * 1024;
 const MAX_PEERS = 40;
+const WS_AUTH_AUDIT_WINDOW_MS = 60_000;
 
 export function attachRealtime(
   server: Server,
@@ -19,6 +20,7 @@ export function attachRealtime(
 ): () => void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 8192, perMessageDeflate: false });
   const peers = new Map<WebSocket, { cursor: number; projects: string[]; alive: boolean; subscribed: boolean }>();
+  const lastAuthAuditByIp = new Map<string, number>();
   let lastPing = Date.now();
 
   function sendFrame(ws: WebSocket, payload: unknown): boolean {
@@ -49,7 +51,13 @@ export function attachRealtime(
 
   server.on('upgrade', (req, socket, head) => {
     if (req.url !== '/api/v1/ws' || !authorize(req) || peers.size >= MAX_PEERS) {
-      core.audit.denied('websocket', 'subscribe', 'auth_required');
+      const ip = req.socket.remoteAddress ?? 'unknown';
+      const now = Date.now();
+      const prev = lastAuthAuditByIp.get(ip) ?? 0;
+      if (now - prev >= WS_AUTH_AUDIT_WINDOW_MS) {
+        lastAuthAuditByIp.set(ip, now);
+        core.audit.denied('websocket', 'subscribe', 'auth_required');
+      }
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }

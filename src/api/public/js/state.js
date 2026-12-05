@@ -23,6 +23,8 @@ export const state = {
   goalDraftGoalId: null,
   goalDraftVersion: null,
   goalDraftBudgetSlots: null,
+  goalDraftWallMin: null,
+  goalDraftMaxCostUsd: '',
   goalDraftNodes: null,
   goalDraftDirty: false,
   cursor: 0,
@@ -84,6 +86,8 @@ export function resetState() {
   state.goalDraftGoalId = null;
   state.goalDraftVersion = null;
   state.goalDraftBudgetSlots = null;
+  state.goalDraftWallMin = null;
+  state.goalDraftMaxCostUsd = '';
   state.goalDraftNodes = null;
   state.goalDraftDirty = false;
   state.cursor = 0;

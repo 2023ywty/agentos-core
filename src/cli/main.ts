@@ -76,6 +76,8 @@ function printHelp(): void {
     '  goal plan <goalId> [--harness <id>] [--feedback <text>] [--data-dir <dir>]',
     '  goal approve <goalId> --version <v> [--wait] [--data-dir <dir>]',
     '  goal status <goalId> [--data-dir <dir>]',
+    '  goal confirm <goalId> <nodeId> [--desc <artifactText>] [--feedback <tag>] [--data-dir <dir>]',
+    '  goal resume <goalId> <nodeId> [--desc <instruction>] [--data-dir <dir>]',
     '  goal stop <goalId> [--data-dir <dir>]',
     '  worktree status [--data-dir <dir>]',
     '  worktree gc [--dry-run] [--all] [--include-review] [--data-dir <dir>]',
@@ -871,6 +873,28 @@ async function main(): Promise<void> {
       const goalId = positionals[2];
       if (!goalId) throw new Error('Usage: goal stop <goalId>');
       console.log(JSON.stringify(core.goals.stopGoal(goalId), null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'confirm') {
+      const goalId = positionals[2];
+      const nodeId = positionals[3];
+      if (!goalId || !nodeId) throw new Error('Usage: goal confirm <goalId> <nodeId> [--desc <artifactText>] [--feedback <tag>]');
+      const detail = await core.goals.confirmNodeArtifact(goalId, nodeId, {
+        decidedBy: 'cli-owner',
+        feedbackTag: values.feedback,
+        artifactText: values.desc,
+      });
+      console.log(JSON.stringify(detail, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'resume') {
+      const goalId = positionals[2];
+      const nodeId = positionals[3];
+      if (!goalId || !nodeId) throw new Error('Usage: goal resume <goalId> <nodeId> [--desc <instruction>]');
+      const resumed = await core.goals.resumeNode(goalId, nodeId, { instruction: values.desc });
+      console.log(JSON.stringify(resumed, null, 2));
       return;
     }
 

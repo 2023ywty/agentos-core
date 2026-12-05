@@ -1,6 +1,7 @@
 // WebSocket realtime cursor sync with exponential backoff and debounced view refresh.
 
-import { $ } from './dom.js';
+import { handleSignedOut } from './api.js';
+import { $, toast } from './dom.js';
 import { state } from './state.js';
 import { loadAudit, loadGoalDetail, loadOverview, loadSuiteDetail, loadTaskDetail } from './store.js';
 
@@ -67,7 +68,10 @@ export function connectWebSocket() {
   const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/ws`);
   state.ws = ws;
 
+  let opened = false;
+
   ws.addEventListener('open', () => {
+    opened = true;
     state.wsBackoffMs = 1000;
     setWsStatus('connected');
     ws.send(JSON.stringify({ op: 'subscribe', after: state.cursor, projects: [] }));
@@ -102,10 +106,32 @@ export function connectWebSocket() {
   ws.addEventListener('close', () => {
     if (state.ws !== ws || !state.authenticated) return;
     setWsStatus('offline');
-    const delay = state.wsBackoffMs;
-    state.wsBackoffMs = Math.min(state.wsBackoffMs * 2, 10_000);
-    state.wsReconnectTimer = setTimeout(() => {
-      if (state.authenticated) connectWebSocket();
-    }, delay);
+    const scheduleRetry = () => {
+      if (state.ws !== ws || !state.authenticated) return;
+      const delay = state.wsBackoffMs;
+      state.wsBackoffMs = Math.min(state.wsBackoffMs * 2, 10_000);
+      state.wsReconnectTimer = setTimeout(() => {
+        if (state.authenticated) connectWebSocket();
+      }, delay);
+    };
+
+    // If handshake failed before ever opening (browser hides HTTP 403 as close 1006),
+    // verify session auth once so expired tabs stop hammering `/api/v1/ws` every 10s!
+    if (!opened && typeof fetch === 'function') {
+      fetch('/api/v1/session', { credentials: 'same-origin' })
+        .then((res) => {
+          if (res.status === 401 && state.authenticated) {
+            handleSignedOut();
+            toast('会话已过期，请重新登录', 'danger');
+            return;
+          }
+          scheduleRetry();
+        })
+        .catch(() => {
+          scheduleRetry();
+        });
+      return;
+    }
+    scheduleRetry();
   });
 }

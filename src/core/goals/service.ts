@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { CoreError } from '../../domain/errors.js';
 import {
   currentEnvPlatform,
@@ -10,10 +11,12 @@ import {
   type GoalNodeRow,
   type GoalRow,
   type GoalState,
+  type HarnessRevision,
+  type SessionRow,
   type TaskRunRow,
   type TruthVerdictLevel,
 } from '../../domain/types.js';
-import type { ControlPlane } from '../control-plane.js';
+import type { ControlPlane, ForkVariantInput } from '../control-plane.js';
 import { evaluateCapabilityGate } from '../gates.js';
 import { evaluateChecksAgainstSnapshot } from '../truth-grader.js';
 import {
@@ -66,6 +69,50 @@ export interface GoalListItem extends GoalRow {
   };
 }
 
+export interface GoalNodeAuditDetail {
+  seq: number;
+  operation: string;
+  reason: string;
+  severity: 'hard' | 'advisory';
+  toolName: string | null;
+  message: string | null;
+  occurredAt: number;
+}
+
+export interface GoalNodeRunSummary {
+  id: string;
+  attemptNo: number;
+  harnessId: string;
+  state: string;
+  durationMs: number | null;
+  tokenIn: number | null;
+  tokenOut: number | null;
+  tokenSource: string | null;
+  costMicroUsd: number | null;
+  toolCallCount: number;
+  hardDenialCount: number;
+  advisoryAuditCount: number;
+  hasSummary: boolean;
+  summaryLen: number;
+  resultTreeSha: string | null;
+  error: string | null;
+  experimentGroupId: string | null;
+  canResumeL1: boolean;
+  canResumeL2: boolean;
+  createdAt: number;
+  endedAt: number | null;
+}
+
+export interface GoalNodeCheckpointItem {
+  runId: string;
+  attemptNo: number;
+  harnessId: string;
+  seq: number;
+  treeSha: string;
+  trigger: string | null;
+  occurredAt: number;
+}
+
 export interface GoalDetailView {
   goal: GoalRow & { project_name: string; budget: GoalBudgetEnvelope };
   nodes: Array<GoalNodeRow & {
@@ -84,19 +131,80 @@ export interface GoalDetailView {
     truthVerdict: TruthVerdictLevel | null;
     truthPassed: number | null;
     truthTotal: number | null;
+    advisoryAuditOnly: boolean;
+    auditDetails: GoalNodeAuditDetail[];
+    pendingExperimentGroupId: string | null;
+    totalToolCalls: number;
+    totalTokenIn: number;
+    totalTokenOut: number;
+    totalCostMicroUsd: number;
+    hasContextDeltaEstimate: boolean;
+    runs: GoalNodeRunSummary[];
+    checkpoints: GoalNodeCheckpointItem[];
   }>;
   edges: GoalNodeEdgeRow[];
   mergeAttempts: GoalMergeAttemptRow[];
   budgetUsage: {
     elapsedMs: number;
+    maxWallMs: number;
     activeSlots: number;
     totalCostMicroUsd: number;
+    totalToolCalls: number;
+    totalTokenIn: number;
+    totalTokenOut: number;
+    hasContextDeltaEstimate: boolean;
     nodeCount: number;
   };
 }
 
 const ACTIVE_NODE_STATES = new Set(['running', 'retrying']);
 const EDITABLE_GOAL_STATES = new Set<GoalState>(['drafting', 'awaiting_approval']);
+const RECOVERABLE_GOAL_STATES = new Set<GoalState>([
+  'running',
+  'partial_failed',
+  'conflict_escalated',
+  'review_required',
+  'halted_budget',
+]);
+const HARD_DENIAL_REASONS = new Set([
+  'capability_unmeasured',
+  'capability_unmeasurable',
+  'capability_gate_blocked',
+  'file_scope',
+  'project_scope',
+  'session_scope',
+  'approval_scope',
+  'agent_scope',
+  'harness_scope',
+  'skill_scope',
+  'lock_fenced',
+]);
+const HARD_DENIAL_OPS = new Set([
+  'execute_run',
+  'apply_proposal',
+  'resume_approval_lock',
+  'request_permission',
+]);
+
+function tierSortRank(h: HarnessRevision): number {
+  const t = h.policy.pricingTier;
+  if (t === 'local') return 0;
+  if (t === 'free') return 1;
+  if (h.adapterKind === 'fake') return 0;
+  return 2;
+}
+
+function pickDefaultPlannerHarness(harnesses: readonly HarnessRevision[]): HarnessRevision | undefined {
+  const enabled = harnesses.filter((h) => h.enabled);
+  if (enabled.length === 0) return undefined;
+  return [...enabled].sort((a, b) => {
+    const tierDiff = tierSortRank(a) - tierSortRank(b);
+    if (tierDiff !== 0) return tierDiff;
+    const kindA = a.adapterKind === 'proposal' ? 0 : 1;
+    const kindB = b.adapterKind === 'proposal' ? 0 : 1;
+    return kindA - kindB;
+  })[0];
+}
 
 function parseBudget(raw: string, maxConcurrentRuns: number): GoalBudgetEnvelope {
   try {
@@ -308,8 +416,7 @@ export class GoalTeamService {
     const resolvedPlannerId =
       options.plannerHarnessId?.trim()
       || goal.planner_harness_id
-      || availableHarnesses.find((h) => h.enabled && h.adapterKind === 'proposal')?.harnessId
-      || availableHarnesses.find((h) => h.enabled)?.harnessId;
+      || pickDefaultPlannerHarness(availableHarnesses)?.harnessId;
     if (!resolvedPlannerId) {
       throw new CoreError(422, 'No enabled Harness available to act as Commander planner');
     }
@@ -527,10 +634,297 @@ export class GoalTeamService {
     return this.getGoalDetail(goalId);
   }
 
+  private classifyRunAudits(runId: string): {
+    hardDenialCount: number;
+    advisoryAuditCount: number;
+    totalCount: number;
+    details: GoalNodeAuditDetail[];
+  } {
+    const rows = this.core.storage.db.prepare(`
+      SELECT seq, operation, reason, occurred_at
+      FROM security_audit
+      WHERE run_id = ?
+      ORDER BY seq ASC
+    `).all(runId) as Array<{ seq: number; operation: string; reason: string; occurred_at: number }>;
+
+    if (rows.length === 0) {
+      return { hardDenialCount: 0, advisoryAuditCount: 0, totalCount: 0, details: [] };
+    }
+
+    const errEvents = this.core.storage.db.prepare(`
+      SELECT seq, payload_json
+      FROM task_run_events
+      WHERE run_id = ? AND kind = 'error'
+      ORDER BY seq ASC
+    `).all(runId) as Array<{ seq: number; payload_json: string | null }>;
+    const parsedErrs = errEvents.map((e) => {
+      try {
+        return JSON.parse(e.payload_json ?? '{}') as { denial?: string; toolName?: string; message?: string };
+      } catch {
+        return {};
+      }
+    });
+
+    let hardDenialCount = 0;
+    let advisoryAuditCount = 0;
+    const details: GoalNodeAuditDetail[] = [];
+    let errCursor = 0;
+    for (const r of rows) {
+      const isHard = HARD_DENIAL_OPS.has(r.operation) || HARD_DENIAL_REASONS.has(r.reason);
+      if (isHard) hardDenialCount += 1;
+      else advisoryAuditCount += 1;
+      let matched: { toolName?: string; message?: string } | undefined;
+      for (let i = errCursor; i < parsedErrs.length; i += 1) {
+        if (parsedErrs[i]?.denial === r.reason) {
+          matched = parsedErrs[i];
+          errCursor = i + 1;
+          break;
+        }
+      }
+      if (details.length < 12) {
+        details.push({
+          seq: r.seq,
+          operation: r.operation,
+          reason: r.reason,
+          severity: isHard ? 'hard' : 'advisory',
+          toolName: typeof matched?.toolName === 'string' ? matched.toolName : null,
+          message: typeof matched?.message === 'string' ? matched.message.slice(0, 260) : null,
+          occurredAt: r.occurred_at,
+        });
+      }
+    }
+    return { hardDenialCount, advisoryAuditCount, totalCount: rows.length, details };
+  }
+
+  private isRunTimedOut(run: TaskRunRow): boolean {
+    const row = this.core.storage.db.prepare(`
+      SELECT payload_json FROM task_run_events
+      WHERE run_id = ? AND kind = 'error'
+      ORDER BY seq DESC LIMIT 3
+    `).all(run.id) as Array<{ payload_json: string | null }>;
+    for (const r of row) {
+      if (!r.payload_json) continue;
+      try {
+        const parsed = JSON.parse(r.payload_json) as { isTimeout?: boolean };
+        if (parsed.isTimeout === true) return true;
+      } catch {
+        // ignore
+      }
+    }
+    return (run.state === 'interrupted' || run.state === 'failed')
+      && /\b(idle timed out|timed out after \d+ms)\b/i.test(run.error ?? '');
+  }
+
+  private inspectRunResumability(run: TaskRunRow): { canResumeL1: boolean; canResumeL2: boolean } {
+    if (run.state !== 'interrupted' && run.state !== 'failed') {
+      return { canResumeL1: false, canResumeL2: false };
+    }
+    const session = this.core.storage.db
+      .prepare('SELECT native_session_id, worktree_path FROM sessions WHERE id = ?')
+      .get(run.session_id) as Pick<SessionRow, 'native_session_id' | 'worktree_path'> | undefined;
+    const caps = this.core.harnesses.lookupCapabilities(run.harness_id, run.harness_bin_version, currentEnvPlatform());
+    const canResumeL1 = Boolean(
+      session
+      && caps.sessionLoad
+      && session.native_session_id
+      && existsSync(session.worktree_path),
+    );
+    const canResumeL2 = Boolean(
+      this.core.storage.db
+        .prepare("SELECT 1 FROM task_run_events WHERE run_id = ? AND kind = 'checkpoint' AND tree_sha IS NOT NULL LIMIT 1")
+        .get(run.id),
+    );
+    return { canResumeL1, canResumeL2 };
+  }
+
+  /**
+   * Unblocks `blocked` nodes ONLY when no transitive `critical` upstream ancestor remains failed / blocked_safety.
+   */
+  private reconcileBlockedDownstreamInTx(goalId: string): void {
+    const nodes = this.getNodes(goalId);
+    const edges = this.getEdges(goalId);
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const incoming = new Map<string, string[]>();
+    for (const e of edges) {
+      const arr = incoming.get(e.to_node_id) ?? [];
+      arr.push(e.from_node_id);
+      incoming.set(e.to_node_id, arr);
+    }
+    const hasHardFailedCriticalAncestor = (startId: string): boolean => {
+      const visited = new Set<string>();
+      const stack = [...(incoming.get(startId) ?? [])];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        const up = byId.get(cur);
+        if (!up) continue;
+        if (up.criticality === 'critical' && (up.state === 'failed' || up.state === 'blocked_safety')) {
+          return true;
+        }
+        for (const p of incoming.get(cur) ?? []) {
+          if (!visited.has(p)) stack.push(p);
+        }
+      }
+      return false;
+    };
+
+    for (const n of nodes) {
+      if (n.state !== 'blocked') continue;
+      // Do not erase explicit Fork-Run winner-wait state
+      if ((n.failure_detail ?? '').includes('Fork-Run')) continue;
+      if (!hasHardFailedCriticalAncestor(n.id)) {
+        this.core.storage.db.prepare(`
+          UPDATE goal_nodes
+          SET state = 'pending', failure_detail = NULL, ended_at = NULL
+          WHERE id = ? AND state = 'blocked'
+        `).run(n.id);
+      }
+    }
+  }
+
+  private hasActiveCriticalSafetyBlock(goalId: string): boolean {
+    const row = this.core.storage.db.prepare(`
+      SELECT 1 FROM goal_nodes
+      WHERE goal_id = ? AND criticality = 'critical' AND state = 'blocked_safety'
+      LIMIT 1
+    `).get(goalId);
+    return Boolean(row);
+  }
+
+  /**
+   * Called by ControlPlane whenever a new Run is queued under a Task (from Workbench or GoalTeamService):
+   * keeps `goal_nodes` bound to the new run and automatically wakes parked goals.
+   */
+  onTaskRunQueued(
+    taskId: string,
+    runId: string,
+    meta: { kind: 'fork' | 'resume' | 'experiment' | 'retry'; groupId?: string },
+  ): void {
+    const node = this.core.storage.db
+      .prepare('SELECT * FROM goal_nodes WHERE task_id = ? LIMIT 1')
+      .get(taskId) as GoalNodeRow | undefined;
+    if (!node) return;
+    const goal = this.core.storage.db
+      .prepare('SELECT * FROM goals WHERE id = ?')
+      .get(node.goal_id) as GoalRow | undefined;
+    if (!goal || ['completed', 'cancelled', 'drafting', 'awaiting_approval'].includes(goal.state)) return;
+    const run = this.core.storage.db
+      .prepare('SELECT attempt_no, harness_id FROM task_runs WHERE id = ?')
+      .get(runId) as { attempt_no: number; harness_id: string } | undefined;
+    if (!run) return;
+
+    const ts = this.now();
+    this.core.storage.transaction(() => {
+      const nextAttempt = Math.max(node.attempt_count, Number(run.attempt_no));
+      this.core.storage.db.prepare(`
+        UPDATE goal_nodes
+        SET latest_run_id = ?,
+            harness_id = ?,
+            state = 'running',
+            attempt_count = ?,
+            failure_category = NULL,
+            failure_detail = NULL,
+            started_at = COALESCE(started_at, ?),
+            ended_at = NULL
+        WHERE id = ?
+      `).run(runId, run.harness_id, nextAttempt, ts, node.id);
+
+      this.reconcileBlockedDownstreamInTx(goal.id);
+
+      const keepPaused = this.hasActiveCriticalSafetyBlock(goal.id) ? 1 : 0;
+      this.core.storage.db.prepare(`
+        UPDATE goals
+        SET state = 'running', dispatch_paused = ?, ended_at = NULL, error = NULL, version = version + 1
+        WHERE id = ?
+      `).run(keepPaused, goal.id);
+
+      this.core.events.emit({
+        type: 'goal.node_dispatched',
+        projectId: goal.project_id,
+        taskId,
+        runId,
+        payload: {
+          goalId: goal.id,
+          nodeId: node.id,
+          nodeKey: node.node_key,
+          attempt: nextAttempt,
+          harnessId: run.harness_id,
+          trigger: meta.kind,
+          ...(meta.groupId ? { experimentGroupId: meta.groupId } : {}),
+        },
+      });
+    });
+  }
+
+  /**
+   * Called by ControlPlane whenever a human accepts a delivery in Workbench (including choosing a Fork-Run winner):
+   * syncs the winning/accepted run into `goal_nodes`, unblocks downstream, and resumes DAG progression!
+   */
+  onTaskAccepted(taskId: string, runId: string): void {
+    const node = this.core.storage.db
+      .prepare('SELECT * FROM goal_nodes WHERE task_id = ? LIMIT 1')
+      .get(taskId) as GoalNodeRow | undefined;
+    if (!node) return;
+    const goal = this.core.storage.db
+      .prepare('SELECT * FROM goals WHERE id = ?')
+      .get(node.goal_id) as GoalRow | undefined;
+    if (!goal || ['completed', 'cancelled', 'drafting', 'awaiting_approval'].includes(goal.state)) return;
+    const run = this.core.storage.db
+      .prepare('SELECT * FROM task_runs WHERE id = ?')
+      .get(runId) as TaskRunRow | undefined;
+    if (!run) return;
+
+    const ts = this.now();
+    this.core.storage.transaction(() => {
+      this.core.storage.db.prepare(`
+        UPDATE goal_nodes
+        SET latest_run_id = ?,
+            state = 'succeeded',
+            failure_category = NULL,
+            failure_detail = NULL,
+            artifact_text = COALESCE(?, artifact_text, ''),
+            result_tree_sha = COALESCE(?, result_tree_sha),
+            ended_at = ?
+        WHERE id = ?
+      `).run(run.id, run.summary, run.result_tree_sha, ts, node.id);
+
+      this.reconcileBlockedDownstreamInTx(goal.id);
+
+      const keepPaused = this.hasActiveCriticalSafetyBlock(goal.id) ? 1 : 0;
+      this.core.storage.db.prepare(`
+        UPDATE goals
+        SET state = 'running', dispatch_paused = ?, ended_at = NULL, error = NULL, version = version + 1
+        WHERE id = ?
+      `).run(keepPaused, goal.id);
+
+      this.core.events.emit({
+        type: 'goal.node_succeeded',
+        projectId: goal.project_id,
+        taskId,
+        runId: run.id,
+        payload: {
+          goalId: goal.id,
+          nodeId: node.id,
+          nodeKey: node.node_key,
+          outputMode: node.output_mode,
+          acceptedViaWorkbench: true,
+        },
+      });
+    });
+
+    void this.advanceGoal(goal.id).catch(() => {});
+  }
+
   onRunSettled(runId: string): void {
-    const row = this.core.storage.db
-      .prepare('SELECT goal_id FROM goal_nodes WHERE latest_run_id = ? LIMIT 1')
-      .get(runId) as { goal_id: string } | undefined;
+    // Lookup by `task_id` (not only `latest_run_id`) so Workbench Fork / Resume / Experiment runs ALWAYS wake the Goal!
+    const row = this.core.storage.db.prepare(`
+      SELECT n.goal_id
+      FROM task_runs r
+      JOIN goal_nodes n ON n.task_id = r.task_id
+      WHERE r.id = ?
+      LIMIT 1
+    `).get(runId) as { goal_id: string } | undefined;
     if (!row) return;
     void this.advanceGoal(row.goal_id).catch(() => {});
   }
@@ -579,7 +973,7 @@ export class GoalTeamService {
       WHERE n.goal_id = ? AND n.task_id IS NOT NULL
     `).get(goalId) as { c: number };
     const totalCost = Number(costRow.c);
-    const overWall = elapsedMs > budget.maxWallMs;
+    const overWall = budget.maxWallMs > 0 && elapsedMs > budget.maxWallMs;
     const overCost = budget.maxCostMicroUsd !== null && budget.maxCostMicroUsd !== undefined && totalCost > budget.maxCostMicroUsd;
     if (overWall || overCost) {
       const reason = overWall
@@ -592,15 +986,62 @@ export class GoalTeamService {
     const project = this.core.projects.get(goal.project_id);
     const nodes = this.getNodes(goalId);
     const edges = this.getEdges(goalId);
-    const retryQueue: Array<{ nodeId: string; harnessId: string; reworkNote?: string; isRework: boolean }> = [];
+    const retryQueue: Array<{
+      nodeId: string;
+      harnessId: string;
+      reworkNote?: string;
+      isRework: boolean;
+      preferResumeRunId?: string;
+    }> = [];
 
-    // 2. Sync any active node whose latest TaskRun has reached a terminal state
+    // 2. Sync any active node whose latest TaskRun (or experiment group) has reached a terminal state
     for (const node of nodes) {
       if (!ACTIVE_NODE_STATES.has(node.state) || !node.latest_run_id) continue;
-      const run = this.core.storage.db
+      let run = this.core.storage.db
         .prepare('SELECT * FROM task_runs WHERE id = ?')
         .get(node.latest_run_id) as TaskRunRow | undefined;
       if (!run) continue;
+
+      // Guard undecided Fork-Run experiment groups: wait for all variants + human winner pick (acceptDelivery)
+      if (run.experiment_group_id) {
+        const exp = this.core.storage.db
+          .prepare('SELECT winning_run_id FROM experiment_groups WHERE id = ?')
+          .get(run.experiment_group_id) as { winning_run_id: string | null } | undefined;
+        if (exp?.winning_run_id) {
+          const winner = this.core.storage.db
+            .prepare('SELECT * FROM task_runs WHERE id = ?')
+            .get(exp.winning_run_id) as TaskRunRow | undefined;
+          if (winner) {
+            run = winner;
+            this.core.storage.db.prepare('UPDATE goal_nodes SET latest_run_id = ? WHERE id = ?').run(winner.id, node.id);
+          }
+        } else {
+          const activeVariant = this.core.storage.db.prepare(`
+            SELECT 1 FROM task_runs
+            WHERE experiment_group_id = ? AND state IN ('queued','starting','running','waiting_approval')
+            LIMIT 1
+          `).get(run.experiment_group_id);
+          if (activeVariant) continue;
+          // All variants settled without winner yet -> park cleanly waiting for owner selection
+          const summaryVariant = this.core.storage.db.prepare(`
+            SELECT id, summary, result_tree_sha FROM task_runs
+            WHERE experiment_group_id = ? AND state = 'succeeded'
+            ORDER BY attempt_no DESC LIMIT 1
+          `).get(run.experiment_group_id) as { id: string; summary: string | null; result_tree_sha: string | null } | undefined;
+          this.core.storage.db.prepare(`
+            UPDATE goal_nodes
+            SET state = 'blocked',
+                failure_category = NULL,
+                failure_detail = 'Fork-Run 对比实验已完成，请在工作台选择胜出 Run 或点击「确认产物继续」',
+                artifact_text = COALESCE(?, artifact_text),
+                result_tree_sha = COALESCE(?, result_tree_sha),
+                ended_at = ?
+            WHERE id = ?
+          `).run(summaryVariant?.summary ?? null, summaryVariant?.result_tree_sha ?? null, nowTs, node.id);
+          continue;
+        }
+      }
+
       if (['queued', 'starting', 'running', 'waiting_approval'].includes(run.state)) continue;
 
       // Determine node-level truth checks if configured (otherwise fall back to Slice 1 verdict)
@@ -638,18 +1079,26 @@ export class GoalTeamService {
         }
       }
 
-      const denialRow = this.core.storage.db
-        .prepare('SELECT COUNT(*) AS c FROM security_audit WHERE run_id = ?')
-        .get(run.id) as { c: number };
-      const auditDenials = Number(denialRow.c);
+      const auditInfo = this.classifyRunAudits(run.id);
+      const isTimeout = this.isRunTimedOut(run);
       const rejectedApproval = Boolean(
         this.core.storage.db
           .prepare("SELECT 1 FROM approvals WHERE run_id = ? AND state IN ('rejected','expired') LIMIT 1")
           .get(run.id),
       );
+      const advisoryAuditOnly =
+        run.state === 'succeeded'
+        && auditInfo.hardDenialCount === 0
+        && auditInfo.advisoryAuditCount > 0
+        && !rejectedApproval;
 
-      // Success path: run succeeded, no red truth verdict, no security_audit denials
-      if (run.state === 'succeeded' && truthVerdict !== 'red' && auditDenials === 0) {
+      // Success path: run succeeded, no red truth verdict, no hard or advisory audits
+      if (
+        run.state === 'succeeded'
+        && truthVerdict !== 'red'
+        && auditInfo.hardDenialCount === 0
+        && auditInfo.advisoryAuditCount === 0
+      ) {
         this.core.storage.transaction(() => {
           this.core.storage.db.prepare(`
             UPDATE goal_nodes
@@ -672,19 +1121,25 @@ export class GoalTeamService {
         continue;
       }
 
-      // Failure path: deterministic 2 × 5 policy matrix
+      // Failure / advisory path: deterministic tiered 2 × 5 policy matrix
       const category = classifyNodeFailure({
         runState: run.state,
         errorText: run.error,
         truthVerdict,
-        auditDenialCount: auditDenials,
+        hardDenialCount: auditInfo.hardDenialCount,
+        advisoryAuditCount: auditInfo.advisoryAuditCount,
+        isTimeout,
         approvalRejectedOrExpired: rejectedApproval,
       });
-      const detail = (truthFailureDetail ?? run.error ?? `run ended in state=${run.state}`).slice(0, 600);
+      const advisoryPreview = advisoryAuditOnly
+        ? `Run 已完整产出，但记录了 ${auditInfo.advisoryAuditCount} 条 ask 旁路审计告警（${auditInfo.details.slice(0, 3).map((d) => d.toolName ?? d.reason).join(', ')}）；确认无风险可点击「确认产物继续」`
+        : null;
+      const detail = (advisoryPreview ?? truthFailureDetail ?? run.error ?? `run ended in state=${run.state}`).slice(0, 600);
       const transientRetriesUsed = Math.max(0, node.attempt_count - 1 - node.rework_count);
       const decision = decideNodeFailureAction({
         criticality: node.criticality,
         category,
+        advisoryAuditOnly,
         transientRetriesUsed,
         reworkAttemptsUsed: node.rework_count,
         budget,
@@ -695,6 +1150,11 @@ export class GoalTeamService {
         const nextHarness = decision.useFallbackHarness && node.fallback_harness_id
           ? node.fallback_harness_id
           : node.harness_id;
+        const resumability = isTimeout && nextHarness === node.harness_id
+          ? this.inspectRunResumability(run)
+          : { canResumeL1: false, canResumeL2: false };
+        const preferResumeRunId = resumability.canResumeL1 || resumability.canResumeL2 ? run.id : undefined;
+
         this.core.storage.transaction(() => {
           this.core.storage.db.prepare(`
             UPDATE goal_nodes
@@ -709,16 +1169,27 @@ export class GoalTeamService {
             type: 'goal.node_retrying',
             projectId: goal.project_id,
             runId: run.id,
-            payload: { goalId, nodeId: node.id, nodeKey: node.node_key, category, action: decision.kind, harnessId: nextHarness, reason: decision.reason },
+            payload: {
+              goalId,
+              nodeId: node.id,
+              nodeKey: node.node_key,
+              category,
+              action: preferResumeRunId ? 'resume' : decision.kind,
+              harnessId: nextHarness,
+              reason: decision.reason,
+            },
           });
         });
         retryQueue.push({
           nodeId: node.id,
           harnessId: nextHarness,
           isRework: decision.kind === 'rework',
+          preferResumeRunId,
           reworkNote: decision.kind === 'rework'
             ? `Previous attempt failed deterministic truth checks (${detail}). Fix the issues directly.`
-            : `Previous attempt failed with transient error (${detail}). Complete the sub-goal cleanly.`,
+            : preferResumeRunId
+              ? `Previous attempt timed out (${detail}). Resume from captured progress and finish the remaining work without repeating completed steps.`
+              : `Previous attempt failed with transient error (${detail}). Complete the sub-goal cleanly.`,
         });
         continue;
       }
@@ -779,10 +1250,20 @@ export class GoalTeamService {
       }
     }
 
-    // Execute queued retries/reworks synchronously against ControlPlane submit/re-run (respecting goalMaxSlots)
+    // Execute queued retries/reworks synchronously (prefer L1/L2 continuation on timeout; append to same Task otherwise)
     for (const item of retryQueue) {
       const freshGoal = this.getGoal(goalId);
       if (freshGoal.state !== 'running' || freshGoal.dispatch_paused === 1) break;
+      if (item.preferResumeRunId) {
+        try {
+          await this.core.resumeInterruptedRun(item.preferResumeRunId, item.reworkNote, {
+            allowFailedWithProgress: true,
+          });
+          continue;
+        } catch {
+          // Fall back to fresh baseline run under the SAME persistent task_id
+        }
+      }
       await this.dispatchNodeExecution(freshGoal, item.nodeId, {
         harnessIdOverride: item.harnessId,
         extraNote: item.reworkNote,
@@ -820,6 +1301,7 @@ export class GoalTeamService {
     node: GoalNodeRow,
     allNodes: readonly GoalNodeRow[],
     edges: readonly GoalNodeEdgeRow[],
+    targetHarness: HarnessRevision,
     extraNote?: string,
   ): Promise<string> {
     const sections: string[] = [
@@ -847,6 +1329,13 @@ export class GoalTeamService {
     if (node.context_mode !== 'isolated') {
       const upstreamIds = edges.filter((e) => e.to_node_id === node.id).map((e) => e.from_node_id);
       const byId = new Map(allNodes.map((n) => [n.id, n]));
+      const configuredMax = targetHarness.policy.maxUpstreamChars;
+      const totalBudget =
+        typeof configuredMax === 'number' && Number.isFinite(configuredMax) && configuredMax > 0
+          ? Math.trunc(configuredMax)
+          : (targetHarness.policy.pricingTier === 'local' ? 8_000 : 48_000);
+      const perUpstreamLimit = Math.max(800, Math.floor(totalBudget / Math.max(1, upstreamIds.length)));
+
       const upstreamBlocks: string[] = [];
       for (const upId of upstreamIds) {
         const up = byId.get(upId);
@@ -854,15 +1343,26 @@ export class GoalTeamService {
         if (node.context_mode === 'blind-diff' && up.latest_run_id && up.result_tree_sha) {
           const diff = await this.core.getRunDiff(up.latest_run_id).catch(() => null);
           const verdict = this.core.getRunTruthVerdict(up.latest_run_id);
+          const diffBody = diff
+            ? diff.diff.length > perUpstreamLimit
+              ? `${diff.diff.slice(0, perUpstreamLimit)}\n... [truncated at ${perUpstreamLimit} chars of ${diff.diff.length}]`
+              : diff.diff
+            : '';
           upstreamBlocks.push([
             `### Upstream [${up.node_key}] ${up.title} (state=${up.state}, blind-diff)`,
             verdict ? `Host truth: ${verdict.verdict} (${verdict.passedChecks}/${verdict.totalChecks})` : 'Host truth: unverified',
-            diff ? `Changed files: ${diff.changedFiles.join(', ') || '(none)'}\n\`\`\`diff\n${diff.diff.slice(0, 6_000)}\n\`\`\`` : '(diff unavailable)',
+            diff ? `Changed files: ${diff.changedFiles.join(', ') || '(none)'}\n\`\`\`diff\n${diffBody}\n\`\`\`` : '(diff unavailable)',
           ].join('\n'));
         } else {
+          const full = up.artifact_text ?? '';
+          const body = full
+            ? (full.length > perUpstreamLimit
+                ? `${full.slice(0, perUpstreamLimit)}\n\n…[已按 Harness 上下文预算 ${perUpstreamLimit} 字截断，原文共 ${full.length} 字]`
+                : full)
+            : (up.failure_detail ?? '(no summary)');
           upstreamBlocks.push([
             `### Upstream [${up.node_key}] ${up.title} (state=${up.state})`,
-            up.artifact_text ? up.artifact_text.slice(0, 3_000) : (up.failure_detail ?? '(no summary)'),
+            body,
           ].join('\n'));
         }
       }
@@ -871,8 +1371,8 @@ export class GoalTeamService {
       }
     }
 
-    if (extraNote) {
-      sections.push('', `## Retry / Rework Note\n${extraNote}`);
+    if (extraNote && extraNote.trim()) {
+      sections.push('', `## Retry / Additional Guidance\n${extraNote.trim()}`);
     }
     return sections.join('\n');
   }
@@ -889,28 +1389,45 @@ export class GoalTeamService {
 
     const harnessId = options.harnessIdOverride ?? node.harness_id;
     const harness = this.core.harnesses.current(harnessId);
-    const instruction = await this.buildNodeInstruction(goal, node, allNodes, edges, options.extraNote);
+    const instruction = await this.buildNodeInstruction(goal, node, allNodes, edges, harness, options.extraNote);
     const scopeHints = JSON.parse(node.scope_hints_json) as string[];
-    const needsPaths = harness.adapterKind === 'proposal' || node.acceptance_kind === 'byte-review';
-    const paths = scopeHints.length > 0 ? scopeHints : (needsPaths ? ['README.md'] : []);
+    const isProposalArtifact = harness.adapterKind === 'proposal' && node.output_mode === 'artifact';
+    const acceptanceKind = isProposalArtifact
+      ? 'evidence-review'
+      : harness.adapterKind === 'proposal'
+        ? 'byte-review'
+        : node.acceptance_kind;
+    const needsFiles = !isProposalArtifact && (harness.adapterKind === 'proposal' || acceptanceKind === 'byte-review');
+    const paths = scopeHints.length > 0 ? scopeHints : (needsFiles ? ['README.md'] : []);
 
     const nextAttempt = node.attempt_count + 1;
     const nextRework = node.rework_count + (options.isRework ? 1 : 0);
-    const idempotencyKey = `goal-${goal.id.slice(0, 8)}-${node.node_key}-a${nextAttempt}-${randomUUID().slice(0, 6)}`;
-    const submitted = await this.core.submitTask(
-      {
-        projectId: goal.project_id,
-        title: `[${goal.title.slice(0, 40)} · ${node.node_key}] ${node.title}`,
-        description: instruction,
-        acceptance: node.deliverable || node.title,
-        acceptanceKind: harness.adapterKind === 'proposal' ? 'byte-review' : node.acceptance_kind,
-        paths,
-        harnessId,
-        agentId: node.agent_id ?? undefined,
-        agentVersion: node.agent_version ?? undefined,
-      },
-      idempotencyKey,
-    );
+
+    // Decision #1: 1 Goal Node = 1 persistent Task (first dispatch creates task; retries append runs to the SAME task_id!)
+    const submitted = node.task_id
+      ? await this.core.appendRunToTask(node.task_id, {
+          harnessId,
+          instruction,
+          agentId: node.agent_id ?? undefined,
+          agentVersion: node.agent_version ?? undefined,
+          parentRunId: node.latest_run_id,
+          acceptanceKind,
+          paths,
+        })
+      : await this.core.submitTask(
+          {
+            projectId: goal.project_id,
+            title: `[${goal.title.slice(0, 40)} · ${node.node_key}] ${node.title}`,
+            description: instruction,
+            acceptance: node.deliverable || node.title,
+            acceptanceKind,
+            paths,
+            harnessId,
+            agentId: node.agent_id ?? undefined,
+            agentVersion: node.agent_version ?? undefined,
+          },
+          `goal-${goal.id.slice(0, 8)}-${node.node_key}-a${nextAttempt}-${randomUUID().slice(0, 6)}`,
+        );
 
     const ts = this.now();
     this.core.storage.transaction(() => {
@@ -918,13 +1435,16 @@ export class GoalTeamService {
         UPDATE goal_nodes
         SET task_id = ?,
             latest_run_id = ?,
+            harness_id = ?,
             state = 'running',
             attempt_count = ?,
             rework_count = ?,
+            failure_category = NULL,
+            failure_detail = NULL,
             started_at = COALESCE(started_at, ?),
             ended_at = NULL
         WHERE id = ?
-      `).run(submitted.taskId, submitted.runId, nextAttempt, nextRework, ts, node.id);
+      `).run(submitted.taskId, submitted.runId, harnessId, nextAttempt, nextRework, ts, node.id);
       this.core.events.emit({
         type: 'goal.node_dispatched',
         projectId: goal.project_id,
@@ -948,7 +1468,7 @@ export class GoalTeamService {
       `- 成功：**${succeeded.length}** ｜ 支线降级：**${degraded.length}** ｜ 失败/安全阻断：**${failed.length}** ｜ 受阻：**${blocked.length}** ｜ 跳过：**${skipped.length}**`,
       `- 冻结基线：\`${goal.base_sha.slice(0, 12)}\``,
       '',
-      '## 各子目标产出',
+      '## 各子目标产出（完整全文）',
     ];
 
     for (const n of nodes) {
@@ -961,7 +1481,8 @@ export class GoalTeamService {
         lines.push(`- 异常说明（\`${n.failure_category ?? 'blocked'}\`）：${n.failure_detail ?? '—'}`);
       }
       if (n.artifact_text && n.artifact_text.trim()) {
-        lines.push('', n.artifact_text.trim().slice(0, 4_000));
+        // Decision #7: preserve complete un-truncated artifact report in summary_markdown!
+        lines.push('', n.artifact_text.trim());
       }
     }
     return lines.join('\n');
@@ -976,10 +1497,12 @@ export class GoalTeamService {
     );
     const hasSafetyPause = goal.dispatch_paused === 1;
     const hasDegraded = nodes.some((n) => n.state === 'degraded' || n.state === 'blocked_safety');
+    // Decision #4: skipping a critical node MUST NEVER yield a fake `green` verdict!
+    const hasSkippedCritical = nodes.some((n) => n.state === 'skipped' && n.criticality === 'critical');
     const nextState: GoalState = hasCriticalFailure || hasSafetyPause ? 'partial_failed' : 'review_required';
     const nextVerdict: TruthVerdictLevel = hasCriticalFailure || hasSafetyPause
       ? 'red'
-      : hasDegraded
+      : hasDegraded || hasSkippedCritical
         ? 'amber'
         : 'green';
     const summaryMd = this.buildSummaryMarkdown(goal, nodes);
@@ -1046,23 +1569,29 @@ export class GoalTeamService {
     if (toAbort.length > 0) this.core.abortActiveRunHandles(toAbort);
   }
 
+  private assertRecoverableNode(goalId: string, nodeId: string): { goal: GoalRow; node: GoalNodeRow } {
+    const goal = this.getGoal(goalId);
+    if (!RECOVERABLE_GOAL_STATES.has(goal.state)) {
+      throw new CoreError(409, `Cannot perform node recovery when goal is in state: ${goal.state}`);
+    }
+    const node = this.getNodes(goalId).find((n) => n.id === nodeId);
+    if (!node) throw new CoreError(404, `Goal node not found: ${nodeId}`);
+    if (ACTIVE_NODE_STATES.has(node.state)) {
+      throw new CoreError(409, `Node "${node.node_key}" is already active`);
+    }
+    return { goal, node };
+  }
+
+  /**
+   * Recovery 1 — Clean retry from baseline under the SAME persistent `task_id`.
+   * Iron Law: `options.instruction` is APPENDED as additional guidance — NEVER overwrites `goal_nodes.objective`!
+   */
   async retryNode(
     goalId: string,
     nodeId: string,
     options: { harnessId?: string; instruction?: string } = {},
   ): Promise<GoalDetailView> {
-    const goal = this.getGoal(goalId);
-    if (!['running', 'partial_failed', 'conflict_escalated', 'review_required'].includes(goal.state)) {
-      throw new CoreError(409, `Cannot retry node when goal is in state: ${goal.state}`);
-    }
-    const nodes = this.getNodes(goalId);
-    const edges = this.getEdges(goalId);
-    const node = nodes.find((n) => n.id === nodeId);
-    if (!node) throw new CoreError(404, `Goal node not found: ${nodeId}`);
-    if (ACTIVE_NODE_STATES.has(node.state)) {
-      throw new CoreError(409, `Node "${node.node_key}" is already active`);
-    }
-
+    const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
     const nextHarnessId = options.harnessId?.trim() || node.harness_id;
     const h = this.core.harnesses.current(nextHarnessId);
     if (!h.enabled) throw new CoreError(409, `Harness disabled: ${nextHarnessId}`, 'harness_scope');
@@ -1071,46 +1600,245 @@ export class GoalTeamService {
       this.core.storage.db.prepare(`
         UPDATE goal_nodes
         SET harness_id = ?,
-            objective = COALESCE(?, objective),
             state = 'pending',
             failure_category = NULL,
             failure_detail = NULL,
             ended_at = NULL
         WHERE id = ?
-      `).run(nextHarnessId, options.instruction?.trim() || null, node.id);
+      `).run(nextHarnessId, node.id);
 
-      // Unblock downstream nodes that were only blocked due to upstream failure
-      for (const dsId of collectDownstreamIds(node.id, edges)) {
-        this.core.storage.db.prepare(`
-          UPDATE goal_nodes
-          SET state = 'pending', failure_detail = NULL, ended_at = NULL
-          WHERE id = ? AND state = 'blocked'
-        `).run(dsId);
-      }
-
+      this.reconcileBlockedDownstreamInTx(goalId);
+      const keepPaused = this.hasActiveCriticalSafetyBlock(goalId) ? 1 : 0;
       this.core.storage.db.prepare(`
         UPDATE goals
-        SET state = 'running', dispatch_paused = 0, ended_at = NULL, error = NULL, version = version + 1
+        SET state = 'running', dispatch_paused = ?, ended_at = NULL, error = NULL, version = version + 1
         WHERE id = ?
-      `).run(goalId);
+      `).run(keepPaused, goalId);
+    });
+
+    const extraNote = options.instruction?.trim();
+    if (extraNote) {
+      // Dispatch immediately with appended guidance so `goal_nodes.objective` stays untouched!
+      await this.dispatchNodeExecution(this.getGoal(goalId), node.id, {
+        harnessIdOverride: nextHarnessId,
+        extraNote,
+      });
+    }
+    await this.advanceGoal(goalId);
+    return this.getGoalDetail(goalId);
+  }
+
+  /**
+   * Recovery 2 — Confirm existing artifact / partial output and continue DAG progression.
+   * Also records `acceptDelivery` when target run is `succeeded` and task is `review_required` (keeps Workbench consistent).
+   */
+  async confirmNodeArtifact(
+    goalId: string,
+    nodeId: string,
+    options: {
+      runId?: string;
+      artifactText?: string;
+      markAs?: 'succeeded' | 'degraded';
+      decidedBy?: string;
+      feedbackTag?: string;
+    } = {},
+  ): Promise<GoalDetailView> {
+    const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
+    const targetRunId = options.runId?.trim() || node.latest_run_id;
+    const targetRun = targetRunId
+      ? (this.core.storage.db.prepare('SELECT * FROM task_runs WHERE id = ?').get(targetRunId) as TaskRunRow | undefined)
+      : undefined;
+    if (options.runId && (!targetRun || (node.task_id && targetRun.task_id !== node.task_id))) {
+      throw new CoreError(422, `Run ${options.runId} does not belong to node "${node.node_key}"`);
+    }
+
+    const resolvedText = options.artifactText !== undefined
+      ? options.artifactText.trim()
+      : (targetRun?.summary ?? node.artifact_text ?? '').trim();
+    const resolvedTree = targetRun?.result_tree_sha ?? node.result_tree_sha ?? null;
+
+    if (!resolvedText && !resolvedTree) {
+      throw new CoreError(422, `Node "${node.node_key}" has no artifact text or tree snapshot to confirm; provide artifactText or use skip/retry`);
+    }
+
+    const markAs = options.markAs === 'degraded' ? 'degraded' : 'succeeded';
+    const decidedBy = options.decidedBy?.trim() || 'owner';
+
+    // Sync Workbench delivery acceptance when confirming a succeeded run under `review_required`
+    if (targetRun && targetRun.state === 'succeeded') {
+      const taskRow = this.core.storage.db
+        .prepare('SELECT id, state FROM tasks WHERE id = ?')
+        .get(targetRun.task_id) as { id: string; state: string } | undefined;
+      if (taskRow && taskRow.state === 'review_required') {
+        this.core.acceptDelivery(taskRow.id, targetRun.id, decidedBy, options.feedbackTag, {
+          suppressNotify: true,
+          skipGoalSync: true,
+        });
+      }
+    }
+
+    const ts = this.now();
+    this.core.storage.transaction(() => {
+      this.core.storage.db.prepare(`
+        UPDATE goal_nodes
+        SET latest_run_id = COALESCE(?, latest_run_id),
+            state = ?,
+            failure_category = NULL,
+            failure_detail = ?,
+            artifact_text = ?,
+            result_tree_sha = ?,
+            ended_at = ?
+        WHERE id = ?
+      `).run(
+        targetRun?.id ?? null,
+        markAs,
+        markAs === 'degraded' ? `Confirmed partial output by ${decidedBy}` : null,
+        resolvedText,
+        resolvedTree,
+        ts,
+        node.id,
+      );
+
+      this.reconcileBlockedDownstreamInTx(goalId);
+      const keepPaused = this.hasActiveCriticalSafetyBlock(goalId) ? 1 : 0;
+      this.core.storage.db.prepare(`
+        UPDATE goals
+        SET state = 'running', dispatch_paused = ?, ended_at = NULL, error = NULL, version = version + 1
+        WHERE id = ?
+      `).run(keepPaused, goalId);
+
+      this.core.events.emit({
+        type: markAs === 'degraded' ? 'goal.node_degraded' : 'goal.node_succeeded',
+        projectId: goal.project_id,
+        taskId: node.task_id ?? undefined,
+        runId: targetRun?.id,
+        payload: {
+          goalId,
+          nodeId: node.id,
+          nodeKey: node.node_key,
+          confirmedBy: decidedBy,
+          markAs,
+        },
+      });
     });
 
     await this.advanceGoal(goalId);
     return this.getGoalDetail(goalId);
   }
 
+  /**
+   * Recovery 3 — Two-tier L1 (`session/load`) / L2 (latest checkpoint replay) continuation.
+   */
+  async resumeNode(
+    goalId: string,
+    nodeId: string,
+    options: { runId?: string; instruction?: string } = {},
+  ): Promise<{ detail: GoalDetailView; level: 'L1' | 'L2'; newRunId: string }> {
+    const { node } = this.assertRecoverableNode(goalId, nodeId);
+    const targetRunId = options.runId?.trim() || node.latest_run_id;
+    if (!targetRunId) {
+      throw new CoreError(409, `Node "${node.node_key}" has no previous run to resume`);
+    }
+    const targetRun = this.core.getRun(targetRunId);
+    if (node.task_id && targetRun.task_id !== node.task_id) {
+      throw new CoreError(422, `Run ${targetRunId} does not belong to node "${node.node_key}"`);
+    }
+    const resumed = await this.core.resumeInterruptedRun(
+      targetRunId,
+      options.instruction?.trim() || undefined,
+      { allowFailedWithProgress: true },
+    );
+    return { detail: this.getGoalDetail(goalId), ...resumed };
+  }
+
+  /**
+   * Recovery 4 — Time-Travel Fork from any captured checkpoint (supports switching Harness + appending guidance).
+   */
+  async forkNodeFromCheckpoint(
+    goalId: string,
+    nodeId: string,
+    options: { runId?: string; ckptSeq?: number; harnessId?: string; instruction?: string } = {},
+  ): Promise<{ detail: GoalDetailView; runId: string; treeSha: string }> {
+    const { node } = this.assertRecoverableNode(goalId, nodeId);
+    const targetRunId = options.runId?.trim() || node.latest_run_id;
+    if (!targetRunId) {
+      throw new CoreError(409, `Node "${node.node_key}" has no previous run with checkpoints`);
+    }
+    const targetRun = this.core.getRun(targetRunId);
+    if (node.task_id && targetRun.task_id !== node.task_id) {
+      throw new CoreError(422, `Run ${targetRunId} does not belong to node "${node.node_key}"`);
+    }
+    const forked = await this.core.forkFromCheckpoint(targetRunId, {
+      ckptSeq: options.ckptSeq,
+      harnessId: options.harnessId?.trim() || undefined,
+      instruction: options.instruction?.trim() || undefined,
+    });
+    return { detail: this.getGoalDetail(goalId), runId: forked.runId, treeSha: forked.treeSha };
+  }
+
+  /**
+   * Recovery 5 — Launch a multi-Harness Fork-Run comparison experiment on the node's persistent Task.
+   * When the owner selects a winner in Workbench (`acceptDelivery`), `onTaskAccepted` automatically advances the Goal!
+   */
+  async startNodeExperiment(
+    goalId: string,
+    nodeId: string,
+    options: { variants: ForkVariantInput[]; maxSlots?: number; createdBy?: string },
+  ): Promise<{ detail: GoalDetailView; groupId: string; runIds: string[] }> {
+    const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
+    let taskId = node.task_id;
+    if (!taskId) {
+      // Ensure a persistent task exists before attaching an experiment group
+      const firstHarness = this.core.harnesses.current(options.variants[0]!.harnessId);
+      const allNodes = this.getNodes(goalId);
+      const edges = this.getEdges(goalId);
+      const instruction = await this.buildNodeInstruction(goal, node, allNodes, edges, firstHarness);
+      const scopeHints = JSON.parse(node.scope_hints_json) as string[];
+      const taskRowId = randomUUID();
+      const sessId = randomUUID();
+      const ts = this.now();
+      const isProposalArtifact = firstHarness.adapterKind === 'proposal' && node.output_mode === 'artifact';
+      const acc = isProposalArtifact ? 'evidence-review' : node.acceptance_kind;
+      this.core.storage.transaction(() => {
+        this.core.storage.db.prepare(`
+          INSERT INTO sessions (id, project_id, harness_id, agent_id, agent_version, worktree_path, native_session_id, status, created_at)
+          VALUES (?, ?, ?, NULL, NULL, ?, NULL, 'open', ?)
+        `).run(sessId, goal.project_id, firstHarness.harnessId, `pending-${sessId}`, ts);
+        this.core.storage.db.prepare(`
+          INSERT INTO tasks (id, project_id, session_id, title, description, acceptance, acceptance_kind, approval_base, state, version, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?)
+        `).run(
+          taskRowId,
+          goal.project_id,
+          sessId,
+          `[${goal.title.slice(0, 40)} · ${node.node_key}] ${node.title}`,
+          instruction,
+          node.deliverable || node.title,
+          acc,
+          goal.base_sha,
+          ts,
+        );
+        this.core.storage.db.prepare('INSERT INTO task_scope (task_id, paths_json) VALUES (?, ?)').run(
+          taskRowId,
+          JSON.stringify(scopeHints),
+        );
+        this.core.storage.db.prepare('UPDATE goal_nodes SET task_id = ? WHERE id = ?').run(taskRowId, node.id);
+      });
+      taskId = taskRowId;
+    }
+
+    const created = await this.core.createExperimentGroup(
+      taskId,
+      options.variants,
+      options.createdBy?.trim() || 'owner',
+      options.maxSlots ?? 1,
+    );
+    return { detail: this.getGoalDetail(goalId), ...created };
+  }
+
+  /** Recovery 6 — Skip node (critical skips downgrade Goal verdict to `amber`, never fake `green`). */
   async skipNode(goalId: string, nodeId: string): Promise<GoalDetailView> {
-    const goal = this.getGoal(goalId);
-    if (!['running', 'partial_failed', 'conflict_escalated', 'review_required'].includes(goal.state)) {
-      throw new CoreError(409, `Cannot skip node when goal is in state: ${goal.state}`);
-    }
-    const nodes = this.getNodes(goalId);
-    const edges = this.getEdges(goalId);
-    const node = nodes.find((n) => n.id === nodeId);
-    if (!node) throw new CoreError(404, `Goal node not found: ${nodeId}`);
-    if (ACTIVE_NODE_STATES.has(node.state)) {
-      throw new CoreError(409, `Stop active node "${node.node_key}" before skipping`);
-    }
+    const { node } = this.assertRecoverableNode(goalId, nodeId);
     const ts = this.now();
 
     this.core.storage.transaction(() => {
@@ -1120,19 +1848,13 @@ export class GoalTeamService {
         WHERE id = ?
       `).run(ts, node.id);
 
-      for (const dsId of collectDownstreamIds(node.id, edges)) {
-        this.core.storage.db.prepare(`
-          UPDATE goal_nodes
-          SET state = 'pending', failure_detail = NULL, ended_at = NULL
-          WHERE id = ? AND state = 'blocked'
-        `).run(dsId);
-      }
-
+      this.reconcileBlockedDownstreamInTx(goalId);
+      const keepPaused = this.hasActiveCriticalSafetyBlock(goalId) ? 1 : 0;
       this.core.storage.db.prepare(`
         UPDATE goals
-        SET state = 'running', dispatch_paused = 0, ended_at = NULL, version = version + 1
+        SET state = 'running', dispatch_paused = ?, ended_at = NULL, version = version + 1
         WHERE id = ?
-      `).run(goalId);
+      `).run(keepPaused, goalId);
     });
 
     await this.advanceGoal(goalId);
@@ -1302,6 +2024,12 @@ export class GoalTeamService {
     `).get(goalId) as { c: number };
 
     const budget = parseBudget(goal.budget_json, this.maxConcurrentRuns);
+    let goalTotalToolCalls = 0;
+    let goalTotalTokenIn = 0;
+    let goalTotalTokenOut = 0;
+    let goalTotalCostMicroUsd = 0;
+    let goalHasContextDelta = false;
+
     const nodes = rawNodes.map((n) => {
       const dependsOn = edges.filter((e) => e.to_node_id === n.id).map((e) => e.from_node_id);
       const {
@@ -1317,6 +2045,119 @@ export class GoalTeamService {
         truth_total,
         ...baseNode
       } = n;
+
+      const taskRuns = n.task_id
+        ? (this.core.storage.db.prepare(`
+            SELECT * FROM task_runs
+            WHERE task_id = ?
+            ORDER BY attempt_no DESC
+            LIMIT 12
+          `).all(n.task_id) as unknown as TaskRunRow[])
+        : [];
+
+      let nodeToolCalls = 0;
+      let nodeTokenIn = 0;
+      let nodeTokenOut = 0;
+      let nodeCost = 0;
+      let nodeHasContextDelta = false;
+
+      const runs: GoalNodeRunSummary[] = taskRuns.map((r) => {
+        const tcRow = this.core.storage.db
+          .prepare("SELECT COUNT(*) AS c FROM task_run_events WHERE run_id = ? AND kind = 'tool_call'")
+          .get(r.id) as { c: number };
+        const tc = Number(tcRow.c);
+        const audits = this.classifyRunAudits(r.id);
+        const res = this.inspectRunResumability(r);
+        nodeToolCalls += tc;
+        nodeTokenIn += Number(r.token_in ?? 0);
+        nodeTokenOut += Number(r.token_out ?? 0);
+        nodeCost += Number(r.cost_micro_usd ?? 0);
+        if (r.token_source === 'context-delta' || r.token_source === 'mixed') {
+          nodeHasContextDelta = true;
+        }
+        return {
+          id: r.id,
+          attemptNo: r.attempt_no,
+          harnessId: r.harness_id,
+          state: r.state,
+          durationMs: r.duration_ms,
+          tokenIn: r.token_in,
+          tokenOut: r.token_out,
+          tokenSource: r.token_source,
+          costMicroUsd: r.cost_micro_usd,
+          toolCallCount: tc,
+          hardDenialCount: audits.hardDenialCount,
+          advisoryAuditCount: audits.advisoryAuditCount,
+          hasSummary: Boolean(r.summary && r.summary.trim()),
+          summaryLen: r.summary ? r.summary.length : 0,
+          resultTreeSha: r.result_tree_sha,
+          error: r.error,
+          experimentGroupId: r.experiment_group_id,
+          canResumeL1: res.canResumeL1,
+          canResumeL2: res.canResumeL2,
+          createdAt: r.created_at,
+          endedAt: r.ended_at,
+        };
+      });
+
+      const checkpoints: GoalNodeCheckpointItem[] = n.task_id
+        ? (this.core.storage.db.prepare(`
+            SELECT e.run_id, r.attempt_no, r.harness_id, e.seq, e.tree_sha, e.payload_json, e.created_at AS occurred_at
+            FROM task_run_events e
+            JOIN task_runs r ON r.id = e.run_id
+            WHERE r.task_id = ? AND e.kind = 'checkpoint' AND e.tree_sha IS NOT NULL
+            ORDER BY r.attempt_no DESC, e.seq DESC
+            LIMIT 40
+          `).all(n.task_id) as Array<{
+            run_id: string;
+            attempt_no: number;
+            harness_id: string;
+            seq: number;
+            tree_sha: string;
+            payload_json: string | null;
+            occurred_at: number;
+          }>).map((c) => {
+            let trigger: string | null = null;
+            if (c.payload_json) {
+              try {
+                const p = JSON.parse(c.payload_json) as { trigger?: string };
+                trigger = typeof p.trigger === 'string' ? p.trigger : null;
+              } catch {
+                // ignore
+              }
+            }
+            return {
+              runId: c.run_id,
+              attemptNo: c.attempt_no,
+              harnessId: c.harness_id,
+              seq: c.seq,
+              treeSha: c.tree_sha,
+              trigger,
+              occurredAt: c.occurred_at,
+            };
+          })
+        : [];
+
+      const latestAudit = n.latest_run_id ? this.classifyRunAudits(n.latest_run_id) : { hardDenialCount: 0, advisoryAuditCount: 0, details: [] };
+      const advisoryAuditOnly =
+        run_state === 'succeeded'
+        && latestAudit.hardDenialCount === 0
+        && latestAudit.advisoryAuditCount > 0;
+
+      const pendingExpRow = n.task_id
+        ? (this.core.storage.db.prepare(`
+            SELECT id FROM experiment_groups
+            WHERE task_id = ? AND winning_run_id IS NULL
+            ORDER BY created_at DESC LIMIT 1
+          `).get(n.task_id) as { id: string } | undefined)
+        : undefined;
+
+      goalTotalToolCalls += nodeToolCalls;
+      goalTotalTokenIn += nodeTokenIn;
+      goalTotalTokenOut += nodeTokenOut;
+      goalTotalCostMicroUsd += nodeCost;
+      if (nodeHasContextDelta) goalHasContextDelta = true;
+
       return {
         ...baseNode,
         layer: layers[n.id] ?? 0,
@@ -1334,6 +2175,16 @@ export class GoalTeamService {
         truthVerdict: truth_verdict,
         truthPassed: truth_passed,
         truthTotal: truth_total,
+        advisoryAuditOnly,
+        auditDetails: latestAudit.details,
+        pendingExperimentGroupId: pendingExpRow?.id ?? null,
+        totalToolCalls: nodeToolCalls,
+        totalTokenIn: nodeTokenIn,
+        totalTokenOut: nodeTokenOut,
+        totalCostMicroUsd: nodeCost,
+        hasContextDeltaEstimate: nodeHasContextDelta,
+        runs,
+        checkpoints,
       };
     });
 
@@ -1348,10 +2199,28 @@ export class GoalTeamService {
       mergeAttempts,
       budgetUsage: {
         elapsedMs,
+        maxWallMs: budget.maxWallMs,
         activeSlots: rawNodes.filter((n) => ACTIVE_NODE_STATES.has(n.state)).length,
-        totalCostMicroUsd: Number(costRow.c),
+        totalCostMicroUsd: Math.max(Number(costRow.c), goalTotalCostMicroUsd),
+        totalToolCalls: goalTotalToolCalls,
+        totalTokenIn: goalTotalTokenIn,
+        totalTokenOut: goalTotalTokenOut,
+        hasContextDeltaEstimate: goalHasContextDelta,
         nodeCount: rawNodes.length,
       },
+    };
+  }
+
+  /** Returns full un-truncated Markdown report (dynamically rebuilt so legacy goals also export full text). */
+  getFullSummaryMarkdown(goalId: string): { filename: string; markdown: string } {
+    const goal = this.getGoal(goalId);
+    const nodes = this.getNodes(goalId);
+    const rebuilt = this.buildSummaryMarkdown(goal, nodes);
+    const saved = goal.summary_markdown ?? '';
+    const markdown = rebuilt.length >= saved.length ? rebuilt : saved;
+    return {
+      filename: `agentos-goal-${goal.id.slice(0, 8)}.md`,
+      markdown,
     };
   }
 

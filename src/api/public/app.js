@@ -7,10 +7,10 @@ import { renderActiveView, renderChrome, switchView } from './js/chrome.js';
 import {
   $,
   closeMobileSidebar,
-  closeModal,
   formatCountdown,
   formatRunTokens,
   inferAcceptance,
+  requestCloseModal,
   toast,
 } from './js/dom.js';
 import { closeWebSocket, connectWebSocket } from './js/realtime.js';
@@ -106,13 +106,11 @@ function wireEvents() {
   $('btn-new-schedule').addEventListener('click', () => openNewScheduleModal());
   $('btn-refresh-audit').addEventListener('click', () => loadAudit());
 
-  $('modal-close').addEventListener('click', closeModal);
-  $('modal-overlay').addEventListener('click', (evt) => {
-    if (evt.target === $('modal-overlay')) closeModal();
-  });
+  $('modal-close').addEventListener('click', () => requestCloseModal());
+  // Decision #6: disable clicking modal backdrop to prevent accidental dismissal & lost form drafts.
   document.addEventListener('keydown', (evt) => {
     if (evt.key === 'Escape' && !$('modal-overlay').classList.contains('hidden')) {
-      closeModal();
+      requestCloseModal();
     }
   });
 

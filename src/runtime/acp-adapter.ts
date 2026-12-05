@@ -9,6 +9,7 @@ import { isPathWithin } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
 import {
   classifyEffectClass,
+  createTimeoutError,
   type ProposedEdit,
   type RuntimeAdapter,
   type RuntimeRunInput,
@@ -51,8 +52,9 @@ interface ManagedTerminal {
   kill: () => Promise<void>;
 }
 
-const DEFAULT_TIMEOUT_MS = 10 * 60_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
+const DEFAULT_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 3 * 60_000;
+const MAX_PARTIAL_SUMMARY_CHARS = 32_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_CHARS = 256 * 1024;
 
@@ -142,8 +144,12 @@ export class AcpAdapter implements RuntimeAdapter {
     }
     const env = buildChildEnv(input.harnessRevision.envRefs);
     env.CODEBUDDY_SKIP_GIT_BASH_CHECK = '1';
-    const timeoutMs = input.harnessRevision.policy.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const idleTimeoutMs = input.harnessRevision.policy.idleTimeoutMs ?? Math.min(DEFAULT_IDLE_TIMEOUT_MS, timeoutMs);
+    const rawTimeout = input.harnessRevision.policy.timeoutMs;
+    const timeoutMs = rawTimeout === 0 ? 0 : (rawTimeout ?? DEFAULT_TIMEOUT_MS);
+    const rawIdle = input.harnessRevision.policy.idleTimeoutMs;
+    const idleTimeoutMs = rawIdle === 0
+      ? 0
+      : (rawIdle ?? (timeoutMs > 0 ? Math.min(DEFAULT_IDLE_TIMEOUT_MS, timeoutMs) : DEFAULT_IDLE_TIMEOUT_MS));
     const maxBytes = input.harnessRevision.policy.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const child = spawnSupervised(input.harnessRevision.binOrUrl, input.harnessRevision.args, {
       cwd: input.worktreePath,
@@ -192,7 +198,7 @@ export class AcpAdapter implements RuntimeAdapter {
     const attachPartialSummary = (reason: Error): Error => {
       const partial = textChunks.join('').trim();
       if (partial) {
-        (reason as Error & { partialSummary?: string }).partialSummary = partial.slice(0, 8_000);
+        (reason as Error & { partialSummary?: string }).partialSummary = partial.slice(0, MAX_PARTIAL_SUMMARY_CHARS);
       }
       return reason;
     };
@@ -219,7 +225,7 @@ export class AcpAdapter implements RuntimeAdapter {
       idleTimer = setTimeout(() => {
         void cleanupTerminals();
         void killProcessTree(child);
-        failAll(new Error(`ACP execution idle timed out after ${idleTimeoutMs}ms without activity`));
+        failAll(createTimeoutError('idle', `ACP execution idle timed out after ${idleTimeoutMs}ms without activity`));
       }, idleTimeoutMs);
       idleTimer.unref();
     };
@@ -271,12 +277,14 @@ export class AcpAdapter implements RuntimeAdapter {
     };
     input.signal.addEventListener('abort', abortHandler, { once: true });
 
-    const timeoutTimer = setTimeout(() => {
-      void cleanupTerminals();
-      void killProcessTree(child);
-      failAll(new Error(`ACP execution timed out after ${timeoutMs}ms (total wall-clock ceiling)`));
-    }, timeoutMs);
-    timeoutTimer.unref();
+    const timeoutTimer = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          void cleanupTerminals();
+          void killProcessTree(child);
+          failAll(createTimeoutError('wall', `ACP execution timed out after ${timeoutMs}ms (total wall-clock ceiling)`));
+        }, timeoutMs)
+      : undefined;
+    timeoutTimer?.unref();
     resetIdleTimer();
 
     const handleServerRequest = async (req: JsonRpcRequest): Promise<void> => {
@@ -460,6 +468,7 @@ export class AcpAdapter implements RuntimeAdapter {
             let out = '';
             let truncated = false;
             const append = (chunk: Buffer): void => {
+              resetIdleTimer();
               const s = chunk.toString('utf8');
               if (out.length + s.length > MAX_TERMINAL_OUTPUT_CHARS) {
                 out += s.slice(0, Math.max(0, MAX_TERMINAL_OUTPUT_CHARS - out.length));
@@ -783,7 +792,7 @@ export class AcpAdapter implements RuntimeAdapter {
     } finally {
       closed = true;
       pauseIdleTimer();
-      clearTimeout(timeoutTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
       input.signal.removeEventListener('abort', abortHandler);
       rl.close();
       await cleanupTerminals();

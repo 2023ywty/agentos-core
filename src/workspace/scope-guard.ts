@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CoreError } from '../domain/errors.js';
 import type { AcceptanceKind } from '../domain/types.js';
@@ -175,6 +175,131 @@ export async function safeReadTextFiles(root: string, relPaths: string[]): Promi
     results.push({ path: normalized, content });
   }
   return results;
+}
+
+export interface ArtifactContextBundle {
+  files: ScopedFileContent[];
+  directories: Array<{ path: string; entries: string[]; truncated: boolean }>;
+  skippedPaths: Array<{ path: string; reason: string }>;
+}
+
+const SKIP_DIR_NAMES = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '.cache', '__pycache__']);
+const PRIVATE_KEY_FILE_RE = /(?:^|\/)(?:id_(rsa|ed25519)|[^/]+\.(?:pem|key|p12|pfx))$/i;
+
+/**
+ * Safe read-only context loader for `outputMode='artifact'` Proposal report nodes.
+ * Unlike `safeReadTextFiles` (strict byte-review regular-file contract), directory hints are
+ * expanded into bounded relative file-path listings instead of failing with 422.
+ * Traversal segments, `.git`, symlinks, and private keys remain strictly rejected/excluded.
+ */
+export async function safeReadArtifactContext(
+  root: string,
+  relPaths: string[],
+  options: { maxTotalBytes?: number; maxEntriesPerDir?: number; maxDepth?: number } = {},
+): Promise<ArtifactContextBundle> {
+  const maxTotalBytes = options.maxTotalBytes ?? 256 * 1024;
+  const maxEntriesPerDir = options.maxEntriesPerDir ?? 60;
+  const maxDepth = options.maxDepth ?? 3;
+
+  let totalBytes = 0;
+  const files: ScopedFileContent[] = [];
+  const directories: Array<{ path: string; entries: string[]; truncated: boolean }> = [];
+  const skippedPaths: Array<{ path: string; reason: string }> = [];
+
+  for (const raw of relPaths) {
+    const normalized = normalizeRelPath(raw);
+    const parts = normalized.split('/');
+    let cursor = root;
+    let missing = false;
+    let leafInfo: Awaited<ReturnType<typeof lstat>> | undefined;
+
+    for (let i = 0; i < parts.length; i += 1) {
+      cursor = join(cursor, parts[i]!);
+      const info = await lstat(cursor).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!info) {
+        missing = true;
+        break;
+      }
+      if (info.isSymbolicLink()) {
+        throw new CoreError(422, `Symbolic link rejected: ${normalized}`, 'file_scope');
+      }
+      const isLeaf = i === parts.length - 1;
+      if (!isLeaf && !info.isDirectory()) {
+        missing = true;
+        break;
+      }
+      if (isLeaf) leafInfo = info;
+    }
+
+    if (missing || !leafInfo) {
+      skippedPaths.push({ path: normalized, reason: 'not_found' });
+      continue;
+    }
+
+    if (leafInfo.isDirectory()) {
+      const entries: string[] = [];
+      let truncated = false;
+      const walk = async (absDir: string, relPrefix: string, depth: number): Promise<void> => {
+        if (depth > maxDepth || entries.length >= maxEntriesPerDir) {
+          if (entries.length >= maxEntriesPerDir) truncated = true;
+          return;
+        }
+        const dirents = await readdir(absDir, { withFileTypes: true }).catch(() => []);
+        dirents.sort((a, b) => a.name.localeCompare(b.name));
+        for (const d of dirents) {
+          if (SKIP_DIR_NAMES.has(d.name) || d.isSymbolicLink()) continue;
+          const childRel = `${relPrefix}/${d.name}`;
+          if (PRIVATE_KEY_FILE_RE.test(childRel)) continue;
+          if (entries.length >= maxEntriesPerDir) {
+            truncated = true;
+            return;
+          }
+          if (d.isDirectory()) {
+            entries.push(`${childRel}/`);
+            await walk(join(absDir, d.name), childRel, depth + 1);
+          } else if (d.isFile()) {
+            entries.push(childRel);
+          }
+        }
+      };
+      await walk(cursor, normalized, 1);
+      directories.push({ path: normalized, entries, truncated });
+      continue;
+    }
+
+    if (!leafInfo.isFile()) {
+      skippedPaths.push({ path: normalized, reason: 'not_regular_file' });
+      continue;
+    }
+    const fileSize = Number(leafInfo.size);
+    if (fileSize > MAX_PROPOSAL_FILE_BYTES) {
+      skippedPaths.push({ path: normalized, reason: `file_too_large(${fileSize}B)` });
+      continue;
+    }
+    if (totalBytes + fileSize > maxTotalBytes) {
+      skippedPaths.push({ path: normalized, reason: 'context_byte_budget_reached' });
+      continue;
+    }
+    const bytes = await readFile(cursor);
+    let content: string;
+    try {
+      content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      skippedPaths.push({ path: normalized, reason: 'non_utf8_binary' });
+      continue;
+    }
+    if (content.includes('\0')) {
+      skippedPaths.push({ path: normalized, reason: 'binary_nul_byte' });
+      continue;
+    }
+    totalBytes += fileSize;
+    files.push({ path: normalized, content });
+  }
+
+  return { files, directories, skippedPaths };
 }
 
 export async function safeWriteTextFile(

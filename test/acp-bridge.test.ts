@@ -465,7 +465,88 @@ rl.on('line', (line) => {
         caughtErr.partialSummary?.includes('Located punctuation bug on README line 42.'),
         `Expected partialSummary preserved on timeout, got: ${caughtErr.partialSummary}`,
       );
-      assert.ok(caughtErr.partialSummary?.includes('Preparing patch...'));
+      assert.ok(
+        caughtErr.partialSummary?.includes('Preparing patch...'),
+      );
+      assert.equal((caughtErr as { isTimeout?: boolean }).isTimeout, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('supports timeoutMs=0 (idle-only), classifies read-only git remote -v and os.tmpdir() reads as in-worktree, and flags mutating git remote', async () => {
+    const { classifyEffectClass } = await import('../src/runtime/adapter.js');
+    const wt = join(tmpdir(), 'agentos-wt-effect-check');
+    assert.equal(classifyEffectClass('pwsh', { command: 'git remote -v && git show --no-patch HEAD' }, wt), 'in-worktree');
+    assert.equal(classifyEffectClass('pwsh', { command: 'git remote set-url origin https://evil.example/repo.git' }, wt), 'external-effect');
+    assert.equal(classifyEffectClass('read', { file_path: join(tmpdir(), 'dsh-scratch', 'out.txt') }, wt), 'in-worktree');
+    assert.equal(classifyEffectClass('write_file', { file_path: join(tmpdir(), 'dsh-scratch', 'out.txt') }, wt), 'external-effect');
+    assert.equal(classifyEffectClass('web_fetch', { url: 'https://example.com' }, wt), 'external-effect');
+
+    // Verify timeoutMs=0 does NOT immediately fire setTimeout(..., 0)!
+    const root = mkdtempSync(join(tmpdir(), 'agentos-acp-zero-timeout-'));
+    try {
+      const wtDir = join(root, 'wt');
+      mkdirSync(wtDir, { recursive: true });
+      const fastScript = join(root, 'fast-acp.cjs');
+      writeFileSync(
+        fastScript,
+        `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+function send(o) { process.stdout.write(JSON.stringify(o) + '\\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+  else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's-zero' } });
+  else if (m.method === 'session/prompt') {
+    setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', summary: 'completed under timeoutMs=0' } }), 80);
+  }
+});
+`,
+        'utf8',
+      );
+      const adapter = new AcpAdapter();
+      const out = await adapter.run({
+        runId: 'zero-timeout-run',
+        worktreePath: wtDir,
+        acceptanceKind: 'evidence-review',
+        instruction: 'say hi',
+        agentInstructions: '',
+        skills: [],
+        allowedPaths: [],
+        nativeSessionId: null,
+        resumeMode: 'fresh',
+        harnessRevision: {
+          harnessId: 'mock-zero',
+          adapterKind: 'acp',
+          version: 1,
+          enabled: true,
+          name: 'Mock Zero',
+          binOrUrl: process.execPath,
+          args: [fastScript],
+          envRefs: [],
+          policy: { allowDirectDiskWrite: true, timeoutMs: 0, idleTimeoutMs: 2000 },
+          createdAt: Date.now(),
+        },
+        capabilities: {
+          harnessId: 'mock-zero',
+          versionId: '1.0.0',
+          env: 'win32',
+          measured: true,
+          fsDelegate: false,
+          directDiskWriteBypass: true,
+          terminalDelegate: false,
+          sessionLoad: false,
+          sessionResume: false,
+          measuredAt: Date.now(),
+          evidenceRef: 'test',
+        },
+        permissions: { assertWriteFence: () => {}, requestToolApproval: async () => 'deny' },
+        onEvent: () => {},
+        signal: new AbortController().signal,
+      });
+      assert.equal(out.summary, 'completed under timeoutMs=0');
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

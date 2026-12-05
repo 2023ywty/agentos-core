@@ -25,6 +25,7 @@ export const STATIC_JS_MODULES: readonly string[] = [
   '/js/views/workbench.js',
   '/js/views/workbench-modals.js',
   '/js/views/goals.js',
+  '/js/views/goals-modals.js',
   '/js/views/decisions.js',
   '/js/views/harnesses.js',
   '/js/views/agents.js',

@@ -93,10 +93,12 @@ export interface AgentProfile {
   createdAt: number;
 }
 
+export type HarnessPricingTier = 'local' | 'free' | 'paid';
+
 export interface HarnessPolicy {
-  /** Hard total wall-clock ceiling (ms). Defaults to 600_000 (10m) on ACP adapters. */
+  /** Hard total wall-clock ceiling (ms). Use `0` to disable wall-clock kill (idle-only). */
   timeoutMs?: number;
-  /** Maximum silent interval between ACP events before timing out as idle (ms). Defaults to min(90_000, timeoutMs). */
+  /** Maximum silent interval between ACP/terminal/SSE events before timing out as idle (ms). Use `0` to disable. */
   idleTimeoutMs?: number;
   maxOutputBytes?: number;
   sandboxMode?: 'worktree' | 'container' | 'readonly';
@@ -111,6 +113,16 @@ export interface HarnessPolicy {
   allowUnmeasured?: boolean;
   /** Require host-fenced fs_delegate=1 && direct_disk_write_bypass=0 even when Agent.requireApproval is false. */
   requireClientWriteFence?: boolean;
+  /** Visual & Commander planner routing cost tier badge. */
+  pricingTier?: HarnessPricingTier;
+  /** Optional input token price in USD per 1M tokens (0 for local/free). */
+  inputUsdPer1M?: number;
+  /** Optional output token price in USD per 1M tokens (0 for local/free). */
+  outputUsdPer1M?: number;
+  /** Optional max total upstream context characters injected into Goal child nodes. */
+  maxUpstreamChars?: number;
+  /** Enable SSE streaming for OpenAI-compatible `/chat/completions` endpoints. */
+  stream?: boolean;
 }
 
 export interface HarnessRevision {

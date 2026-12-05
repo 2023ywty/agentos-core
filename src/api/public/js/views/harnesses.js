@@ -2,7 +2,7 @@
 
 import { api } from '../api.js';
 import { HARNESS_PRESETS } from '../constants.js';
-import { $, clear, closeModal, el, formatTime, openModal, parseLinesOrComma, toast } from '../dom.js';
+import { $, clear, closeModal, el, formatTime, openModal, parseLinesOrComma, pricingTierBadge, toast } from '../dom.js';
 import { state } from '../state.js';
 import { loadOverview, runLiveHarnessProbe } from '../store.js';
 
@@ -25,6 +25,7 @@ export function renderHarnessesView() {
             el('span', { class: 'badge badge-neutral mono', text: `v${h.version}` }),
           ]),
           el('div', { class: 'row' }, [
+            pricingTierBadge(h),
             el('span', { class: 'badge badge-info mono', text: h.adapterKind }),
             h.enabled
               ? el('span', { class: 'badge badge-ok', text: '启用' })
@@ -33,6 +34,21 @@ export function renderHarnessesView() {
         ]),
         el('div', { class: 'text-sm mono muted', text: `ID: ${h.harnessId}` }),
         el('div', { class: 'text-sm mono', text: `${h.binOrUrl}${h.args.length ? ' ' + h.args.join(' ') : ''}` }),
+        el('div', { class: 'row-inline text-sm' }, [
+          el('span', {
+            class: 'badge badge-neutral mono',
+            text: `墙钟: ${h.policy?.timeoutMs === 0 ? '不限' : h.policy?.timeoutMs ? `${Math.round(h.policy.timeoutMs / 1000)}s` : '默认'}`,
+          }),
+          el('span', {
+            class: 'badge badge-neutral mono',
+            text: `静默: ${h.policy?.idleTimeoutMs === 0 ? '不限' : h.policy?.idleTimeoutMs ? `${Math.round(h.policy.idleTimeoutMs / 1000)}s` : '默认'}`,
+          }),
+          h.policy?.stream ? el('span', { class: 'badge badge-ok mono', text: 'SSE流式' }) : null,
+          h.policy?.maxUpstreamChars ? el('span', { class: 'badge badge-neutral mono', text: `上游≤${h.policy.maxUpstreamChars}字` }) : null,
+          (h.policy?.inputUsdPer1M || h.policy?.outputUsdPer1M)
+            ? el('span', { class: 'badge badge-neutral mono', text: `$${h.policy.inputUsdPer1M ?? 0}/$${h.policy.outputUsdPer1M ?? 0} per 1M` })
+            : null,
+        ]),
         el('div', { class: 'row text-sm' }, [
           el('span', { class: 'muted', text: '环境变量引用:' }),
           ...(h.envRefs.length ? h.envRefs.map((e) => el('code', { text: e })) : [el('span', { class: 'muted', text: '无' })]),
@@ -167,12 +183,83 @@ export function openHarnessModal(existing) {
   const binInput = el('input', { type: 'text', value: existing?.binOrUrl ?? '', required: true, placeholder: '可执行路径或 API URL' });
   const argsInput = el('input', { type: 'text', value: (existing?.args ?? []).join(' '), placeholder: '空格分隔参数，如 acp 或 --acp' });
   const envInput = el('input', { type: 'text', value: (existing?.envRefs ?? []).join(', '), placeholder: '仅填环境变量名，如 DEEPSEEK_API_KEY' });
-  const policyInput = el('textarea', { text: JSON.stringify(existing?.policy ?? { model: 'deepseek-flash', autoApproveInWorktree: true, externalEffectDefault: 'ask' }, null, 2) });
+  const initialPolicy = existing?.policy ?? {
+    model: 'deepseek-flash',
+    timeoutMs: 1_800_000,
+    idleTimeoutMs: 180_000,
+    autoApproveInWorktree: true,
+    externalEffectDefault: 'ask',
+  };
+  const policyInput = el('textarea', { text: JSON.stringify(initialPolicy, null, 2) });
   const enabledCheck = el('input', { type: 'checkbox', checked: existing ? existing.enabled : true });
+
+  // Structured quick-config fields synced into Policy JSON (no need to hand-edit JSON for timeouts/pricing!)
+  const tierSel = el('select', {}, [
+    el('option', { value: '', text: '未指定' }),
+    el('option', { value: 'local', text: 'local（本地 · 零费用）' }),
+    el('option', { value: 'free', text: 'free（免费云端）' }),
+    el('option', { value: 'paid', text: 'paid（付费 API）' }),
+  ]);
+  const idleSecInput = el('input', { type: 'number', min: '0', placeholder: '默认 180 (0=不限)' });
+  const wallSecInput = el('input', { type: 'number', min: '0', placeholder: '默认 1800 (0=不限)' });
+  const inPriceInput = el('input', { type: 'number', min: '0', step: '0.001', placeholder: '0' });
+  const outPriceInput = el('input', { type: 'number', min: '0', step: '0.001', placeholder: '0' });
+  const maxUpInput = el('input', { type: 'number', min: '0', step: '500', placeholder: '本地 8000 / 云端 48000' });
+  const streamCheck = el('input', { type: 'checkbox' });
+
+  const loadQuickFromPolicy = (p) => {
+    tierSel.value = p?.pricingTier ?? '';
+    idleSecInput.value = p?.idleTimeoutMs === 0 ? '0' : (typeof p?.idleTimeoutMs === 'number' ? String(Math.round(p.idleTimeoutMs / 1000)) : '');
+    wallSecInput.value = p?.timeoutMs === 0 ? '0' : (typeof p?.timeoutMs === 'number' ? String(Math.round(p.timeoutMs / 1000)) : '');
+    inPriceInput.value = typeof p?.inputUsdPer1M === 'number' ? String(p.inputUsdPer1M) : '';
+    outPriceInput.value = typeof p?.outputUsdPer1M === 'number' ? String(p.outputUsdPer1M) : '';
+    maxUpInput.value = typeof p?.maxUpstreamChars === 'number' ? String(p.maxUpstreamChars) : '';
+    streamCheck.checked = p?.stream === true;
+  };
+  loadQuickFromPolicy(initialPolicy);
+
+  const patchPolicyJson = (mutator) => {
+    try {
+      const obj = policyInput.value.trim() ? JSON.parse(policyInput.value) : {};
+      mutator(obj);
+      policyInput.value = JSON.stringify(obj, null, 2);
+    } catch {
+      // If user is mid-edit on raw JSON, don't clobber it
+    }
+  };
+
+  tierSel.addEventListener('change', () => patchPolicyJson((o) => {
+    if (tierSel.value) o.pricingTier = tierSel.value;
+    else delete o.pricingTier;
+  }));
+  idleSecInput.addEventListener('input', () => patchPolicyJson((o) => {
+    if (idleSecInput.value === '') delete o.idleTimeoutMs;
+    else o.idleTimeoutMs = Math.max(0, Math.round(Number(idleSecInput.value) * 1000));
+  }));
+  wallSecInput.addEventListener('input', () => patchPolicyJson((o) => {
+    if (wallSecInput.value === '') delete o.timeoutMs;
+    else o.timeoutMs = Math.max(0, Math.round(Number(wallSecInput.value) * 1000));
+  }));
+  inPriceInput.addEventListener('input', () => patchPolicyJson((o) => {
+    if (inPriceInput.value === '') delete o.inputUsdPer1M;
+    else o.inputUsdPer1M = Math.max(0, Number(inPriceInput.value));
+  }));
+  outPriceInput.addEventListener('input', () => patchPolicyJson((o) => {
+    if (outPriceInput.value === '') delete o.outputUsdPer1M;
+    else o.outputUsdPer1M = Math.max(0, Number(outPriceInput.value));
+  }));
+  maxUpInput.addEventListener('input', () => patchPolicyJson((o) => {
+    if (maxUpInput.value === '' || Number(maxUpInput.value) <= 0) delete o.maxUpstreamChars;
+    else o.maxUpstreamChars = Math.trunc(Number(maxUpInput.value));
+  }));
+  streamCheck.addEventListener('change', () => patchPolicyJson((o) => {
+    if (streamCheck.checked) o.stream = true;
+    else delete o.stream;
+  }));
 
   const presetStrip = !isEdit
     ? el('div', { class: 'preset-strip' }, [
-        el('span', { class: 'text-sm muted', text: '国产预设一键填充:' }),
+        el('span', { class: 'text-sm muted', text: '预设一键填充（优先本地/免费）:' }),
         ...HARNESS_PRESETS.map((p) => el('button', {
           type: 'button',
           class: 'btn btn-secondary btn-sm',
@@ -185,6 +272,7 @@ export function openHarnessModal(existing) {
             argsInput.value = p.args.join(' ');
             envInput.value = p.envRefs.join(', ');
             policyInput.value = JSON.stringify(p.policy, null, 2);
+            loadQuickFromPolicy(p.policy);
           },
         })),
       ])
@@ -254,7 +342,16 @@ export function openHarnessModal(existing) {
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '启动参数 (args)' }), argsInput]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '环境变量名 (envRefs)' }), envInput]),
     ]),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Policy JSON' }), policyInput]),
+    el('div', { class: 'harness-quick-grid' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '计费档位' }), tierSel]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '静默超时 (秒, 0不限)' }), idleSecInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '硬墙钟上限 (秒, 0不限)' }), wallSecInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '输入单价 (USD/1M)' }), inPriceInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '输出单价 (USD/1M)' }), outPriceInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '上游上下文上限 (字)' }), maxUpInput]),
+    ]),
+    el('label', { class: 'checkbox-row' }, [streamCheck, el('span', { text: '启用 SSE 流式读取（推荐用于本地 Ollama / 慢速推理模型）' })]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Policy JSON（高级）' }), policyInput]),
     el('label', { class: 'checkbox-row' }, [enabledCheck, el('span', { text: '启用此 Harness' })]),
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),

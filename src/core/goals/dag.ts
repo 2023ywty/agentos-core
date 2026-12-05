@@ -254,14 +254,15 @@ export function isNodeTerminal(state: GoalNodeState): boolean {
 }
 
 /**
- * Returns `pending`/`ready` node IDs whose upstream dependencies are ALL satisfied (`succeeded | degraded | skipped`),
- * sorted deterministically by `ordinal`.
+ * Returns `pending`/`ready` node IDs whose upstream dependencies are ALL satisfied:
+ * - `succeeded | degraded | skipped` always satisfy a dependency;
+ * - An `optional` upstream node in ANY terminal state also satisfies dependencies so optional failures NEVER starve critical downstream nodes.
  */
 export function computeReadyNodeIds(
-  nodes: readonly Pick<GoalNodeRow, 'id' | 'ordinal' | 'state'>[],
+  nodes: readonly (Pick<GoalNodeRow, 'id' | 'ordinal' | 'state'> & { criticality?: GoalCriticality })[],
   edges: readonly Pick<GoalNodeEdgeRow, 'from_node_id' | 'to_node_id'>[],
 ): string[] {
-  const stateById = new Map<string, GoalNodeState>(nodes.map((n) => [n.id, n.state]));
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const depsById = new Map<string, string[]>();
   for (const n of nodes) depsById.set(n.id, []);
   for (const e of edges) {
@@ -274,8 +275,10 @@ export function computeReadyNodeIds(
       if (n.state !== 'pending' && n.state !== 'ready') return false;
       const deps = depsById.get(n.id) ?? [];
       return deps.every((depId) => {
-        const st = stateById.get(depId);
-        return st !== undefined && SATISFIED_UPSTREAM_STATES.has(st);
+        const up = nodeById.get(depId);
+        if (!up) return false;
+        if (SATISFIED_UPSTREAM_STATES.has(up.state)) return true;
+        return up.criticality === 'optional' && TERMINAL_NODE_STATES.has(up.state);
       });
     })
     .map((n) => n.id);

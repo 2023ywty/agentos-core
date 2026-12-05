@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { CoreError, type DenialReason } from '../domain/errors.js';
 import type {
@@ -60,6 +61,8 @@ export interface RuntimeRunInput {
   runId: string;
   worktreePath: string;
   acceptanceKind: AcceptanceKind;
+  /** Explicit read-only report mode (no file edits / no byte-review approval; allows directory hints & empty scope). */
+  reportOnly?: boolean;
   instruction: string;
   agentInstructions: string;
   skills: { name: string; content: string }[];
@@ -105,8 +108,41 @@ export class RuntimeAdapterRegistry {
   }
 }
 
+export interface RuntimeTimeoutError extends Error {
+  readonly isTimeout: true;
+  readonly timeoutKind: 'idle' | 'wall';
+  partialSummary?: string;
+}
+
+export function createTimeoutError(
+  timeoutKind: 'idle' | 'wall',
+  message: string,
+  partialSummary?: string,
+): RuntimeTimeoutError {
+  const err = new Error(message) as Error & {
+    isTimeout: true;
+    timeoutKind: 'idle' | 'wall';
+    partialSummary?: string;
+  };
+  err.isTimeout = true;
+  err.timeoutKind = timeoutKind;
+  if (partialSummary && partialSummary.trim()) {
+    err.partialSummary = partialSummary;
+  }
+  return err;
+}
+
+export function isRuntimeTimeoutError(err: unknown): err is RuntimeTimeoutError {
+  return Boolean(
+    err
+    && typeof err === 'object'
+    && (err as { isTimeout?: unknown }).isTimeout === true,
+  );
+}
+
 const EXTERNAL_COMMAND_PATTERNS = [
-  /\bgit\s+(push|remote|fetch|pull|clone|submodule)\b/i,
+  /\bgit\s+(push|fetch|pull|clone|submodule)\b/i,
+  /\bgit\s+remote\s+(add|remove|rm|rename|set-url|set-head|set-branches|prune|update)\b/i,
   /\b(npm|pnpm|yarn)\s+(publish|login|adduser|whoami)\b/i,
   /\b(curl|wget|ssh|scp|rsync|nc|ncat|telnet|ftp|sftp)\b/i,
   /\b(Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer)\b/i,
@@ -114,6 +150,8 @@ const EXTERNAL_COMMAND_PATTERNS = [
   /\b(gh|glab)\s+(pr|issue|release|api)\b/i,
   /\b(rm\s+-rf\s+\/|Remove-Item\s+.*-Recurse\s+.*[A-Za-z]:\\)/i,
 ];
+
+const READONLY_FILE_TOOL_RE = /^(read|read_file|view_file|cat|get_file|fs\/read_text_file)$/i;
 
 const EXTERNAL_TOOL_NAMES = new Set([
   'web_search',
@@ -156,6 +194,10 @@ export function classifyEffectClass(
       (args as { cwd?: unknown }).cwd;
     if (typeof candidatePath === 'string' && isAbsolute(candidatePath)) {
       if (!isPathWithin(worktreePath, candidatePath)) {
+        // Allow pure read-only reads of harness scratch files inside os.tmpdir() (e.g. %TEMP%\dsh-...)
+        if (READONLY_FILE_TOOL_RE.test(lowerName) && isPathWithin(tmpdir(), candidatePath)) {
+          return 'in-worktree';
+        }
         return 'external-effect';
       }
     }

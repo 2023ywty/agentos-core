@@ -244,6 +244,109 @@ export class ControlPlane {
     return result;
   }
 
+  /**
+   * Appends a fresh baseline `task_runs` attempt under an existing persistent `task_id`
+   * (1 Goal Node = 1 persistent Task; avoids spawning duplicate zombie Tasks on retries).
+   */
+  async appendRunToTask(
+    taskId: string,
+    options: {
+      harnessId: string;
+      instruction: string;
+      agentId?: string;
+      agentVersion?: number;
+      parentRunId?: string | null;
+      acceptanceKind?: AcceptanceKind;
+      paths?: string[];
+      baseSha?: string;
+    },
+  ): Promise<{ taskId: string; runId: string; sessionId: string; attemptNo: number }> {
+    const task = this.getTask(taskId);
+    const project = this.projects.get(task.project_id);
+    const runBase = options.baseSha ?? (await this.ledger.headSha(project.workspace_root));
+    const harness = this.harnesses.current(options.harnessId);
+    if (!harness.enabled) {
+      throw new CoreError(409, `Harness disabled: ${options.harnessId}`, 'harness_scope');
+    }
+    this.adapters.get(harness.adapterKind);
+    const agent = options.agentId
+      ? options.agentVersion !== undefined
+        ? this.agents.select(options.agentId, options.agentVersion, project.id)
+        : this.agents.current(options.agentId)
+      : undefined;
+    if (agent) {
+      if (agent.projectId !== project.id) throw new CoreError(422, 'Agent belongs to another project', 'agent_scope');
+      if (!agent.enabled) throw new CoreError(409, 'Agent is disabled', 'agent_scope');
+    }
+
+    const nextAcceptance = options.acceptanceKind ?? task.acceptance_kind;
+    if (options.paths !== undefined) {
+      validateScopedPaths(options.paths, nextAcceptance === 'evidence-review');
+    }
+
+    const created = this.storage.transaction(() => {
+      const ts = this.now();
+      const sessionId = randomUUID();
+      const worktreePath = this.worktreePathForSession(sessionId);
+      this.storage.db.prepare(`
+        INSERT INTO sessions (id, project_id, harness_id, agent_id, agent_version, worktree_path, native_session_id, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, NULL, 'open', ?)
+      `).run(sessionId, project.id, harness.harnessId, agent?.id ?? null, agent?.version ?? null, worktreePath, ts);
+
+      const attemptRow = this.storage.db
+        .prepare('SELECT COALESCE(MAX(attempt_no), 0) AS m FROM task_runs WHERE task_id = ?')
+        .get(task.id) as { m: number };
+      const attemptNo = Number(attemptRow.m) + 1;
+      const runId = randomUUID();
+
+      this.storage.db.prepare(`
+        INSERT INTO task_runs (
+          id, project_id, task_id, session_id, attempt_no, run_base,
+          parent_run_id, fork_from_tree, experiment_group_id,
+          harness_id, harness_version, harness_bin_version,
+          state, instruction, stop_requested, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'pending-probe', 'queued', ?, 0, ?)
+      `).run(
+        runId,
+        project.id,
+        task.id,
+        sessionId,
+        attemptNo,
+        runBase,
+        options.parentRunId ?? null,
+        harness.harnessId,
+        harness.version,
+        options.instruction.trim(),
+        ts,
+      );
+
+      if (options.paths !== undefined) {
+        const scoped = validateScopedPaths(options.paths, nextAcceptance === 'evidence-review');
+        this.storage.db.prepare(`
+          INSERT INTO task_scope (task_id, paths_json) VALUES (?, ?)
+          ON CONFLICT(task_id) DO UPDATE SET paths_json = excluded.paths_json
+        `).run(task.id, JSON.stringify(scoped));
+      }
+
+      this.storage.db.prepare(
+        "UPDATE tasks SET state = 'queued', acceptance_kind = ?, approval_base = ?, version = version + 1 WHERE id = ?",
+      ).run(nextAcceptance, nextAcceptance === 'byte-review' ? runBase : task.approval_base, task.id);
+
+      this.events.emit({
+        type: 'run.queued',
+        projectId: project.id,
+        taskId: task.id,
+        runId,
+        payload: { harnessId: harness.harnessId, harnessVersion: harness.version, attemptNo },
+      });
+
+      return { taskId: task.id, runId, sessionId, attemptNo };
+    });
+
+    this.kick();
+    return created;
+  }
+
   private enqueueTaskSync(input: SubmitTaskInput, idempotencyKey: string, projectId: string): { taskId: string; runId: string; sessionId: string } {
     const project = this.projects.get(projectId);
     // For synchronous scheduler firings, use the latest recorded task approval_base or throw if uninitialized.
@@ -580,6 +683,7 @@ export class ControlPlane {
     });
 
     this.kick();
+    this.goals.onTaskRunQueued(taskId, created.runIds[0]!, { kind: 'experiment', groupId: created.groupId });
     return created;
   }
 
@@ -693,23 +797,35 @@ export class ControlPlane {
     });
 
     this.kick();
+    this.goals.onTaskRunQueued(sourceRun.task_id, created.runId, { kind: 'fork' });
     return created;
   }
 
   /**
-   * Two-tier recovery for an interrupted run:
+   * Two-tier recovery for an interrupted (or optionally failed-with-progress) run:
    * - L1: If harness_capabilities.session_load === 1 (for current env) and native_session_id exists, resume in-place.
    * - L2: Otherwise replay latest checkpoint tree into a fresh worktree + deterministic summary.
    */
-  async resumeInterruptedRun(runId: string, extraInstruction?: string): Promise<{ level: 'L1' | 'L2'; newRunId: string }> {
+  async resumeInterruptedRun(
+    runId: string,
+    extraInstruction?: string,
+    options: { allowFailedWithProgress?: boolean } = {},
+  ): Promise<{ level: 'L1' | 'L2'; newRunId: string }> {
     const run = this.getRun(runId);
-    if (run.state !== 'interrupted') {
-      throw new CoreError(409, `Run ${runId} is in state ${run.state}, not interrupted`);
-    }
     const session = this.storage.db.prepare('SELECT * FROM sessions WHERE id = ?').get(run.session_id) as unknown as SessionRow;
     const caps = this.harnesses.lookupCapabilities(run.harness_id, run.harness_bin_version, currentEnvPlatform());
+    const hasL1 = Boolean(caps.sessionLoad && session.native_session_id && existsSync(session.worktree_path));
+    const hasCkpt = Boolean(
+      this.storage.db
+        .prepare("SELECT 1 FROM task_run_events WHERE run_id = ? AND kind = 'checkpoint' AND tree_sha IS NOT NULL LIMIT 1")
+        .get(runId),
+    );
+    const allowedFailed = options.allowFailedWithProgress === true && run.state === 'failed' && (hasL1 || hasCkpt);
+    if (run.state !== 'interrupted' && !allowedFailed) {
+      throw new CoreError(409, `Run ${runId} is in state ${run.state}, not resumable (no interrupted state or checkpoint/session)`);
+    }
 
-    if (caps.sessionLoad && session.native_session_id && existsSync(session.worktree_path)) {
+    if (hasL1) {
       // L1: in-place native session/load continuation (falls back to L2 if worktree was manually GC'd)
       const newRunId = this.storage.transaction(() => {
         const ts = this.now();
@@ -744,7 +860,12 @@ export class ControlPlane {
         return id;
       });
       this.kick();
+      this.goals.onTaskRunQueued(run.task_id, newRunId, { kind: 'resume' });
       return { level: 'L1', newRunId };
+    }
+
+    if (!hasCkpt) {
+      throw new CoreError(409, `Run ${runId} has no L1 session and no captured checkpoint for L2 resume; use clean retry instead`);
     }
 
     // L2: replay latest checkpoint tree + deterministic summary
@@ -818,9 +939,13 @@ export class ControlPlane {
     runId: string,
     decidedBy: string,
     feedbackTag?: string,
-    options?: { suppressNotify?: boolean },
+    options?: { suppressNotify?: boolean; skipGoalSync?: boolean },
   ) {
-    return this.delivery.acceptDelivery(taskId, runId, decidedBy, feedbackTag, options);
+    const res = this.delivery.acceptDelivery(taskId, runId, decidedBy, feedbackTag, options);
+    if (!options?.skipGoalSync) {
+      this.goals.onTaskAccepted(taskId, runId);
+    }
+    return res;
   }
 
   getProjectTruthProfile(projectId: string) {
