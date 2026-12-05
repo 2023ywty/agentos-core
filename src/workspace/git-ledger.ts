@@ -148,6 +148,8 @@ export class GitLedger {
     const treeSha = (await runGit(worktreePath, ['write-tree'])).stdout.trim();
     const ckptCommitSha = (
       await runGit(worktreePath, [
+        '-c', 'user.name=AgentOS Core',
+        '-c', 'user.email=agentos@local',
         'commit-tree',
         treeSha,
         '-p',

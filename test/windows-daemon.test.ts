@@ -112,11 +112,14 @@ describe('Windows Resident Daemon, Rotating File Logger, Autostart & Tray Script
       const restarted = await daemon.restart({ port: 0, noFeishu: true });
       assert.equal(restarted.stop.method, 'graceful-http');
       assert.equal(restarted.stop.pid, pid1);
-      assert.equal(isPidAlive(pid1), false);
       assert.equal(restarted.start.alreadyRunning, false);
       assert.equal(restarted.start.status.running, true);
       const pid2 = restarted.start.status.state!.pid;
       const instance2 = restarted.start.status.state!.instanceId;
+      // Windows can immediately recycle pid1 for pid2; verify pid1 exited when PIDs differ, and always verify instanceId changed
+      if (pid2 !== pid1) {
+        assert.equal(isPidAlive(pid1), false);
+      }
       assert.notEqual(instance2, instance1);
       assert.equal(isPidAlive(pid2), true);
 

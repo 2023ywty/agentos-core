@@ -77,6 +77,24 @@ describe('GitLedger worktree, parented ckpt, tree diff, ignored detection & L2 r
       assert.deepEqual(removed, []);
       const removedUnprotected = await ledger.pruneCheckpoints(repo, 'run-a', 1);
       assert.deepEqual(removedUnprotected, [snap1.refName]);
+
+      // Regression: real repos with NO local user.name/user.email (since safe-git isolates GIT_CONFIG_GLOBAL=NUL)
+      // must still succeed in BOTH captureSnapshot and applyTreeToBranch!
+      await runGit(repo, ['config', '--unset', 'user.name']);
+      await runGit(repo, ['config', '--unset', 'user.email']);
+      writeFileSync(join(wt, 'app.ts'), 'export const v = 4;\n', 'utf8');
+      const snap3 = await ledger.captureSnapshot(repo, wt, 'run-no-local-id', 1, snap2.ckptCommitSha, {
+        baselineIgnored,
+      });
+      assert.ok(snap3.ckptCommitSha.length >= 40);
+      const branchRes = await ledger.applyTreeToBranch(
+        repo,
+        base,
+        snap3.treeSha,
+        'agentos/no-local-git-identity',
+        'Apply without local git user config',
+      );
+      assert.equal(branchRes.branchName, 'agentos/no-local-git-identity');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
