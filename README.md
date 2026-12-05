@@ -1,34 +1,51 @@
 # agentos-core
 
-Local-first Control Plane for editing, governing, and evaluating Agents and Harnesses (v0.1).
+面向 **Agent 与 Harness 的编辑、治理、调度与评估** 的本地优先（Local-First）控制平面（v0.1）。
 
-> **完整文档导航**：请先看 [**docs/README.md**](docs/README.md)
-> - **使用说明**（零基础安装、国产工具链、Windows 常驻/托盘、Web Workbench、Eval Bench、飞书长连接与 FAQ）：[**docs/USER_GUIDE.md**](docs/USER_GUIDE.md)
-> - **架构与数据契约（定稿 RFC）**：[**docs/design/07-architecture-contract-final.md**](docs/design/07-architecture-contract-final.md)（含两轮架构碰撞全记录：[**docs/design/**](docs/design/README.md)）
-> - **实测剧本与问题修复追踪**：[**docs/field-tests/**](docs/field-tests/README.md)
+> **文档导航**：[**docs/README.md**](docs/README.md)
+> - **完整中文使用说明**（零基础安装、国产工具链、Windows 常驻/托盘、Web Workbench、Eval Bench、飞书长连接与 FAQ）：[**docs/USER_GUIDE.md**](docs/USER_GUIDE.md)
+> - **架构与数据契约定稿（RFC v2.0）**：[**docs/design/07-architecture-contract-final.md**](docs/design/07-architecture-contract-final.md)（含两轮架构碰撞全记录：[**docs/design/**](docs/design/README.md)）
+> - **真实环境实测剧本与问题修复追踪**：[**docs/field-tests/**](docs/field-tests/README.md)
 
-## Quick Start
+---
+
+## 核心特性
+
+- **多 Harness 统一接入与能力闸门（Fail-Closed）**：通过协议无关的 `RuntimeAdapter` 同时编排 ACP stdio CLI（如 DeepSeek `dsh`、腾讯 `CodeBuddy`）与只读 HTTP 提案模型（`ProposalAdapter`）。每个 `(harness_id, version_id, env)` 的真实写围栏能力经在线隔离探针实测落入 `harness_capabilities` 表，未实测或绕过客户端围栏的执行器会在启动前被硬拦截。
+- **双模式交付与不可变 Git 账本**：
+  - 高敏/文档任务走 **`byte-review`**（逐字节提案审批后落盘，零变更不造空审批）；
+  - 常规编码任务走 **`evidence-review`**（在独立 `git worktree` 中隔离执行，事后核对着色 Diff、测试实证与 `.gitignore` 越界提示）。
+  - 所有检查点与快照以不可变 `tree_sha` 与带父侧引用（`refs/agentos/ckpt/`）存入源仓对象库，**绝不污染主分支工作区**，验收后可导出 `.patch` 或原子推送到新隔离分支（`apply-branch`）。
+- **平行对比（Fork-Run）、时间旅行与回归评估集（Eval Bench）**：在同一冻结 `base_sha` 上并发运行多个 Harness / Agent 版本对比 Diff、耗时、写围栏状态与同口径 Token（跨 `provider-usage` / `context-delta` 自动屏蔽为 `—`）；可从任意 Checkpoint 分叉探索；支持宿主自动执行构建/测试脚本给多模型打分。
+- **Windows 原生常驻体验**：内置无窗口后台服务、系统托盘图标、免管理员登录自启、三态 CLI 自动代理（零 SQLite 锁冲突）与可配置保留窗口的 Worktree 自动 GC。
+- **免公网域名飞书远程审批**：内置零依赖飞书 `pbbp2` WebSocket 长连接，在局域网/本机即可接收交互卡片通知并直接从手机批准、拒绝或验收交付。
+
+---
+
+## 快速开始（Windows PowerShell）
+
+环境要求：**Node.js `>= 22.16`**（内置 `node:sqlite`，无需 Python 或 C++ 构建工具）与 **Git**。
 
 ```powershell
-# 1. Install dependencies, typecheck & run all 14 automated test suites
+# 1. 安装依赖、类型检查并运行全部 14 套自动化测试（35 项用例）
 & npm.cmd ci
 & npm.cmd run typecheck
 & npm.cmd test
 
-# 2. Configure environment variables (optional DeepSeek API / Feishu LongConn)
+# 2. 配置环境变量（按需填写 DeepSeek API Key / 飞书应用凭证）
 Copy-Item .env.example .env
 
-# 3. Optional: install domestic ACP CLIs locally into .tools/ (gitignored)
+# 3. （可选）将国产 ACP CLI 安装到项目本地 .tools/ 目录（已 gitignore）
 New-Item -ItemType Directory -Path .tools -Force | Out-Null
 & npm.cmd --prefix .tools install @deepseek-ai/dsh @tencent-ai/codebuddy-code
 
-# 4. Start as a windowless Windows resident daemon + system tray + auto-open Workbench
+# 4. 启动 Windows 无窗口常驻后台 + 系统托盘 + 自动打开 Web Workbench
 & npm.cmd run daemon:start -- --allow D:\Projects --tray --open
 
-# Or run in foreground on 127.0.0.1:8765
+# 或者在前台直接运行（默认监听 127.0.0.1:8765）
 & npm.cmd start -- --allow D:\Projects
 
-# 5. Manage daemon & seamlessly run business CLI commands (auto-proxies to running daemon, zero SQLite lock conflict)
+# 5. 常驻运维与日常 CLI（常驻运行中会自动代理到 Daemon，不触发 SQLite 锁冲突）
 & npm.cmd run daemon:status
 & npm.cmd run daemon:logs -- --lines 100 --follow
 & npm.cmd run daemon:autostart -- enable --allow D:\Projects
@@ -38,10 +55,10 @@ New-Item -ItemType Directory -Path .tools -Force | Out-Null
 & npm.cmd run agentos -- project add D:\Projects\my-app --name "My App"
 & npm.cmd run agentos -- status
 & npm.cmd run agentos -- worktree status
-& npm.cmd run agentos -- worktree config --retention-hours 24 --auto on
+& npm.cmd run agentos -- worktree config --retention-hours 24 --warn-disk-mb 512 --auto on
 & npm.cmd run agentos -- worktree gc --dry-run
 
-# 6. Platform & live protocol probes (requires .env)
+# 6. 平台与实时协议探针（需先配置 .env）
 & npm.cmd run probe:win32
 & npm.cmd run probe:acp -- --harness dsh-acp --cmd .tools\node_modules\.bin\dsh.cmd --args acp --env-refs DEEPSEEK_API_KEY --model deepseek-flash
 & npm.cmd run probe:proposal
@@ -50,52 +67,62 @@ New-Item -ItemType Directory -Path .tools -Force | Out-Null
 & npm.cmd run probe:feishu
 ```
 
-## Windows Resident Mode (`src/runtime/daemon.ts`, `src/runtime/log-rotator.ts`, `scripts/agentos-tray.ps1`)
+---
 
-Zero-dependency background service wrapper tailored for local Windows 24/7 operation (Feishu LongConn + Cron schedules):
+## Windows 常驻模式与运维（`src/runtime/daemon.ts`, `src/runtime/log-rotator.ts`, `scripts/agentos-tray.ps1`）
 
-- **Windowless Background Lifecycle**: `daemon start|stop|restart|status|url|open|logs` runs `serve --daemon-worker` detached (`windowsHide: true`, `stdio: 'ignore'`) without locking out CLI control commands.
-- **Graceful Shutdown & PID-Reuse Guard**: `GET /api/v1/health` exposes a per-boot `instanceId` (no OS PID or paths leaked); `daemon stop` invokes authenticated `POST /api/v1/system/shutdown` so Feishu WS, active runs, and SQLite WAL close cleanly before falling back to `taskkill /T /F` only on verified instances (refusing to kill unverified recycled PIDs unless `--force`).
-- **In-Process Rotating Logs & Secret Redaction**: Writes timestamped logs to `<dataDir>/logs/agentos.log` (5 MiB × 5 archives, closed in-process before rename to avoid Win32 `EBUSY` handle locks) and automatically redacts `#access=`, `Bearer`, `sk-`, and secret JSON fields; the access token lives solely in `<dataDir>/daemon.token` (`0600`), never in `daemon-state.json` or logs.
-- **No-Admin Logon Autostart & System Tray**: `daemon autostart enable|disable|status` manages a windowless `AgentOS-Core.vbs` launcher in the user's Windows Startup folder (persisting non-secret options in `daemon-config.json`); `daemon tray` launches a zero-dependency PowerShell `.NET NotifyIcon` tray icon with live health badge, double-click Workbench open, log viewer, and restart/stop actions.
-- **Seamless CLI Auto-Proxy (`src/cli/daemon-client.ts`, `src/cli/daemon-proxy.ts`)**: All business CLI commands (`status`, `init-presets`, `feishu`, `project`, `harness`, `agent`, `task`, `approval`, `run`, `eval`, `worktree`) automatically verify the running daemon's loopback origin + PID + `/api/v1/health` `instanceId` before forwarding with `daemon.token` — eliminating SQLite exclusive-lock contention while staying fail-closed against port reuse or non-loopback spoofing (`--local` / `--require-daemon` overrides supported).
-- **Worktree Auto-GC & Disk Watermark (`src/core/worktree-gc.ts`)**: Periodically reclaims terminal session worktrees (including completed/cancelled Eval Bench replays) past the configurable retention window (default `24h`, tunable via `worktree config`, REST `POST /api/v1/system/worktrees/config`, or Workbench Audit view) while strictly protecting active/locked runs, `review_required` deliverables, and L1-resumable `interrupted` sessions (degrading cleanly to L2 checkpoint replay if manually GC'd); all historical diffs, patches, and checkpoints remain intact in Git objects.
+专为本地 24/7 运行（飞书长连接 + 定时任务调度）打造的零外部依赖常驻层：
 
-## Web Workbench UI (`src/api/public/`, `src/api/static-assets.ts`)
+- **无窗口后台生命周期**：`daemon start|stop|restart|status|url|open|logs` 以独立进程启动 `serve --daemon-worker`（`windowsHide: true`、`stdio: 'ignore'`），支持 `restart --force`，使用 `--port 0` 随机端口启动时自动将实际监听端口回写 `daemon-config.json`。
+- **优雅停机与防 PID 复用护栏**：`GET /api/v1/health` 暴露每轮启动唯一的 `instanceId`（不泄露 OS PID 或本机路径）；`daemon stop` 优先通过鉴权接口 `POST /api/v1/system/shutdown` 优雅关闭飞书 WS、在途任务与 SQLite WAL，仅在核验实例身份后才回退 `taskkill /T /F`（默认拒绝强杀未核验的复用 PID，除非显式传入 `--force`）。
+- **进程内滚动日志与密钥脱敏**：时间戳日志写入 `<dataDir>/logs/agentos.log`（`5 MiB × 5` 归档，切档前在进程内关闭句柄以避免 Win32 `EBUSY` 锁错误），自动脱敏 `#access=`、`Bearer`、`sk-` 及敏感 JSON 字段；访问令牌仅以 `0600` 权限保存在 `<dataDir>/daemon.token`，绝不落入 `daemon-state.json` 或日志。
+- **免管理员开机自启与系统托盘**：`daemon autostart enable|disable|status` 在当前用户 Windows 启动目录维护无弹窗 `AgentOS-Core.vbs`（非敏感参数持久化在 `daemon-config.json`）；`daemon tray` 启动零依赖 PowerShell `.NET NotifyIcon` 托盘图标，支持健康状态徽标、双击打开工作台、查看日志以及一键重启/停机。
+- **三态 CLI 自动代理（`src/cli/daemon-client.ts`, `src/cli/daemon-proxy.ts`）**：所有业务 CLI（`status`、`init-presets`、`feishu`、`project`、`harness`、`agent`、`task`、`approval`、`run`、`eval`、`worktree`）自动核验常驻进程的回环 origin + PID + `/api/v1/health` `instanceId`：就绪时携 `daemon.token` 透明代理，进程存活但尚未就绪时明确报错提示稍候或使用 `--local`，无常驻进程时自动回落本地直连；`--local` 撞锁时会直接给出持锁 Daemon 的 PID 与 origin 提示。
+- **Worktree 自动 GC 与磁盘水位（`src/core/worktree-gc.ts`）**：按可配置保留时长（默认 `24h`）与磁盘告警阈值（默认 `512 MiB`）定期清理已终态会话（含已完成/已取消的 Eval Bench 回放）的 worktree 目录，同时严格保护活跃/持锁任务、`review_required` 待验收交付物及可 L1 原地续跑的 `interrupted` 会话（手动强制清理后可平滑降级至 L2 检查点续跑）；清理 worktree 后所有历史 Diff、Patch 与 Checkpoint 仍在 Git 对象库中完好保留。
 
-Zero-build, strict-CSP (`default-src 'self'; script-src 'self'; style-src 'self'`) local workbench split into 17 strictly acyclic native browser/Node ES modules (`app.js` + `js/**` using relative `.js` imports only) served via an explicit fail-closed static allowlist (`src/api/static-assets.ts`, returning `404` on unlisted/traversal paths), with `HttpOnly; SameSite=Strict` cookie login (`POST /api/v1/login`) and live WebSocket cursor sync (`/api/v1/ws`):
+---
 
-- **工作台 (Workbench)**: Create tasks (with auto-inferred `byte-review` / `evidence-review` and task-level Harness routing override), review colored unified diffs (`run_base..tree_sha`), verify `client-executed` vs `agent-claimed` trust evidence, see honest `worktree-only-unverified` bypass warnings when a harness skips client `fs/*` fencing, spot `.gitignore` `ignoredTouched` warnings, inspect C4 write-side timelines, fork from any Checkpoint, compare multi-Harness Fork-Run experiments (suppressing cross-source `provider-usage` vs `context-delta` token comparisons as `—`), download `.patch`, and atomically apply accepted snapshots to a new Git branch (`apply-branch`).
-- **决策中心 (Decision Center)**: Review pending `proposal_write` and `tool_call` approvals showing both `kind` and `acceptance_kind`, highlighted `external-effect` warnings, live expiry countdowns, optional `feedback_tag`, and exact `subject_digest` verification.
-- **Harness Studio**: One-click initialize local domestic presets (`dsh-v41-flash`, `codebuddy-hy4-flash`, `deepseek-proposal-flash`, referencing env var names only), trigger live isolated online capability probes per Harness (`POST /api/v1/harnesses/:id/probe`), and inspect the `harness_capabilities` matrix including `direct_disk_write_bypass` and explicit `unmeasured (fail-closed)` badges.
-- **Agent Studio**: Create and version project-scoped Agents, preview and bind Git-committed Skills (`.agents/skills/<name>/SKILL.md` pinned by `blobSha`).
-- **评估基准 (Eval Bench)**: Create project-scoped regression suites (or import historical tasks with automatic substantive check inference from `feedback_tag` + diff + `scopePaths`, inferring `paths_within_scope` for `scope-drift` and failing closed with `422` rather than falling back to empty checks), replay cases across multiple Harness / Agent revisions on a single frozen `base_sha` with up-front Capability Gate & binary probe pre-flight (`422` `capability_unmeasured` / `capability_unmeasurable` before creating rows), cancel parked `running` batches atomically (`POST /api/v1/evals/batches/:id/cancel` / CLI `eval cancel <batchId>` + boot reconciliation), grade via heartbeat-renewed CAS host-executed checks (`file_changed`, `diff_contains`, `file_contains`, `no_ignored_touched`, `paths_within_scope`, and detached-worktree `command` with mutually exclusive `linkDirs` NTFS junctions OR `prepare` up to 10m; **note: detached worktree isolates working directory only — NOT network/`$HOME`/host OS — and persisted commands assume a single-owner local trust boundary; add an explicit command allowlist before multi-user collaboration**), and compare pass rate, avg/P50 latency, same-source Token totals (`—` across mismatched sources), risk counts, and `feedback_tag` distributions.
-- **项目与定时 / 审计与状态**: Register authorized Git repos (optimistic-lock rename), manage Cron/Interval/Once schedules (`pause`/`resume`/`run`), inspect runtime slots, disk/Worktree watermarks (with retention policy configuration, dry-run preview, and one-click GC), `security_audit` denial logs, and manage the Feishu channel target binding and Outbox dispatch.
+## Web Workbench 工作台（`src/api/public/`, `src/api/static-assets.ts`）
 
-## Feishu Approval & Notification Channel (`src/channels/feishu/`)
+零前端打包构建、严格 CSP（`default-src 'self'; script-src 'self'; style-src 'self'`）的本地可视化控制台，拆分为 17 个严格无环的原生 ES 模块（`app.js` + `js/**`），通过显式 fail-closed 静态白名单（`src/api/static-assets.ts`，含磁盘双向差集测试）提供服务，采用 `HttpOnly; SameSite=Strict` Cookie 会话与实时 WebSocket 游标同步（`/api/v1/ws`）：
 
-Zero-dependency Feishu Open API client + native `pbbp2` (proto2) WebSocket Long Connection (works behind NAT on local Windows without any public HTTPS webhook):
+- **工作台（Workbench）**：创建任务（自动推断 `byte-review` / `evidence-review`、带 Capability Gate 能力提示与任务级 Harness 路由覆盖）、查看着色统一 Diff（`run_base..tree_sha`）、核对 `client-executed` vs `agent-claimed` 证据可信度与 `worktree-only-unverified` 绕过提示、查看 `.gitignore` 越界告警（`ignoredTouched`）、浏览 C4 写入侧检查点时间轴、从任意 Checkpoint 分叉、发起多 Harness Fork-Run 对比（跨口径 Token 自动显示 `—`）、导出 `.patch` 及一键原子推送隔离分支（`apply-branch`，自动拒绝零变更空提交）。
+- **决策中心（Decision Center）**：统一审理待决 `proposal_write` 与 `tool_call` 审批，展示 `kind` 与 `acceptance_kind`、高亮 `external-effect` 外溢风险、实时倒计时、可选拒绝归因标签（`feedback_tag`）及精确 `subject_digest` 防篡改校验。
+- **Harness Studio**：一键初始化本地国产预设（`dsh-v41-flash`、`codebuddy-hy4-flash`、`deepseek-proposal-flash`，仅存环境变量名不落盘密钥）、在线触发隔离探针实测（`POST /api/v1/harnesses/:id/probe`）、启用/停用软删（`DELETE /api/v1/harnesses/:id`），并直观展示 `harness_capabilities` 矩阵与未实测 fail-closed 状态。
+- **Agent Studio**：创建并版本化管理项目级 Agent 角色，扫描预览并按 `blobSha` 锁定已提交至 Git `HEAD` 的 Skills（`.agents/skills/<name>/SKILL.md`）。
+- **评估基准（Eval Bench）**：创建项目级回归评估集（支持 CLI `--file -` stdin 导入，或从历史任务导入并按 `feedback_tag` + Diff + `scopePaths` 自动推断实质判据，拒绝空判据返回 `422`）；在统一冻结 `base_sha` 上并发回放多组 Harness / Agent 版本，启动前执行 Capability Gate 与二进制预检；支持原子取消卡在审批中的批次（`eval cancel <batchId>`）；宿主侧以带心跳续租的 CAS 租约执行校验（`file_changed`、`diff_contains`、`file_contains`、`no_ignored_touched`、`paths_within_scope` 以及互斥支持 `linkDirs` NTFS Junction 或 `prepare` 的独立 worktree `command` 检查；**安全提示：独立 worktree 仅隔离工作目录，不隔离网络/`$HOME`/宿主机 OS，持久化命令假定为单人本地信任边界，多人协作前需先加显式命令白名单**）；评估矩阵直接展示通过率、耗时、同口径 Token、`tokenSource`、`writeEnforcement` 与 `feedback_tag` 分布。
+- **项目与定时 / 审计与状态**：注册白名单内 Git 仓库（乐观锁重命名）、管理 Cron/Interval/Once 定时任务（含 `acceptanceKind`/`paths` 配置与 `pause`/`resume`/`run`）、观测并发槽位、磁盘/Worktree 水位与保留策略、查阅 `security_audit` 安全拒绝审计日志，以及配置飞书通知目标与 Outbox 投递状态。
 
-- Automatically starts when `FEISHU_APP_ID` and `FEISHU_APP_SECRET` are present in `.env` (disable via `--no-feishu`).
-- Consumes SQLite `outbox` with Feishu `uuid = event.event_id` deduplication to deliver interactive Card JSON 2.0 notifications for `approval.requested`, `task.review_required`, `run.failed`, `run.interrupted`, `task.completed`, and `experiment.decided`.
-- Enforces fail-closed remote operator authorization (`FEISHU_ALLOWED_OPEN_IDS` or bound `ownerOpenId`) before executing `card.action.trigger` approvals/delivery acceptance or `/approve` `/reject` bot commands, logging unauthorized attempts to `security_audit`.
-- Supports bot commands (`/bind`, `/status`, `/todos`, `/approve <id-prefix>`, `/reject <id-prefix>`) as well as an optional signed HTTP webhook (`POST /api/v1/channels/feishu/callback` requiring `FEISHU_ENCRYPT_KEY` or `FEISHU_VERIFICATION_TOKEN`).
+---
 
-## Measured Windows (`env='win32'`) Adapter Capability Matrix
+## 飞书远程审批与通知渠道（`src/channels/feishu/`）
 
-| Harness | Version | Protocol | `fs_delegate` | `direct_disk_bypass` | `terminal_delegate` | `permission_req` | `session_load` | `session_resume` | Status |
+零依赖飞书 Open API 客户端 + 原生 `pbbp2`（proto2）WebSocket 长连接，无需任何公网域名或内网穿透即可在本地 Windows 运行：
+
+- `.env` 中配置 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET` 后自动启动（可通过 `--no-feishu` 关闭）。
+- 消费 SQLite `outbox` 并以 `uuid = event.event_id` 幂等去重，自动投递交互式 Card JSON 2.0 通知，覆盖 `approval.requested`、`task.review_required`、`run.failed`、`run.interrupted`、`task.completed` 与 `experiment.decided`。
+- 执行卡片审批/验收交付（`card.action.trigger`）与 `/approve`、`/reject` 机器人指令前强制执行 fail-closed 操作人鉴权（校验 `FEISHU_ALLOWED_OPEN_IDS` 或已绑定 `ownerOpenId`），未授权尝试记入 `security_audit`，成功/幂等跳过/校验失败全路径输出结构化日志。
+- 支持私聊指令 `/bind`、`/status`、`/todos`、`/approve <id前缀>`、`/reject <id前缀>`，同时保留可选的签名 HTTP Webhook 入口（`POST /api/v1/channels/feishu/callback`）。
+
+---
+
+## Windows（`env='win32'`）实测适配器能力矩阵
+
+| Harness | 版本 | 协议 | `fs_delegate` | `direct_disk_bypass` | `terminal_delegate` | `permission_req` | `session_load` | `session_resume` | 实测状态 |
 | --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
-| `dsh-acp` (`@deepseek-ai/dsh`) | `0.2.2-rc.5` | ACP stdio | `0` | **Yes** | `0` | **Yes** | `0` | `1` (declared) | Live E2E & Fork-Run verified (`5.6s`) |
-| `codebuddy-acp` (`@tencent-ai/codebuddy-code`) | `2.189.0` | ACP stdio | **`1`** | **No** | `0` | **Yes** | **`1` (verified)** | `0` | Live E2E & Fork-Run verified (`hy4flash-free` / `deepseek-v4.1-flash`) |
-| `deepseek-proposal` (`ProposalAdapter`) | `deepseek-flash` | HTTP Responses API | N/A (read-only) | **No** | N/A | N/A | `0` | `0` | Live E2E verified (`2.0s`) |
+| `dsh-acp`（`@deepseek-ai/dsh`） | `0.2.2-rc.5` | ACP stdio | `0` | **是** | `0` | **是** | `0` | `1`（声明） | 端到端与 Fork-Run 实测通过（`5.6s`） |
+| `codebuddy-acp`（`@tencent-ai/codebuddy-code`） | `2.189.0` | ACP stdio | **`1`** | **否** | `0` | **是** | **`1`（已验证）** | `0` | 端到端与 Fork-Run 实测通过（`hy4flash-free` / `deepseek-v4.1-flash`） |
+| `deepseek-proposal`（`ProposalAdapter`） | `deepseek-flash` | HTTP Responses API | N/A（纯只读） | **否** | N/A | N/A | `0` | `0` | 端到端实测通过（`2.0s`） |
 
-> Key Go/No-Go finding & active capability gate: `codebuddy-acp` delegates `fs/*` (`direct_disk_write_bypass=0`) and verifies `session/load` (`client-fenced` + `L1` native recovery), while `dsh-acp` bypasses `fs/*` (`fs_delegate=0`, `direct_disk_write_bypass=1`, `session_load=0`). `ControlPlane.executeRun` actively enforces `harness_capabilities` fail-closed before spawning external binaries: unmeasured harnesses and bypassing harnesses are blocked on `byte-review` and on `requireApproval` / `requireClientWriteFence` runs, and bypassing harnesses may only run `evidence-review` when explicitly opted in via `policy.allowDirectDiskWrite=true` (persisted and surfaced as `write_enforcement='worktree-only-unverified'`).
+> **关键 Go/No-Go 结论与能力闸门行为**：`codebuddy-acp` 真实委派 `fs/*`（`direct_disk_write_bypass=0`）并验证通过 `session/load`（支持 `client-fenced` 与 `L1` 原地恢复）；而 `dsh-acp` 会绕过客户端 `fs/*` 直接写盘（`fs_delegate=0`、`direct_disk_write_bypass=1`、`session_load=0`）。`ControlPlane.executeRun` 在拉起外部进程前按 `harness_capabilities` 表执行 fail-closed 拦截：未实测或绕过围栏的 Harness 禁止执行 `byte-review` 以及要求客户端写围栏/写前审批的任务，仅在显式开启 `policy.allowDirectDiskWrite=true` 时允许运行 `evidence-review`（并诚实落库展示为 `write_enforcement='worktree-only-unverified'`）。
 
-## Architecture
+---
 
-- `src/domain/`: Pure domain types, canonical sorted-key JSON SHA-256 digest, cross-platform resource key normalization (`realpath` + Win32 case folding), structured `CoreError`.
-- `src/storage/`: Cross-platform SQLite `STRICT` + `WAL` + exclusive `storage-lock.sqlite` (28-table v4 schema with `direct_disk_write_bypass`, `token_source`, `write_enforcement`, and Eval Bench tables including `grading_claimed_at` CAS lease column), monotonic `resource_epochs` + `resource_locks` fencing manager, versioned `Project` / `Agent` / `Harness` registries with fail-closed `harness_capabilities` lookup, sanitized `security_audit`, transactional `events` + `outbox`, persistent `runtime_state`.
-- `src/workspace/`: Hardened `git` executor, `GitLedger` (`worktree add`, `write-tree`, parented `commit-tree -p` checkpoints under `refs/agentos/ckpt/`, `.gitignore` `ignored_touched` detection, `merge-base --is-ancestor` vs strict equality base lineage checks, L2 `read-tree --reset -u` replay, read-only tree reads & detached-worktree grader checkouts with safe `linkDirs` NTFS junction teardown), and `scope-guard`.
-- `src/runtime/`: Protocol-agnostic `RuntimeAdapter`, cross-platform `ProcessSupervisor` (Win32 `.cmd` shim & `taskkill /T /F` tree kill / POSIX process groups), `AcpAdapter` (JSON-RPC stdio + `fs/*`, `terminal/*`, `session/request_permission` bridge + explicit `provider-usage` vs `context-delta` token source tagging), shared online `capability-prober`, read-only HTTP `ProposalAdapter`, `FakeDeterministicAdapter`, in-process `RotatingFileLogger`, and `DaemonManager` (plus zero-dependency Win32 `scripts/agentos-tray.ps1`).
-- `src/core/`: `SchedulingPolicy` (task-level routing override, experiment-group slot quota, approval suspension yielding global slot while retaining session/worktree lock, Proposal path intersection mutex), pure domain gates (`gates.ts`: fail-closed `evaluateCapabilityGate`, `evaluateTokenComparison` cross-source guard, `inferAcceptanceKind`), `DeliveryService` (`delivery-service.ts`: diff/patch/atomic `apply-branch`/Git HEAD skill reads), `RunExecutor` (`run-executor.ts`: run execution lifecycle with authoritative `provider-usage` precedence over `context-delta`, tool approval gating, proposal apply, graceful shutdown/abort), `WorktreeGcService` (`worktree-gc.ts`: configurable retention auto-GC & disk watermark observability), `EvalBenchService` (including `no_ignored_touched.allowPrefixes` build-cache exemptions), deterministic L1/L2 recovery, `CronScheduler`, and slimmed `ControlPlane` facade.
-- `src/api/`, `src/channels/feishu/`, `src/cli/`, & `test/`: Authenticated `127.0.0.1` REST + Cookie/WebSocket server (`server.ts`, `realtime.ts`, fail-closed `static-assets.ts` allowlist, storage/GC endpoints, field-path Zod validation errors), zero-build modular ES Web Workbench UI (`src/api/public/app.js` + `js/**`), Feishu `pbbp2` Long Connection + Outbox approval channel, local CLI with verified daemon auto-proxy (`daemon`, `worktree`, `init-presets`, `harness probe`, `feishu`, `eval` / `eval cancel`), and 14 automated test suites (35 tests, including real `index.html` + modular `app.js` DOM assertions, live Windows detached daemon E2E, CLI auto-proxy, and Worktree GC).
+## 代码架构
+
+- `src/domain/`：纯领域类型、规范化排序键 JSON SHA-256 摘要、跨平台资源键规范化（`realpath` + Win32 大小写折叠）与结构化 `CoreError`。
+- `src/storage/`：跨平台 SQLite `STRICT` + `WAL` + 独占锁 `storage-lock.sqlite`（28 张表 v4 Schema，含 `direct_disk_write_bypass`、`token_source`、`write_enforcement` 与 Eval Bench `grading_claimed_at` CAS 租约列）、单调 `resource_epochs` + `resource_locks` 围栏锁、版本化 `Project` / `Agent` / `Harness` 注册表与 fail-closed `harness_capabilities` 查表、脱敏 `security_audit`、事务 `events` + `outbox` 与持久化 `runtime_state`。
+- `src/workspace/`：加固 `git` 执行器、`GitLedger`（`worktree add`、`write-tree`、带显式身份与父提交的 `commit-tree -p` 侧引用 `refs/agentos/ckpt/`、`.gitignore` 越界检测、`merge-base --is-ancestor` 谱系校验、L2 `read-tree --reset -u` 恢复、只读树读取与带安全 NTFS Junction 拆解的独立 worktree 评分检出）与 `scope-guard`。
+- `src/runtime/`：协议无关 `RuntimeAdapter`、跨平台 `ProcessSupervisor`（Win32 `.cmd` 封装与 `taskkill /T /F` 等退出清理 / POSIX 进程组）、`AcpAdapter`（JSON-RPC stdio + `fs/*` / `terminal/*` / `session/request_permission` 桥接 + 自主外溢 `tool_call` 审计拦截 + 活动空闲超时与审批暂停 + 超时 `partialSummary` 留存 + `provider-usage` / `context-delta` 显式打标）、共享在线 `capability-prober`、只读 HTTP `ProposalAdapter`、`FakeDeterministicAdapter`、进程内 `RotatingFileLogger` 与 `DaemonManager`（配套零依赖 Win32 `scripts/agentos-tray.ps1`）。
+- `src/core/`：`SchedulingPolicy`（任务级路由覆盖、实验组槽位配额、审批挂起释放全局槽位同时保留会话/工作区锁、Proposal 路径相交互斥）、纯领域门禁 `gates.ts`（`evaluateCapabilityGate`、`evaluateTokenComparison`、`inferAcceptanceKind`）、`DeliveryService`（Diff/Patch/拒绝零变更空提交的原子 `apply-branch`/Git HEAD Skills 读取）、`RunExecutor`（执行生命周期、`provider-usage` 权威口径覆盖、零变更跳过空审批、工具审批挂起、提案落盘与优雅中止）、`WorktreeGcService`（可配置保留自动 GC 与磁盘水位观测）、`EvalBenchService`（含 `no_ignored_touched.allowPrefixes` 豁免）、确定性 L1/L2 恢复、`CronScheduler` 与轻量化 `ControlPlane` 门面。
+- `src/api/`、`src/channels/feishu/`、`src/cli/` & `test/`：鉴权 `127.0.0.1` REST + Cookie/WebSocket 服务（`server.ts`、`realtime.ts`、fail-closed `static-assets.ts` 白名单、字段路径级 Zod 报错）、零打包模块化 Web Workbench UI（`src/api/public/app.js` + `js/**`）、飞书 `pbbp2` 长连接审批渠道、支持三态常驻自动代理的 CLI，以及 **14 套自动化测试（35 项用例）**（含真实 `index.html` + 模块化 `app.js` DOM 断言、静态资源磁盘双向校验、Windows 常驻 Daemon E2E、CLI 自动代理与 Worktree GC 回归测试）。
