@@ -538,6 +538,7 @@ export function openNewGoalModal(onCreated) {
     placeholder: '描述高层目标、约束边界与期望交付物；Commander 将优先使用本地 / 免费模型按语义拆解 DAG...',
   });
   const plannerSelect = el('select', {}, buildSortedHarnessOptions('自动选择（优先本地 / 免费 Planner）'));
+  const resolverSelect = el('select', {}, buildSortedHarnessOptions('自动优选（free + 有围栏 ACP 优先）'));
   const maxConc = state.overview?.info?.maxConcurrentRuns ?? 3;
   const defaultSlots = Math.min(2, maxConc);
   const slotsInput = el('input', {
@@ -571,20 +572,21 @@ export function openNewGoalModal(onCreated) {
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '目标描述与约束' }), objectiveArea]),
     el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Commander 规划 Harness' }), plannerSelect]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '冲突解决 Harness（可选）' }), resolverSelect]),
+    ]),
+    el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [
         el('span', { class: 'field-label', text: `团队最大并发槽（上限 ${maxConc}）` }),
         slotsInput,
       ]),
-    ]),
-    el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [
         el('span', { class: 'field-label', text: '团队总时长预算（分钟，0 = 不限）' }),
         wallMinInput,
       ]),
-      el('label', { class: 'field' }, [
-        el('span', { class: 'field-label', text: '费用熔断上限（USD，留空 = 仅观测）' }),
-        maxCostUsdInput,
-      ]),
+    ]),
+    el('label', { class: 'field' }, [
+      el('span', { class: 'field-label', text: '费用熔断上限（USD，留空 = 仅观测）' }),
+      maxCostUsdInput,
     ]),
     el('label', { class: 'goal-dep-chip' }, [
       autoPlanCheck,
@@ -622,6 +624,7 @@ export function openNewGoalModal(onCreated) {
           title,
           objective,
           ...(plannerSelect.value ? { plannerHarnessId: plannerSelect.value } : {}),
+          ...(resolverSelect.value ? { resolverHarnessId: resolverSelect.value } : {}),
           budget: {
             goalMaxSlots: Number(slotsInput.value) || defaultSlots,
             maxWallMs,

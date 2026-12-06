@@ -5,6 +5,9 @@ import type {
   AttentionDigestItem,
   EffectClass,
   EvalCheckResult,
+  GoalAttentionDigestItem,
+  GoalAttentionDigestSummary,
+  GoalState,
   ProjectTruthProfile,
   RunTruthVerdictRow,
   RunTruthVerdictSummary,
@@ -342,6 +345,77 @@ export class TruthGateService {
       }
     }
 
+    const goalRows = this.deps.storage.db.prepare(`
+      SELECT g.id, g.project_id, p.name AS project_name, g.title, g.state, g.verdict,
+             COALESCE(g.ended_at, g.started_at, g.created_at) AS updated_at,
+             (SELECT COUNT(*) FROM goal_nodes n WHERE n.goal_id = g.id) AS total_nodes,
+             (SELECT COUNT(*) FROM goal_nodes n WHERE n.goal_id = g.id AND n.state = 'succeeded') AS succeeded_nodes,
+             (SELECT a.conflict_files_json FROM goal_merge_attempts a
+              WHERE a.goal_id = g.id AND a.state = 'conflict'
+              ORDER BY a.round DESC LIMIT 1) AS latest_conflicts_json
+      FROM goals g
+      JOIN projects p ON p.id = g.project_id
+      WHERE (? IS NULL OR g.project_id = ?)
+        AND g.state NOT IN ('completed', 'cancelled')
+      ORDER BY updated_at DESC
+      LIMIT 50
+    `).all(projectId ?? null, projectId ?? null) as Array<{
+      id: string;
+      project_id: string;
+      project_name: string;
+      title: string;
+      state: GoalState;
+      verdict: TruthVerdictLevel | null;
+      updated_at: number;
+      total_nodes: number;
+      succeeded_nodes: number;
+      latest_conflicts_json: string | null;
+    }>;
+
+    const goalsSummary: GoalAttentionDigestSummary = {
+      awaitingApproval: 0,
+      running: 0,
+      conflictEscalated: 0,
+      partialFailed: 0,
+      reviewRedAmber: 0,
+      greenPool: 0,
+      items: [],
+    };
+    for (const gr of goalRows) {
+      let conflictCount = 0;
+      if (gr.state === 'conflict_escalated' && gr.latest_conflicts_json) {
+        try {
+          const parsed = JSON.parse(gr.latest_conflicts_json) as unknown;
+          if (Array.isArray(parsed)) conflictCount = parsed.length;
+        } catch {
+          conflictCount = 0;
+        }
+      }
+      if (gr.state === 'awaiting_approval') goalsSummary.awaitingApproval += 1;
+      else if (gr.state === 'running' || gr.state === 'reducing' || gr.state === 'drafting') goalsSummary.running += 1;
+      else if (gr.state === 'conflict_escalated') goalsSummary.conflictEscalated += 1;
+      else if (gr.state === 'partial_failed' || gr.state === 'halted_budget') goalsSummary.partialFailed += 1;
+      else if (gr.state === 'review_required') {
+        if (gr.verdict === 'green') goalsSummary.greenPool += 1;
+        else goalsSummary.reviewRedAmber += 1;
+      }
+      if (goalsSummary.items.length < 10) {
+        const gItem: GoalAttentionDigestItem = {
+          goalId: gr.id,
+          projectId: gr.project_id,
+          projectName: gr.project_name,
+          title: gr.title,
+          state: gr.state,
+          verdict: gr.verdict,
+          succeededNodes: Number(gr.succeeded_nodes),
+          totalNodes: Number(gr.total_nodes),
+          conflictCount,
+          updatedAt: Number(gr.updated_at),
+        };
+        goalsSummary.items.push(gItem);
+      }
+    }
+
     return {
       generatedAt: this.deps.now(),
       projectId: projectId ?? null,
@@ -367,6 +441,7 @@ export class TruthGateService {
       amberItems: amberItems.slice(0, 20),
       greenItems: greenItems.slice(0, 50),
       recentIssues,
+      goals: goalsSummary,
     };
   }
 }

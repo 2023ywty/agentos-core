@@ -1663,3 +1663,134 @@ table.data-table th {
     grid-template-columns: 1fr;
   }
 }
+
+/* v1.2-a: Harness Studio long policy JSON wrap fix & Goal Reduce / Delivery panel */
+.card {
+  min-width: 0;
+}
+
+.harness-policy-line {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.45;
+}
+
+.goal-delivery-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.goal-delivery-panel.is-conflict {
+  border-color: var(--danger);
+  background: rgba(220, 38, 38, 0.05);
+}
+
+.goal-delivery-panel.is-reducing {
+  border-color: var(--accent);
+  background: rgba(37, 99, 235, 0.05);
+}
+
+.goal-delivery-panel.is-green {
+  border-color: var(--ok);
+}
+
+.goal-delivery-panel.is-amber {
+  border-color: var(--warn);
+}
+
+.goal-conflict-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.goal-conflict-path {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 12px;
+}
+
+.goal-conflict-select {
+  width: auto;
+  min-width: 140px;
+  font-size: 12px;
+  padding: 3px 8px;
+}
+
+.goal-merge-round-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.goal-merge-round-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  background: var(--bg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.goal-truth-check-item {
+  border-left: 3px solid var(--border);
+  padding: 4px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.goal-truth-check-item.is-pass {
+  border-left-color: var(--ok);
+}
+
+.goal-truth-check-item.is-fail {
+  border-left-color: var(--danger);
+}
+
+.goal-diff-pre {
+  max-height: 62vh;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  white-space: pre;
+}
+
+.goal-diff-line-add {
+  display: block;
+  color: var(--ok);
+  background: rgba(22, 163, 74, 0.08);
+}
+
+.goal-diff-line-del {
+  display: block;
+  color: var(--danger);
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.goal-diff-line-hunk {
+  display: block;
+  color: var(--accent);
+}
+
+.goal-diff-line-ctx {
+  display: block;
+}

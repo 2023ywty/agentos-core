@@ -431,6 +431,29 @@ export interface AttentionDigestItem {
   createdAt: number;
 }
 
+export interface GoalAttentionDigestItem {
+  goalId: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  state: GoalState;
+  verdict: TruthVerdictLevel | null;
+  succeededNodes: number;
+  totalNodes: number;
+  conflictCount: number;
+  updatedAt: number;
+}
+
+export interface GoalAttentionDigestSummary {
+  awaitingApproval: number;
+  running: number;
+  conflictEscalated: number;
+  partialFailed: number;
+  reviewRedAmber: number;
+  greenPool: number;
+  items: GoalAttentionDigestItem[];
+}
+
 export interface AttentionDigest {
   generatedAt: number;
   projectId: string | null;
@@ -456,6 +479,7 @@ export interface AttentionDigest {
   amberItems: AttentionDigestItem[];
   greenItems: AttentionDigestItem[];
   recentIssues: AttentionDigestItem[];
+  goals?: GoalAttentionDigestSummary;
 }
 
 export interface BackupManifest {
@@ -588,6 +612,56 @@ export interface GoalNodeEdgeRow {
   goal_id: string;
   from_node_id: string;
   to_node_id: string;
+}
+
+export type GoalConflictKind =
+  | 'text'
+  | 'binary'
+  | 'modify_delete'
+  | 'file_directory'
+  | 'mode_or_symlink'
+  | 'other';
+
+export interface GoalConflictItem {
+  path: string;
+  kind: GoalConflictKind;
+  oursExists: boolean;
+  theirsExists: boolean;
+  reason?: string;
+}
+
+export interface GoalTotalTruthSummary {
+  treeSha: string;
+  verdict: TruthVerdictLevel;
+  passedChecks: number;
+  totalChecks: number;
+  reasons: string[];
+  results: EvalCheckResult[];
+  changedFiles: string[];
+  ignoredTouched: string[];
+  writeEnforcement: WriteEnforcementMode;
+  durationMs: number;
+  evaluatedAt: number;
+}
+
+export interface GoalMergeAttemptDetail {
+  phase?: 'merge' | 'ai_resolve' | 'manual_resolution' | 'semantic_fix' | 'total_truth' | 'boot_reconcile';
+  nodeId?: string;
+  nodeKey?: string;
+  mergedNodeIds?: string[];
+  mergedNodeKeys?: string[];
+  excludedNodeIds?: string[];
+  oursTreeSha?: string;
+  theirsTreeSha?: string;
+  conflictedTreeSha?: string;
+  conflictMeta?: GoalConflictItem[];
+  writeEnforcement?: WriteEnforcementMode;
+  resolverHarnessId?: string;
+  aiRoundsUsed?: number;
+  outOfScopeFiles?: string[];
+  residualMarkerFiles?: string[];
+  totalTruth?: GoalTotalTruthSummary;
+  message?: string;
 }
 
 export interface GoalMergeAttemptRow {

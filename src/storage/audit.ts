@@ -56,6 +56,12 @@ const OUTBOX_EVENT_TYPES = new Set([
   'approval.requested',
   'approval.expired',
   'experiment.decided',
+  'goal.awaiting_approval',
+  'goal.partial_failed',
+  'goal.conflict_escalated',
+  'goal.halted_budget',
+  'goal.review_required',
+  'goal.completed',
 ]);
 
 export interface DomainEventInput {

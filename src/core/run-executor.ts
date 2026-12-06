@@ -743,11 +743,20 @@ export class RunExecutor {
         { baselineIgnored },
       );
 
-      // Slice 1: Pre-delivery automatic truth gate for everyday `evidence-review` runs.
-      // Eval Bench replay runs are skipped here because EvalBenchService executes each case's own checks.
+      // Slice 1 + v1.2-a Decision #5: Pre-delivery automatic truth gate for `evidence-review` runs.
+      // - Eval Bench replay runs & Goal merge/truth-fix resolver runs skip auto-truth (graded by their owners).
+      // - Goal `artifact`/zero-change child nodes skip heavy project `command` checks (lightweight `no_ignored_touched` + explicit `nodeChecks` only).
+      // - Goal `workspace` child nodes run explicit `nodeChecks` if configured; otherwise defer full project `truth_profile_json` to the single post-Reduce total truth check.
+      // - Ordinary standalone tasks are 100% unchanged.
       const isEvalReplay = Boolean(
         storage.db.prepare('SELECT 1 FROM eval_batch_items WHERE run_id = ? LIMIT 1').get(run.id),
       );
+      const isGoalResolverRun = Boolean(
+        storage.db.prepare('SELECT 1 FROM goal_merge_attempts WHERE resolver_run_id = ? LIMIT 1').get(run.id),
+      );
+      const goalNodeTruthMeta = storage.db
+        .prepare('SELECT output_mode, checks_json FROM goal_nodes WHERE task_id = ? LIMIT 1')
+        .get(task.id) as { output_mode: 'workspace' | 'artifact'; checks_json: string | null } | undefined;
       let truthEval: {
         verdict: 'green' | 'amber' | 'red';
         passedChecks: number;
@@ -758,7 +767,7 @@ export class RunExecutor {
         notifySuppressed: boolean;
       } | null = null;
 
-      if (!isEvalReplay) {
+      if (!isEvalReplay && !isGoalResolverRun) {
         const truthStart = now();
         const profile = parseProjectTruthProfile(project.truth_profile_json);
         const scopeRow = storage.db
@@ -776,14 +785,36 @@ export class RunExecutor {
         }
         const allIgnored = [...ignoredSet];
 
-        const results = profile.checks.length > 0
+        let checksToRun = profile.checks;
+        let effectiveProfile = profile;
+        if (goalNodeTruthMeta) {
+          let nodeChecks: typeof profile.checks = [];
+          try {
+            const parsed = goalNodeTruthMeta.checks_json ? (JSON.parse(goalNodeTruthMeta.checks_json) as unknown) : [];
+            if (Array.isArray(parsed)) nodeChecks = parsed as typeof profile.checks;
+          } catch {
+            nodeChecks = [];
+          }
+          const hasNodeIgnored = nodeChecks.some((c) => c.kind === 'no_ignored_touched');
+          const lightweight = hasNodeIgnored
+            ? []
+            : profile.checks.filter((c) => c.kind === 'no_ignored_touched');
+          if (goalNodeTruthMeta.output_mode === 'artifact' || changedFiles.length === 0) {
+            checksToRun = [...lightweight, ...nodeChecks];
+          } else {
+            checksToRun = nodeChecks.length > 0 ? [...lightweight, ...nodeChecks] : lightweight;
+          }
+          effectiveProfile = { ...profile, checks: checksToRun };
+        }
+
+        const results = checksToRun.length > 0
           ? await evaluateChecksAgainstSnapshot({
               ledger,
               workspaceRoot: project.workspace_root,
               runBase: run.run_base,
               resultTreeSha: finalSnap.treeSha,
               diff: { diff: diffText, changedFiles, ignoredTouched: allIgnored },
-              checks: profile.checks,
+              checks: checksToRun,
               fallbackScopePaths: taskScopePaths,
               allowUnscopedPathsPass: true,
               signal,
@@ -797,7 +828,7 @@ export class RunExecutor {
           .prepare('SELECT write_enforcement FROM task_runs WHERE id = ?')
           .get(run.id) as { write_enforcement: WriteEnforcementMode | null } | undefined;
         const computed = computeTruthVerdict({
-          profile,
+          profile: effectiveProfile,
           results,
           changedFiles,
           ignoredTouched: allIgnored,

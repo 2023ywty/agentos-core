@@ -536,9 +536,12 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
       assert.match(settled.goal.summary_markdown, /opt-bench/);
       assert.match(settled.goal.summary_markdown, /degraded/i);
 
-      // Feishu routine goal-child task.review_required spam is suppressed
+      // Feishu routine goal-child task.review_required spam is suppressed; only 1 Goal-level amber card is sent (v1.2-a)
       await feishu.flushOutbox();
-      assert.equal(feishuMessages.length, 0, 'Goal child task.review_required notifications must be suppressed');
+      assert.equal(feishuMessages.length, 1, 'Expected 0 child task spam cards and exactly 1 Goal-level amber summary card');
+      const cardJson = String(((feishuMessages[0] as { body?: { content?: string } }).body?.content) ?? '');
+      assert.ok(cardJson.includes('目标待复核'), 'Expected the single Feishu card to be the Goal-level amber review card');
+      assert.ok(!cardJson.includes('accept_delivery'), 'Child task review card must be suppressed');
 
       // Overview exposes goals list
       const ovRes = await fetch(`${server.origin}/api/v1/overview`, { headers });
@@ -556,8 +559,8 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
       const accepted = (await accRes.json()) as GoalDetailView;
       assert.equal(accepted.goal.state, 'completed');
 
-      // Static asset & strict CSP audit on goals.js and goals-modals.js
-      for (const file of ['goals.js', 'goals-modals.js']) {
+      // Static asset & strict CSP audit on goals.js, goals-delivery.js, and goals-modals.js
+      for (const file of ['goals.js', 'goals-delivery.js', 'goals-modals.js']) {
         const jsRes = await fetch(`${server.origin}/js/views/${file}`);
         assert.equal(jsRes.status, 200);
         assert.match(jsRes.headers.get('content-security-policy') ?? '', /style-src 'self'/);
@@ -789,6 +792,9 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
       await runGit(repo, ['add', '.']);
       await runGit(repo, ['commit', '-m', 'add src']);
       const project = await core.registerProject(repo, 'v11a2-demo');
+      core.updateProjectTruthProfile(project.id, project.version, {
+        checks: [{ kind: 'no_ignored_touched' }],
+      });
 
       core.harnesses.create({
         id: 'local-qwen-mock',

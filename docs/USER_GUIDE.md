@@ -63,12 +63,12 @@ cd agentos-core
 # 安装核心依赖（仅 4 个轻量运行依赖：croner、dotenv、ws、zod）
 & npm.cmd ci
 
-# 类型检查 + 编译 + 运行全部 14 套自动化测试（零外网依赖，约 25 秒）
+# 类型检查 + 编译 + 运行全部 17 套自动化测试（零外网依赖，约 40 秒）
 & npm.cmd run typecheck
 & npm.cmd test
 ```
 
-看到 `pass 34 / fail 0` 即表示核心底座在你的机器上完全就绪。
+看到 `pass 51 / fail 0` 即表示核心底座在你的机器上完全就绪。
 
 ### 2.3 配置环境变量（`.env`）
 
@@ -86,7 +86,12 @@ DEEPSEEK_API_KEY=sk-your-key-here
 DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 DEEPSEEK_MODEL=deepseek-flash
 
-# 2) 可选：接入其他第三方 CLI 时按需配置（通常原生 CLI 自己维护登录态）
+# 2) 可选：本机零成本 Ollama / OpenAI 兼容模型（供 local-qwen35-4b 预设使用）
+LOCAL_OLLAMA_API_KEY=ollama
+LOCAL_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1/chat/completions
+LOCAL_OLLAMA_MODEL=qwen3.5-4b-q6
+
+# 3) 可选：接入其他第三方 CLI 时按需配置（通常原生 CLI 自己维护登录态）
 ANTHROPIC_API_KEY=
 OPENAI_API_KEY=
 
@@ -485,6 +490,8 @@ daemon autostart [status|enable|disable] [--allow <root> ...] [--port 8765] [--e
 
 # 系统与运维（支持自动代理）
 status
+digest [--project <id>]
+backup [list|create|verify <id>|restore <id> [--out <dir>]]
 worktree status
 worktree gc [--dry-run] [--all] [--include-review]
 worktree config [--auto on|off] [--retention-hours <h>] [--interval-minutes <m>] [--orphan-cooldown <m>] [--warn-disk-mb <mb>]
@@ -498,11 +505,30 @@ agent add --project <id> --name <name> --harness <id> [--instructions <text>]
 
 # 任务、审批与交付出口
 task submit --project <id> --title <t> --desc <d> [--harness <id>] [--agent <id>] [--paths a,b] [--acceptance-kind byte-review|evidence-review]
+task accept-green [--project <id>] [--feedback <tag>]
 approval list
 approval decide <id> <digest> <approve|reject> [--feedback <tag>]
 run diff <runId>
 run patch <runId> [--out <file>]
 run apply-branch <runId> [--branch <name>] [--auto-accept]
+run verify <runId>
+
+# 多 Agent 目标团队与 Reduce 合并（v1.1 + v1.2-a）
+goal list [--project <id>]
+goal create --project <id> --title <t> --desc <d> [--harness <plannerId>] [--file <blueprint.json|->] [--max-slots <n>]
+goal plan <goalId> [--harness <id>] [--feedback <text>]
+goal approve <goalId> --version <v> [--wait]
+goal status <goalId>
+goal confirm <goalId> <nodeId> [--desc <artifactText>] [--feedback <tag>]
+goal resume <goalId> <nodeId> [--desc <instruction>]
+goal diff <goalId>
+goal patch <goalId> [--out <file>]
+goal apply-branch <goalId> [--branch <name>]
+goal reduce <goalId> [--resolver <id>] [--exclude <k1,k2>] [--include <k1,k2>] [--desc <note>]
+goal fix-truth <goalId> [--harness <id>] [--desc <note>]
+goal verify <goalId>
+goal accept <goalId>
+goal stop <goalId>
 
 # 评估基准（Eval Bench）
 eval suite-create --project <id> --name <name> --file <cases.json>
@@ -510,16 +536,39 @@ eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--timeout <ms>]
 eval report <batchId>
 eval cancel <batchId>
 
-# 飞书通道
+# 飞书通道（私聊支持 /bind /status /todos /goals /digest /approve /reject）
 feishu status
 feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test]
 ```
+
+### 9.1 多 Agent 目标团队与自动合并（`v1.1` + `v1.2-a`）快速工作流
+
+1. **配置项目真值与预设**：在「项目与定时 → 真值策略」配置 `no_ignored_touched`、`command`（依赖 `node_modules` 时记得加 `"linkDirs": ["node_modules"]`）与 `notifyMode: 'exception_only' | 'all'`；在 Harness Studio 执行「在线实测探针」并按需填写付费模型 `inputUsdPer1M` / `outputUsdPer1M`。
+2. **创建与微调蓝图**：在 **目标团队（Goals）** 视图提交大目标（可选指定 Commander 与冲突解决器，留空则按 `local` → `free` → `paid` 自动优选），微调子目标、依赖边、`workspace`/`artifact` 与 `critical`/`optional` 后点击「批准并启动」（或在飞书待确认卡片一键启动）。
+3. **节点恢复（6 合 1）**：1 节点 = 1 持久 Task，支持与工作台双向同步；任一节点异常或触发 `ask` 建议性审计时，可直接点击「确认产物继续」「L1/L2 续跑」「检查点分叉」「对比实验」「干净重跑（追加指引不覆盖原目标）」或「跳过」。
+4. **自动 Reduce 合并与交付**：
+   - `artifact` 零改动节点跳过重型项目构建；未配专属 `nodeChecks` 的 `workspace` 子节点留到合并后**统一跑 1 次项目级总真值**。
+   - 按 `(layer, ordinal)` 拓扑序执行 `git merge-tree --write-tree` 确定性三方合并（**无冲突零 AI**；**二进制/删改等非文本冲突跳过 AI 直转人工选侧 `ours`/`theirs`**）。
+   - 纯文本冲突默认优选 `free` + 有客户端围栏的 ACP 执行器（如 `codebuddy-hy4-flash`）限次解决，确定性校验 **仅改冲突文件清单** 且 **零冲突标记**；超轮（含支线节点）停在 `conflict_escalated`，可一键「排除节点并重合」，所有子节点原始 `result_tree_sha` 永久保留。
+   - 若合并零冲突但总真值 `red`（语义冲突），保留 `merged_tree_sha` 停在 `review_required (red)`，可手动点击「派整合 Agent 按报错修复」。
+   - 「推送整合分支（默认 `agentos/goal-<短ID>`）」与「验收完成（自动级联将旗下已完成子任务标为 `completed` 并释放 Worktree GC）」解耦执行。
+
+### 9.2 SQLite 在线快照备份与隔离恢复
+
+```powershell
+& npm.cmd run agentos -- backup create
+& npm.cmd run agentos -- backup list
+& npm.cmd run agentos -- backup verify <snapshotId>
+& npm.cmd run agentos -- backup restore <snapshotId> --out D:\Backups\agentos-restored
+```
+
+> `backup restore` 基于 `VACUUM INTO` 与 SHA-256 清单校验，**强制要求恢复到独立空目录**，拒绝覆盖活跃运行库。
 
 ---
 
 ## 10. 安全模型、隔离边界与必读声明
 
-使用或二次开发前，请务必了解当前 v0.1 架构的真实安全边界：
+使用或二次开发前，请务必了解当前 `v1.2-a` 架构的真实安全边界：
 
 1. **单机单所有者（Owner-Only）信任模型**：
    - 控制面默认绑定 `127.0.0.1` 并强制 Bearer Token / `HttpOnly; SameSite=Strict` Cookie 鉴权，**切勿直接通过反向代理裸露到公网或多人共享环境**。

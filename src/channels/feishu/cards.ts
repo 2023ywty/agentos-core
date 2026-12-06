@@ -308,3 +308,192 @@ export function buildNotificationCard(input: {
     },
   };
 }
+
+const CONFLICT_KIND_LABELS: Record<string, string> = {
+  text: '文本',
+  binary: '二进制',
+  modify_delete: '删改',
+  file_directory: '文件/目录',
+  mode_or_symlink: '权限/软链',
+  other: '其他',
+};
+
+export function buildGoalAwaitingApprovalCard(input: {
+  goalId: string;
+  version: number;
+  projectName: string;
+  title: string;
+  objective: string;
+  nodeCount: number;
+  criticalCount: number;
+  optionalCount: number;
+  workspaceCount: number;
+  artifactCount: number;
+  tiers?: { local: number; free: number; paid: number } | null;
+  plannerHarnessId?: string | null;
+}): Record<string, unknown> {
+  const tierLine = input.tiers
+    ? `**执行档位**：本机 \`${input.tiers.local}\` ｜ 免费 \`${input.tiers.free}\` ｜ 付费 \`${input.tiers.paid}\``
+    : '';
+  return {
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: '🗺️ 目标蓝图待确认 · 可启动' },
+    },
+    body: {
+      elements: [
+        {
+          tag: 'markdown',
+          content: [
+            `**项目**：${input.projectName}`,
+            `**目标**：${clip(input.title, 120)}（\`${input.goalId.slice(0, 8)}\` · v${input.version}）`,
+            `**说明**：${clip(input.objective, 280)}`,
+            `**子目标**：共 **${input.nodeCount}** 个（主线 \`${input.criticalCount}\` / 支线 \`${input.optionalCount}\` · 代码 \`${input.workspaceCount}\` / 报告 \`${input.artifactCount}\`）`,
+            input.plannerHarnessId ? `**规划器**：\`${input.plannerHarnessId}\`` : '',
+            tierLine,
+            'ℹ️ 如需微调 DAG 依赖或更换执行器，请打开本地 Web 治理台「目标团队」视图。',
+          ].filter(Boolean).join('\n'),
+        },
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '批准并启动团队' },
+          type: 'primary',
+          behaviors: [
+            {
+              type: 'callback',
+              value: {
+                action: 'approve_goal',
+                goalId: input.goalId,
+                version: input.version,
+              },
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export function buildGoalConflictCard(input: {
+  goalId: string;
+  projectName: string;
+  title: string;
+  round: number;
+  nodeKey?: string | null;
+  nodeCriticality?: string | null;
+  conflicts: ReadonlyArray<{ path: string; kind?: string }>;
+  excludedCount?: number;
+  message?: string | null;
+}): Record<string, unknown> {
+  const shown = input.conflicts.slice(0, 12);
+  const fileLines = shown.map((c) => {
+    const label = c.kind ? (CONFLICT_KIND_LABELS[c.kind] ?? c.kind) : '文本';
+    return `  • \`${c.path}\`（${label}）`;
+  });
+  if (input.conflicts.length > shown.length) {
+    fileLines.push(`  • …等其余 ${input.conflicts.length - shown.length} 个文件`);
+  }
+  return buildNotificationCard({
+    template: 'red',
+    title: '⚠️ 目标合并冲突 · 需人工处理',
+    lines: [
+      `**项目**：${input.projectName}`,
+      `**目标**：${clip(input.title, 120)}（\`${input.goalId.slice(0, 8)}\`）`,
+      `**轮次**：第 \`#${input.round}\` 轮${input.nodeKey ? `  |  **冲突节点**：\`${input.nodeKey}\`${input.nodeCriticality ? ` (${input.nodeCriticality})` : ''}` : ''}`,
+      input.excludedCount ? `**已排除节点**：\`${input.excludedCount}\` 个（原始快照均保留）` : '',
+      input.message ? `**原因**：${clip(input.message, 320)}` : '',
+      fileLines.length > 0 ? `**冲突文件（${input.conflicts.length}）**：\n${fileLines.join('\n')}` : '',
+      '🔒 为防误操作，冲突解决与节点排除请在本地 Web 治理台「目标团队」完成。',
+    ],
+  });
+}
+
+export function buildGoalAlertCard(input: {
+  goalId: string;
+  projectName: string;
+  title: string;
+  kind: 'partial_failed' | 'halted_budget' | 'review_red' | 'review_amber';
+  succeeded: number;
+  total: number;
+  detailLines?: string[];
+  writeEnforcement?: WriteEnforcementMode | null;
+}): Record<string, unknown> {
+  const isAmber = input.kind === 'review_amber';
+  const titleMap: Record<typeof input.kind, string> = {
+    partial_failed: '🔴 目标团队部分失败 · 已暂停',
+    halted_budget: '🛑 目标团队触发预算硬止损',
+    review_red: '🔴 目标总真值未通过 · 待处理',
+    review_amber: '🟡 目标待复核（含降级/告警）',
+  };
+  return buildNotificationCard({
+    template: isAmber ? 'orange' : 'red',
+    title: titleMap[input.kind],
+    lines: [
+      `**项目**：${input.projectName}`,
+      `**目标**：${clip(input.title, 120)}（\`${input.goalId.slice(0, 8)}\`）`,
+      `**节点进度**：\`${input.succeeded}/${input.total}\` 成功`,
+      ...(input.detailLines ?? []),
+      input.writeEnforcement === 'worktree-only-unverified'
+        ? '⚠️ **绕过写围栏**：合并链路包含 `worktree-only-unverified` 节点，请在 Web 治理台审阅总 Diff。'
+        : '',
+      '🔒 非绿灯目标禁用手机一键验收，请打开本地 Web 治理台「目标团队」查看详情或恢复。',
+    ],
+  });
+}
+
+export function buildGoalGreenReviewCard(input: {
+  goalId: string;
+  projectName: string;
+  title: string;
+  succeeded: number;
+  total: number;
+  changedFilesCount: number;
+  aiRounds: number;
+  truthPassed?: number | null;
+  truthTotal?: number | null;
+  mergedTreeSha?: string | null;
+}): Record<string, unknown> {
+  const truthLine = typeof input.truthPassed === 'number' && typeof input.truthTotal === 'number' && input.truthTotal > 0
+    ? `**项目总真值**：🟢 \`${input.truthPassed}/${input.truthTotal}\` 全部通过`
+    : '**项目总真值**：🟢 全节点通过';
+  return {
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      template: 'green',
+      title: { tag: 'plain_text', content: '🟢 目标团队全绿 · 待验收' },
+    },
+    body: {
+      elements: [
+        {
+          tag: 'markdown',
+          content: [
+            `**项目**：${input.projectName}`,
+            `**目标**：${clip(input.title, 120)}（\`${input.goalId.slice(0, 8)}\`）`,
+            `**节点进度**：\`${input.succeeded}/${input.total}\` 成功`,
+            input.mergedTreeSha
+              ? `**整合快照**：\`${input.mergedTreeSha.slice(0, 10)}\`（改动 **${input.changedFilesCount}** 个文件，AI 解冲突 \`${input.aiRounds}\` 轮）`
+              : '**交付类型**：只读报告汇总',
+            truthLine,
+          ].filter(Boolean).join('\n'),
+        },
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '一键验收目标（级联子任务）' },
+          type: 'primary',
+          behaviors: [
+            {
+              type: 'callback',
+              value: {
+                action: 'accept_goal',
+                goalId: input.goalId,
+              },
+            },
+          ],
+        },
+      ],
+    },
+  };
+}

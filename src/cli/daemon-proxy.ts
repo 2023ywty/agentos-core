@@ -46,6 +46,9 @@ export interface CliParsedValues {
   'orphan-cooldown'?: string;
   'warn-disk-mb'?: string;
   version?: string;
+  resolver?: string;
+  exclude?: string;
+  include?: string;
 }
 
 export function parseWorktreeConfigPatch(values: CliParsedValues): Partial<WorktreeGcConfig> {
@@ -611,6 +614,100 @@ export async function dispatchViaDaemon(
     const res = await client.postJson<Record<string, unknown>>(
       `/api/v1/goals/${encodeURIComponent(goalId)}/nodes/${encodeURIComponent(nodeId)}/resume`,
       { ...(values.desc ? { instruction: values.desc } : {}) },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'diff') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal diff <goalId>');
+    const res = await client.getJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/diff`,
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'patch') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal patch <goalId> [--out <file>]');
+    const { text } = await client.getTextWithHeaders(`/api/v1/goals/${encodeURIComponent(goalId)}/patch`);
+    if (values.out) {
+      writeFileSync(values.out, text, 'utf8');
+      console.log(JSON.stringify({ via: 'daemon', savedTo: resolve(values.out) }, null, 2));
+    } else {
+      process.stdout.write(text);
+    }
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'apply-branch') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal apply-branch <goalId> [--branch <name>]');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/apply-branch`,
+      { ...(values.branch ? { branchName: values.branch } : {}) },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'reduce') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal reduce <goalId> [--resolver <id>] [--exclude <k1,k2>] [--include <k1,k2>] [--desc <note>]');
+    const splitCsv = (s?: string) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : undefined);
+    const excludeNodeIds = splitCsv(values.exclude);
+    const includeNodeIds = splitCsv(values.include);
+    const resolverHarnessId = values.resolver ?? values.harness;
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/reduce`,
+      {
+        ...(resolverHarnessId ? { resolverHarnessId } : {}),
+        ...(values.desc ? { instruction: values.desc } : {}),
+        ...(excludeNodeIds?.length ? { excludeNodeIds } : {}),
+        ...(includeNodeIds?.length ? { includeNodeIds } : {}),
+      },
+      { timeoutMs: 30 * 60_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'fix-truth') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal fix-truth <goalId> [--harness <id>] [--desc <note>]');
+    const harnessId = values.harness ?? values.resolver;
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/fix-truth`,
+      {
+        ...(harnessId ? { harnessId } : {}),
+        ...(values.desc ? { instruction: values.desc } : {}),
+      },
+      { timeoutMs: 30 * 60_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'verify') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal verify <goalId>');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/verify`,
+      {},
+      { timeoutMs: 10 * 60_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'accept') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal accept <goalId>');
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/goals/${encodeURIComponent(goalId)}/accept`,
+      { decidedBy: 'cli-owner' },
     );
     console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
     return true;

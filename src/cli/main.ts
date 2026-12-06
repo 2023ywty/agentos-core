@@ -78,6 +78,13 @@ function printHelp(): void {
     '  goal status <goalId> [--data-dir <dir>]',
     '  goal confirm <goalId> <nodeId> [--desc <artifactText>] [--feedback <tag>] [--data-dir <dir>]',
     '  goal resume <goalId> <nodeId> [--desc <instruction>] [--data-dir <dir>]',
+    '  goal diff <goalId> [--data-dir <dir>]',
+    '  goal patch <goalId> [--out <file>] [--data-dir <dir>]',
+    '  goal apply-branch <goalId> [--branch <name>] [--data-dir <dir>]',
+    '  goal reduce <goalId> [--resolver <id>] [--exclude <k1,k2>] [--include <k1,k2>] [--desc <note>] [--data-dir <dir>]',
+    '  goal fix-truth <goalId> [--harness <id>] [--desc <note>] [--data-dir <dir>]',
+    '  goal verify <goalId> [--data-dir <dir>]',
+    '  goal accept <goalId> [--data-dir <dir>]',
     '  goal stop <goalId> [--data-dir <dir>]',
     '  worktree status [--data-dir <dir>]',
     '  worktree gc [--dry-run] [--all] [--include-review] [--data-dir <dir>]',
@@ -148,6 +155,9 @@ async function main(): Promise<void> {
       'orphan-cooldown': { type: 'string' },
       'warn-disk-mb': { type: 'string' },
       version: { type: 'string' },
+      resolver: { type: 'string' },
+      exclude: { type: 'string' },
+      include: { type: 'string' },
     },
   });
 
@@ -895,6 +905,74 @@ async function main(): Promise<void> {
       if (!goalId || !nodeId) throw new Error('Usage: goal resume <goalId> <nodeId> [--desc <instruction>]');
       const resumed = await core.goals.resumeNode(goalId, nodeId, { instruction: values.desc });
       console.log(JSON.stringify(resumed, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'diff') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal diff <goalId>');
+      console.log(JSON.stringify(await core.goals.getGoalDiff(goalId), null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'patch') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal patch <goalId> [--out <file>]');
+      const exported = await core.goals.exportGoalPatch(goalId);
+      if (values.out) {
+        writeFileSync(values.out, exported.patch, 'utf8');
+        console.log(JSON.stringify({ savedTo: resolve(values.out), filename: exported.filename, changedFiles: exported.changedFiles }, null, 2));
+      } else {
+        process.stdout.write(exported.patch);
+      }
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'apply-branch') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal apply-branch <goalId> [--branch <name>]');
+      console.log(JSON.stringify(await core.goals.applyGoalToBranch(goalId, values.branch), null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'reduce') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal reduce <goalId> [--resolver <id>] [--exclude <k1,k2>] [--include <k1,k2>] [--desc <note>]');
+      const splitCsv = (s?: string) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : undefined);
+      core.start();
+      const detail = await core.goals.reduceGoal(goalId, {
+        resolverHarnessId: values.resolver ?? values.harness,
+        instruction: values.desc,
+        excludeNodeIds: splitCsv(values.exclude),
+        includeNodeIds: splitCsv(values.include),
+      });
+      console.log(JSON.stringify(detail, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'fix-truth') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal fix-truth <goalId> [--harness <id>] [--desc <note>]');
+      core.start();
+      const detail = await core.goals.fixGoalTruth(goalId, {
+        harnessId: values.harness ?? values.resolver,
+        instruction: values.desc,
+      });
+      console.log(JSON.stringify(detail, null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'verify') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal verify <goalId>');
+      console.log(JSON.stringify(await core.goals.verifyGoalTruth(goalId), null, 2));
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'accept') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal accept <goalId>');
+      console.log(JSON.stringify(core.goals.acceptGoal(goalId, 'cli-owner'), null, 2));
       return;
     }
 

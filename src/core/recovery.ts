@@ -238,6 +238,49 @@ export function reconcileOnBoot(
       }
     }
 
+    // Reconcile orphaned Goal Reduce passes after unclean Core restart (v1.2-a):
+    // mark dangling `running` merge attempts failed and move `reducing` goals to `conflict_escalated`
+    // so owners can trigger a clean manual re-merge without getting stuck permanently in `reducing`.
+    const runningAttempts = storage.db
+      .prepare("SELECT id, detail FROM goal_merge_attempts WHERE state = 'running'")
+      .all() as Array<{ id: string; detail: string | null }>;
+    for (const att of runningAttempts) {
+      let nextDetail: Record<string, unknown> = {
+        phase: 'boot_reconcile',
+        message: 'Core restarted during reduce; safe to re-run reduce.',
+      };
+      if (att.detail) {
+        try {
+          const parsed = JSON.parse(att.detail) as Record<string, unknown>;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            nextDetail = { ...parsed, phase: 'boot_reconcile', message: 'Core restarted during reduce; safe to re-run reduce.' };
+          }
+        } catch {
+          // ignore non-JSON detail
+        }
+      }
+      storage.db.prepare(
+        "UPDATE goal_merge_attempts SET state = 'failed', detail = ? WHERE id = ? AND state = 'running'",
+      ).run(JSON.stringify(nextDetail), att.id);
+    }
+
+    const reducingGoals = storage.db
+      .prepare("SELECT id, project_id FROM goals WHERE state = 'reducing'")
+      .all() as Array<{ id: string; project_id: string }>;
+    for (const g of reducingGoals) {
+      const msg = 'Core restarted during reduce; click Re-merge to retry.';
+      storage.db.prepare(`
+        UPDATE goals
+        SET state = 'conflict_escalated', error = ?, verdict = 'red', ended_at = ?, version = version + 1
+        WHERE id = ? AND state = 'reducing'
+      `).run(msg, ts, g.id);
+      events.emit({
+        type: 'goal.conflict_escalated',
+        projectId: g.project_id,
+        payload: { goalId: g.id, reason: 'boot_reconcile', conflictFiles: [], message: msg },
+      });
+    }
+
     return interruptedIds;
   });
 }

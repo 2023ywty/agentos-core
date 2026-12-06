@@ -1,10 +1,14 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { ControlPlane } from '../../core/control-plane.js';
 import { CoreError } from '../../domain/errors.js';
-import type { ApprovalRow, TaskRow, TaskRunRow } from '../../domain/types.js';
+import type { ApprovalRow, GoalRow, TaskRow, TaskRunRow, WriteEnforcementMode } from '../../domain/types.js';
 import {
   buildApprovalCard,
   buildApprovalDecidedCard,
+  buildGoalAlertCard,
+  buildGoalAwaitingApprovalCard,
+  buildGoalConflictCard,
+  buildGoalGreenReviewCard,
   buildNotificationCard,
   buildReviewRequiredCard,
 } from './cards.js';
@@ -337,6 +341,7 @@ export class FeishuChannelService {
       }
       const isGoalChild = Boolean(
         this.core.storage.db.prepare('SELECT 1 FROM goal_nodes WHERE task_id = ? LIMIT 1').get(task.id)
+        || this.core.storage.db.prepare('SELECT 1 FROM goal_merge_attempts WHERE resolver_run_id = ? LIMIT 1').get(run.id)
         || this.core.storage.db
           .prepare("SELECT 1 FROM events WHERE type = 'goal.node_dispatched' AND task_id = ? LIMIT 1")
           .get(task.id),
@@ -375,6 +380,17 @@ export class FeishuChannelService {
     }
 
     if (row.type === 'run.failed' || row.type === 'run.interrupted') {
+      if (row.run_id) {
+        const isResolver = Boolean(
+          this.core.storage.db
+            .prepare('SELECT 1 FROM goal_merge_attempts WHERE resolver_run_id = ? LIMIT 1')
+            .get(row.run_id),
+        );
+        if (isResolver) {
+          console.info(`[feishu] outbox suppressed goal-resolver ${row.type} run=${row.run_id.slice(0, 8)}`);
+          return null;
+        }
+      }
       if (row.task_id) {
         const goalNode = this.core.storage.db
           .prepare('SELECT state FROM goal_nodes WHERE task_id = ? LIMIT 1')
@@ -432,6 +448,156 @@ export class FeishuChannelService {
           `**审批类型**：\`${String(payload.kind ?? 'unknown')}\``,
         ],
       });
+    }
+
+    if (row.type.startsWith('goal.')) {
+      const goalId = typeof payload.goalId === 'string' ? payload.goalId : '';
+      const goal = goalId
+        ? (this.core.storage.db.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as GoalRow | undefined)
+        : undefined;
+      if (!goal) return null;
+
+      const countRow = this.core.storage.db.prepare(`
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN state = 'succeeded' THEN 1 ELSE 0 END) AS succeeded
+        FROM goal_nodes WHERE goal_id = ?
+      `).get(goal.id) as { total: number; succeeded: number | null };
+      const total = typeof payload.total === 'number' ? payload.total : Number(countRow.total);
+      const succeeded = typeof payload.succeeded === 'number' ? payload.succeeded : Number(countRow.succeeded ?? 0);
+
+      if (row.type === 'goal.awaiting_approval') {
+        if (goal.state !== 'awaiting_approval') return null;
+        const version = typeof payload.version === 'number' ? payload.version : goal.version;
+        if (version !== goal.version) return null;
+        const tiersRaw = payload.tiers as { local?: number; free?: number; paid?: number } | undefined;
+        return buildGoalAwaitingApprovalCard({
+          goalId: goal.id,
+          version,
+          projectName,
+          title: goal.title,
+          objective: goal.objective,
+          nodeCount: typeof payload.nodeCount === 'number' ? payload.nodeCount : total,
+          criticalCount: typeof payload.criticalCount === 'number' ? payload.criticalCount : total,
+          optionalCount: typeof payload.optionalCount === 'number' ? payload.optionalCount : 0,
+          workspaceCount: typeof payload.workspaceCount === 'number' ? payload.workspaceCount : 0,
+          artifactCount: typeof payload.artifactCount === 'number' ? payload.artifactCount : total,
+          tiers: tiersRaw
+            ? { local: Number(tiersRaw.local ?? 0), free: Number(tiersRaw.free ?? 0), paid: Number(tiersRaw.paid ?? 0) }
+            : null,
+          plannerHarnessId: typeof payload.plannerHarnessId === 'string' ? payload.plannerHarnessId : goal.planner_harness_id,
+        });
+      }
+
+      if (row.type === 'goal.conflict_escalated') {
+        const kindsRaw = Array.isArray(payload.conflictKinds)
+          ? (payload.conflictKinds as Array<{ path?: string; kind?: string }>)
+              .filter((x) => typeof x.path === 'string')
+              .map((x) => ({ path: x.path!, kind: x.kind }))
+          : Array.isArray(payload.conflictFiles)
+            ? (payload.conflictFiles as unknown[]).map((p) => ({ path: String(p) }))
+            : [];
+        return buildGoalConflictCard({
+          goalId: goal.id,
+          projectName,
+          title: goal.title,
+          round: typeof payload.round === 'number' ? payload.round : 1,
+          nodeKey: typeof payload.nodeKey === 'string' ? payload.nodeKey : null,
+          nodeCriticality: typeof payload.nodeCriticality === 'string' ? payload.nodeCriticality : null,
+          conflicts: kindsRaw,
+          excludedCount: typeof payload.excludedCount === 'number' ? payload.excludedCount : 0,
+          message: typeof payload.message === 'string' ? payload.message : goal.error,
+        });
+      }
+
+      if (row.type === 'goal.partial_failed') {
+        const failedNodes = Array.isArray(payload.failedNodes) ? payload.failedNodes.map(String) : [];
+        return buildGoalAlertCard({
+          goalId: goal.id,
+          projectName,
+          title: goal.title,
+          kind: 'partial_failed',
+          succeeded,
+          total,
+          detailLines: failedNodes.length > 0
+            ? [`**异常节点**：${failedNodes.slice(0, 8).map((s) => `\`${s}\``).join('、')}`]
+            : [],
+        });
+      }
+
+      if (row.type === 'goal.halted_budget') {
+        return buildGoalAlertCard({
+          goalId: goal.id,
+          projectName,
+          title: goal.title,
+          kind: 'halted_budget',
+          succeeded,
+          total,
+          detailLines: [
+            `**止损原因**：\`${String(payload.reason ?? goal.error ?? 'budget exceeded').slice(0, 260)}\``,
+          ],
+        });
+      }
+
+      if (row.type === 'goal.review_required') {
+        if (payload.notifySuppressed === true) {
+          console.info(`[feishu] outbox suppressed green goal=${goal.id.slice(0, 8)}`);
+          return null;
+        }
+        const verdict = payload.verdict === 'red' || payload.verdict === 'amber' || payload.verdict === 'green'
+          ? payload.verdict
+          : (goal.verdict ?? 'amber');
+        const we = payload.writeEnforcement === 'worktree-only-unverified'
+          || payload.writeEnforcement === 'client-fenced'
+          || payload.writeEnforcement === 'readonly-proposal'
+          ? (payload.writeEnforcement as WriteEnforcementMode)
+          : null;
+        if (verdict === 'green') {
+          return buildGoalGreenReviewCard({
+            goalId: goal.id,
+            projectName,
+            title: goal.title,
+            succeeded,
+            total,
+            changedFilesCount: typeof payload.changedFilesCount === 'number' ? payload.changedFilesCount : 0,
+            aiRounds: typeof payload.aiRounds === 'number' ? payload.aiRounds : 0,
+            truthPassed: typeof payload.truthPassed === 'number' ? payload.truthPassed : null,
+            truthTotal: typeof payload.truthTotal === 'number' ? payload.truthTotal : null,
+            mergedTreeSha: typeof payload.mergedTreeSha === 'string' ? payload.mergedTreeSha : goal.merged_tree_sha,
+          });
+        }
+        const reasons = Array.isArray(payload.truthReasons) ? payload.truthReasons.map(String) : [];
+        const score = typeof payload.truthPassed === 'number' && typeof payload.truthTotal === 'number' && payload.truthTotal > 0
+          ? `**总真值检查**：\`${payload.truthPassed}/${payload.truthTotal}\``
+          : '';
+        return buildGoalAlertCard({
+          goalId: goal.id,
+          projectName,
+          title: goal.title,
+          kind: verdict === 'red' ? 'review_red' : 'review_amber',
+          succeeded,
+          total,
+          writeEnforcement: we,
+          detailLines: [
+            score,
+            reasons.length > 0 ? `**判定说明**：${reasons.slice(0, 5).map((r) => `\`${r}\``).join(', ')}` : '',
+          ].filter(Boolean),
+        });
+      }
+
+      if (row.type === 'goal.completed') {
+        if (payload.suppressNotify === true) return null;
+        const cascaded = typeof payload.cascadedChildTasks === 'number' ? payload.cascadedChildTasks : 0;
+        return buildNotificationCard({
+          template: 'green',
+          title: '✅ 目标团队已验收完成',
+          lines: [
+            `**项目**：${projectName}`,
+            `**目标**：${goal.title}（\`${goal.id.slice(0, 8)}\`）`,
+            `**验收人**：\`${String(payload.decidedBy ?? 'owner')}\``,
+            cascaded > 0 ? `**级联收口**：同步验收 \`${cascaded}\` 个已完成子任务` : '',
+          ],
+        });
+      }
     }
 
     return null;
@@ -507,7 +673,7 @@ export class FeishuChannelService {
     const eventType = header.event_type ?? '';
 
     if (frameType === 'card' || eventType === 'card.action.trigger' || payload.action) {
-      return this.handleCardAction(source, payload, event);
+      return await this.handleCardAction(source, payload, event);
     }
 
     if (eventType === 'im.message.receive_v1') {
@@ -518,11 +684,11 @@ export class FeishuChannelService {
     return {};
   }
 
-  private handleCardAction(
+  private async handleCardAction(
     source: 'http' | 'websocket',
     payload: Record<string, unknown>,
     event: Record<string, unknown>,
-  ): Record<string, unknown> {
+  ): Promise<Record<string, unknown>> {
     const operator = (event.operator ?? {}) as { open_id?: string };
     const openId = operator.open_id ?? (typeof payload.open_id === 'string' ? payload.open_id : undefined);
     const actionObj = (event.action ?? payload.action ?? {}) as { value?: Record<string, unknown> };
@@ -626,6 +792,94 @@ export class FeishuChannelService {
       }
     }
 
+    if (actionName === 'approve_goal') {
+      const goalId = String(value.goalId ?? '');
+      const version = Number(value.version ?? 0);
+      if (!goalId || !Number.isInteger(version) || version < 1) {
+        return { toast: { type: 'error', content: '无效的目标蓝图回调参数' } };
+      }
+      try {
+        const detail = await this.core.goals.approveAndStart(goalId, version, { asyncDispatch: true });
+        console.info(`[feishu] card_action ok (action=approve_goal, goal=${goalId.slice(0, 8)}, v=${version})`);
+        return {
+          toast: { type: 'success', content: '已批准蓝图并启动目标团队' },
+          card: {
+            type: 'raw',
+            data: buildNotificationCard({
+              template: 'green',
+              title: '🚀 目标团队已通过飞书启动',
+              lines: [
+                `**目标**：${detail.goal.title}（\`${goalId.slice(0, 8)}\`）`,
+                `**子目标数**：\`${detail.nodes.length}\``,
+                `**批准人**：\`feishu:${openId}\``,
+              ],
+            }),
+          },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '启动失败';
+        const cur = this.core.storage.db.prepare('SELECT title, state, version FROM goals WHERE id = ?').get(goalId) as
+          | { title: string; state: string; version: number }
+          | undefined;
+        console.info(`[feishu] card_action error (action=approve_goal, goal=${goalId.slice(0, 8)}, detail=${msg.slice(0, 120)})`);
+        return {
+          toast: { type: 'warning', content: msg.slice(0, 120) },
+          ...(cur && (cur.state !== 'awaiting_approval' || cur.version !== version)
+            ? {
+                card: {
+                  type: 'raw',
+                  data: buildNotificationCard({
+                    template: 'grey',
+                    title: 'ℹ️ 目标蓝图状态已变更',
+                    lines: [
+                      `**目标**：${cur.title}（\`${goalId.slice(0, 8)}\`）`,
+                      `**当前状态**：\`${cur.state}\` · 最新版本 \`v${cur.version}\`（卡片为 \`v${version}\`）`,
+                      '请以最新卡片或 Web 治理台为准。',
+                    ],
+                  }),
+                },
+              }
+            : {}),
+        };
+      }
+    }
+
+    if (actionName === 'accept_goal') {
+      const goalId = String(value.goalId ?? '');
+      if (!goalId) {
+        return { toast: { type: 'error', content: '无效的目标验收参数' } };
+      }
+      try {
+        const cur = this.core.goals.getGoal(goalId);
+        if (cur.state !== 'review_required') {
+          return { toast: { type: 'warning', content: `目标当前状态为 ${cur.state}，无法一键验收` } };
+        }
+        if (cur.verdict !== 'green') {
+          return { toast: { type: 'warning', content: `非绿灯目标 (${cur.verdict ?? 'unknown'}) 禁用手机一键验收，请前往 Web 审阅` } };
+        }
+        const detail = this.core.goals.acceptGoal(goalId, `feishu:${openId}`);
+        console.info(`[feishu] card_action ok (action=accept_goal, goal=${goalId.slice(0, 8)})`);
+        return {
+          toast: { type: 'success', content: '目标已验收并级联收口子任务' },
+          card: {
+            type: 'raw',
+            data: buildNotificationCard({
+              template: 'green',
+              title: '✅ 目标团队已通过飞书验收',
+              lines: [
+                `**目标**：${detail.goal.title}（\`${goalId.slice(0, 8)}\`）`,
+                `**验收人**：\`feishu:${openId}\``,
+              ],
+            }),
+          },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '验收失败';
+        console.info(`[feishu] card_action error (action=accept_goal, goal=${goalId.slice(0, 8)}, detail=${msg.slice(0, 120)})`);
+        return { toast: { type: 'warning', content: msg.slice(0, 120) } };
+      }
+    }
+
     return { toast: { type: 'info', content: '未识别的卡片操作' } };
   }
 
@@ -664,7 +918,7 @@ export class FeishuChannelService {
       const binding = this.setTarget({ receiveId, receiveIdType, ownerOpenId: openId });
       await this.client.replyText(
         message.message_id,
-        `✅ 已绑定 AgentOS Core 通知与审批通道！\n接收目标：${binding.receiveIdType}:${binding.receiveId}\n授权审批人：${binding.ownerOpenId}\n可用命令：/status、/todos、/digest、/approve <ID前缀>、/reject <ID前缀>`,
+        `✅ 已绑定 AgentOS Core 通知与审批通道！\n接收目标：${binding.receiveIdType}:${binding.receiveId}\n授权审批人：${binding.ownerOpenId}\n可用命令：/status、/todos、/goals、/digest、/approve <ID前缀>、/reject <ID前缀>`,
       ).catch(() => {});
       await this.flushOutbox();
       return;
@@ -675,6 +929,8 @@ export class FeishuChannelService {
         lower.startsWith('/approve')
         || lower.startsWith('/reject')
         || lower === '/todos'
+        || lower === '/goals'
+        || text === '目标'
         || lower === '/status'
         || lower === '/digest'
         || text === '简报'
@@ -711,6 +967,34 @@ export class FeishuChannelService {
       }
       if (d.greenItems.length > 0) {
         lines.push('', `🟢 绿灯池共 ${d.counts.greenPool} 项，可在 Web 工作台点击「批量验收」或运行 agentos task accept-green。`);
+      }
+      if (d.goals) {
+        const g = d.goals;
+        const activeTotal = g.awaitingApproval + g.running + g.conflictEscalated + g.partialFailed + g.reviewRedAmber + g.greenPool;
+        lines.push(
+          '',
+          `🗺️ 目标团队（活跃/待处理：${activeTotal}）：待批 ${g.awaitingApproval} ｜ 运行 ${g.running} ｜ 冲突 ${g.conflictEscalated} ｜ 异常 ${g.partialFailed} ｜ 黄红待审 ${g.reviewRedAmber} ｜ 绿灯待收 ${g.greenPool}`,
+        );
+        for (const gi of g.items.slice(0, 5)) {
+          const cf = gi.conflictCount > 0 ? ` · ${gi.conflictCount}冲突` : '';
+          lines.push(`  • [${gi.goalId.slice(0, 8)}] ${gi.title} (${gi.state}${gi.verdict ? '/' + gi.verdict : ''} · ${gi.succeededNodes}/${gi.totalNodes}${cf})`);
+        }
+      }
+      await this.client.replyText(message.message_id, lines.join('\n')).catch(() => {});
+      return;
+    }
+
+    if (lower === '/goals' || text === '目标') {
+      const goals = this.core.goals.listGoals().filter((g) => g.state !== 'completed' && g.state !== 'cancelled');
+      if (goals.length === 0) {
+        await this.client.replyText(message.message_id, '当前无活跃或待处理的目标团队。').catch(() => {});
+        return;
+      }
+      const lines = ['🗺️ 活跃 / 待处理目标团队：'];
+      for (const g of goals.slice(0, 10)) {
+        lines.push(
+          `- [${g.id.slice(0, 8)}] ${g.title}｜${g.project_name}｜状态：${g.state}${g.verdict ? ` (${g.verdict})` : ''}｜节点：${g.node_counts.succeeded}/${g.node_counts.total}`,
+        );
       }
       await this.client.replyText(message.message_id, lines.join('\n')).catch(() => {});
       return;

@@ -53,7 +53,7 @@ export function renderHarnessesView() {
           el('span', { class: 'muted', text: '环境变量引用:' }),
           ...(h.envRefs.length ? h.envRefs.map((e) => el('code', { text: e })) : [el('span', { class: 'muted', text: '无' })]),
         ]),
-        el('div', { class: 'text-sm muted mono', text: `policy: ${JSON.stringify(h.policy)}` }),
+        el('div', { class: 'text-sm muted mono harness-policy-line', text: `policy: ${JSON.stringify(h.policy)}` }),
         el('div', { class: 'row-between' }, [
           el('span', { class: 'text-sm muted', text: formatTime(h.createdAt) }),
           el('div', { class: 'row' }, [

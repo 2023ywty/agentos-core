@@ -33,6 +33,7 @@ import {
   openResumeNodeModal,
   openRetryNodeModal,
 } from './goals-modals.js';
+import { renderGoalDeliverySection } from './goals-delivery.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -1303,6 +1304,12 @@ export function renderGoalDetail() {
     dagHolder.appendChild(buildDagBoard(runtimeNodes, false));
   }
   container.appendChild(dagHolder);
+
+  // v1.2-a: Reduce merge / conflict resolution / total truth / delivery bar
+  if (!editable) {
+    const deliverySection = renderGoalDeliverySection(detail);
+    if (deliverySection) container.appendChild(deliverySection);
+  }
 
   // Body: Blueprint editor (draft/awaiting) OR runtime node cards
   if (editable) {

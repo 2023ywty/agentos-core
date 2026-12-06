@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { CoreError } from '../domain/errors.js';
-import type { AcceptanceKind, AgentSkill, AgentSkillRef } from '../domain/types.js';
-import { runGit, runGitBuffer } from './safe-git.js';
+import type { AcceptanceKind, AgentSkill, AgentSkillRef, GoalConflictItem, GoalConflictKind } from '../domain/types.js';
+import { runGit, runGitBuffer, runGitRaw } from './safe-git.js';
 
 const DEFAULT_KEEP_CHECKPOINTS = 20;
 const ZERO_SHA = '0000000000000000000000000000000000000000';
@@ -14,6 +14,29 @@ const SKILL_DIR_SOURCES = ['.agents', '.claude', '.codex', '.opencode'] as const
 const MAX_SKILL_BYTES = 16 * 1024;
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const GIT_SHA_RE = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const CONFLICT_MARKER_RE = /^(?:<{7}(?: .*)?|={7}|>{7}(?: .*)?|\|{7}(?: .*)?)\r?$/m;
+
+export interface ThreeWayMergeResult {
+  ok: boolean;
+  treeSha: string;
+  conflicts: GoalConflictItem[];
+  messages: string[];
+}
+
+function assertSafeRepoRelPath(relPath: string): string {
+  const clean = relPath.trim();
+  if (
+    !clean
+    || clean.includes('\0')
+    || clean.includes('\\')
+    || clean.startsWith('/')
+    || clean.endsWith('/')
+    || clean.split('/').some((seg) => seg === '' || seg === '.' || seg === '..' || seg === '.git')
+  ) {
+    throw new CoreError(422, `Invalid repository relative path: ${relPath}`, 'project_scope');
+  }
+  return clean;
+}
 
 const nativeRealpathAsync = promisify(fsRealpath.native);
 
@@ -433,5 +456,284 @@ export class GitLedger {
       throw new CoreError(422, 'Skill content must be non-empty UTF-8 text', 'skill_scope');
     }
     return { ...ref, content };
+  }
+
+  async treeShaForCommit(repoRoot: string, commitOrRef: string): Promise<string> {
+    const { stdout } = await runGit(repoRoot, ['rev-parse', '--verify', `${commitOrRef}^{tree}`]);
+    return stdout.trim();
+  }
+
+  async createSyntheticCommit(
+    repoRoot: string,
+    treeSha: string,
+    parentSha: string,
+    message: string,
+  ): Promise<string> {
+    const { stdout } = await runGit(repoRoot, [
+      '-c', 'user.name=AgentOS Core',
+      '-c', 'user.email=agentos@local',
+      'commit-tree',
+      treeSha,
+      '-p',
+      parentSha,
+      '-m',
+      message,
+    ]);
+    return stdout.trim();
+  }
+
+  async pinRef(repoRoot: string, refName: string, oid: string): Promise<void> {
+    if (!refName.startsWith('refs/agentos/') || refName.includes('..') || !GIT_SHA_RE.test(oid)) {
+      throw new CoreError(422, `Invalid internal ref update: ${refName}`, 'project_scope');
+    }
+    await runGit(repoRoot, ['update-ref', refName, oid]);
+  }
+
+  /**
+   * Deterministic in-object-store 3-way merge using `git merge-tree --write-tree` (Git 2.38+).
+   * Never touches the source repo working tree, index, or HEAD.
+   */
+  async mergeTreesThreeWay(
+    repoRoot: string,
+    baseSha: string,
+    oursTreeSha: string,
+    theirsTreeSha: string,
+  ): Promise<ThreeWayMergeResult> {
+    const baseTree = await this.treeShaForCommit(repoRoot, baseSha);
+    if (theirsTreeSha === baseTree) {
+      return { ok: true, treeSha: oursTreeSha, conflicts: [], messages: [] };
+    }
+    if (oursTreeSha === baseTree) {
+      return { ok: true, treeSha: theirsTreeSha, conflicts: [], messages: [] };
+    }
+    if (oursTreeSha === theirsTreeSha) {
+      return { ok: true, treeSha: oursTreeSha, conflicts: [], messages: [] };
+    }
+
+    const oursCommit = await this.createSyntheticCommit(repoRoot, oursTreeSha, baseSha, 'agentos: merge ours');
+    const theirsCommit = await this.createSyntheticCommit(repoRoot, theirsTreeSha, baseSha, 'agentos: merge theirs');
+
+    const res = await runGitRaw(
+      repoRoot,
+      ['merge-tree', '--write-tree', `--merge-base=${baseSha}`, '-z', oursCommit, theirsCommit],
+      { allowNonZero: true, maxBuffer: 32 * 1024 * 1024 },
+    );
+
+    if (res.exitCode !== 0 && res.exitCode !== 1) {
+      throw new CoreError(
+        500,
+        `git merge-tree failed (exit=${res.exitCode}): ${res.stderr.trim() || res.stdout.slice(0, 300)}`,
+      );
+    }
+
+    const tokens = res.stdout.split('\0');
+    const treeSha = (tokens[0] ?? '').trim();
+    if (!GIT_SHA_RE.test(treeSha)) {
+      throw new CoreError(500, `git merge-tree returned unexpected tree OID: ${treeSha.slice(0, 80)}`);
+    }
+
+    if (res.exitCode === 0) {
+      return { ok: true, treeSha, conflicts: [], messages: [] };
+    }
+
+    // Parse stage entries (<mode> <oid> <stage>\t<path>) up to the empty NUL delimiter.
+    type StageEntry = { mode: string; oid: string };
+    const stagesByPath = new Map<string, { s1?: StageEntry; s2?: StageEntry; s3?: StageEntry }>();
+    let idx = 1;
+    for (; idx < tokens.length; idx += 1) {
+      const tok = tokens[idx] ?? '';
+      if (tok === '') {
+        idx += 1;
+        break;
+      }
+      const m = /^([0-7]{6}) ([a-f0-9]{40,64}) ([123])\t(.+)$/.exec(tok);
+      if (!m) continue;
+      const [, mode, oid, stage, filePath] = m;
+      if (!mode || !oid || !stage || !filePath) continue;
+      const entry = stagesByPath.get(filePath) ?? {};
+      if (stage === '1') entry.s1 = { mode, oid };
+      else if (stage === '2') entry.s2 = { mode, oid };
+      else if (stage === '3') entry.s3 = { mode, oid };
+      stagesByPath.set(filePath, entry);
+    }
+
+    // Parse informational conflict message records after the empty delimiter.
+    const messages: string[] = [];
+    const reasonByPath = new Map<string, string>();
+    const rawMsgTail = tokens.slice(idx).filter((t) => t.length > 0);
+    for (let i = 0; i < rawMsgTail.length; ) {
+      const countStr = rawMsgTail[i] ?? '';
+      const pathCount = /^[0-9]+$/.test(countStr) ? Number(countStr) : -1;
+      if (pathCount > 0 && i + pathCount + 2 < rawMsgTail.length) {
+        const msgPaths = rawMsgTail.slice(i + 1, i + 1 + pathCount);
+        const msgType = rawMsgTail[i + 1 + pathCount] ?? '';
+        const msgText = (rawMsgTail[i + 2 + pathCount] ?? '').trim();
+        const combined = msgText || msgType;
+        if (combined) messages.push(combined);
+        for (const p of msgPaths) {
+          if (p && !reasonByPath.has(p)) reasonByPath.set(p, combined);
+        }
+        i += pathCount + 3;
+      } else {
+        if (countStr.includes('CONFLICT')) messages.push(countStr.trim());
+        i += 1;
+      }
+    }
+
+    const isBlobBinary = async (oid: string): Promise<boolean> => {
+      try {
+        const buf = await runGitBuffer(repoRoot, ['cat-file', 'blob', oid], {
+          maxBuffer: 16 * 1024 * 1024,
+        });
+        return buf.subarray(0, 8000).includes(0);
+      } catch {
+        return true; // Fail closed: unreadable or oversized blob cannot be sent to text AI resolver
+      }
+    };
+
+    const conflicts: GoalConflictItem[] = [];
+    const sortedPaths = [...stagesByPath.keys()].sort((a, b) => a.localeCompare(b));
+    for (const filePath of sortedPaths) {
+      const st = stagesByPath.get(filePath)!;
+      const oursExists = Boolean(st.s2);
+      const theirsExists = Boolean(st.s3);
+      const reason = reasonByPath.get(filePath)
+        ?? messages.find((m) => m.includes(filePath))
+        ?? undefined;
+      const lowerReason = (reason ?? '').toLowerCase();
+
+      let kind: GoalConflictKind = 'text';
+      if (lowerReason.includes('file/directory') || lowerReason.includes('directory/file')) {
+        kind = 'file_directory';
+      } else if (!oursExists || !theirsExists) {
+        kind = 'modify_delete';
+      } else if (
+        st.s2!.mode === '120000'
+        || st.s3!.mode === '120000'
+        || st.s2!.mode === '160000'
+        || st.s3!.mode === '160000'
+        || (!['100644', '100755'].includes(st.s2!.mode) || !['100644', '100755'].includes(st.s3!.mode))
+      ) {
+        kind = 'mode_or_symlink';
+      } else if (
+        lowerReason.includes('binary')
+        || (await isBlobBinary(st.s2!.oid))
+        || (await isBlobBinary(st.s3!.oid))
+      ) {
+        kind = 'binary';
+      } else if (lowerReason.includes('rename/rename') || lowerReason.includes('submodule')) {
+        kind = 'other';
+      }
+
+      conflicts.push({
+        path: filePath,
+        kind,
+        oursExists,
+        theirsExists,
+        ...(reason ? { reason } : {}),
+      });
+    }
+
+    if (conflicts.length === 0) {
+      // Defensive fallback if merge-tree exited 1 without stage records
+      conflicts.push({
+        path: '(unresolved-tree)',
+        kind: 'other',
+        oursExists: true,
+        theirsExists: true,
+        reason: messages[0] ?? 'git merge-tree reported conflict without stage records',
+      });
+    }
+
+    return { ok: false, treeSha, conflicts, messages };
+  }
+
+  /**
+   * Scans `paths` inside `treeSha` for unresolved Git conflict marker lines.
+   */
+  async hasConflictMarkersInTree(
+    repoRoot: string,
+    treeSha: string,
+    paths: readonly string[],
+  ): Promise<string[]> {
+    const residual: string[] = [];
+    for (const rawPath of paths) {
+      const clean = assertSafeRepoRelPath(rawPath);
+      const content = await this.readFileFromTree(repoRoot, treeSha, clean);
+      if (content !== null && CONFLICT_MARKER_RE.test(content)) {
+        residual.push(clean);
+      }
+    }
+    return residual;
+  }
+
+  /**
+   * Produces a new tree by applying explicit `ours` / `theirs` choices for specific paths
+   * inside an isolated temporary `GIT_INDEX_FILE` (source repo index & working tree untouched).
+   */
+  async applyTreePathResolutions(
+    repoRoot: string,
+    baseTreeSha: string,
+    oursTreeSha: string,
+    theirsTreeSha: string,
+    resolutions: ReadonlyArray<{ path: string; choice: 'ours' | 'theirs' }>,
+  ): Promise<string> {
+    if (resolutions.length === 0) return baseTreeSha;
+    const tmpDir = mkdtempSync(join(tmpdir(), 'agentos-git-idx-'));
+    const indexFile = join(tmpDir, 'index');
+    const env = { GIT_INDEX_FILE: indexFile };
+    try {
+      await runGitRaw(repoRoot, ['read-tree', baseTreeSha], { env });
+      for (const r of resolutions) {
+        const clean = assertSafeRepoRelPath(r.path);
+        const srcTree = r.choice === 'ours' ? oursTreeSha : theirsTreeSha;
+        const ls = await runGitRaw(repoRoot, ['ls-tree', '-z', srcTree, '--', clean], { allowNonZero: true });
+        const line = ls.stdout.split('\0').find((t) => t.length > 0) ?? '';
+        const m = /^([0-7]{6}) (blob|commit) ([a-f0-9]{40,64})\t(.+)$/.exec(line);
+        if (m && m[1] && m[3]) {
+          await runGitRaw(repoRoot, ['update-index', '--add', '--cacheinfo', `${m[1]},${m[3]},${clean}`], { env });
+        } else {
+          await runGitRaw(repoRoot, ['update-index', '--force-remove', '--', clean], { env, allowNonZero: true });
+        }
+      }
+      const written = await runGitRaw(repoRoot, ['write-tree'], { env });
+      return written.stdout.trim();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Produces a new tree by writing UTF-8 text files into `baseTreeSha` using an isolated temp index.
+   * Used when an explicitly selected `proposal` harness resolves text merge conflicts.
+   */
+  async applyTextEditsToTree(
+    repoRoot: string,
+    baseTreeSha: string,
+    edits: ReadonlyArray<{ path: string; content: string }>,
+  ): Promise<string> {
+    if (edits.length === 0) return baseTreeSha;
+    const tmpDir = mkdtempSync(join(tmpdir(), 'agentos-git-idx-'));
+    const indexFile = join(tmpDir, 'index');
+    const env = { GIT_INDEX_FILE: indexFile };
+    try {
+      await runGitRaw(repoRoot, ['read-tree', baseTreeSha], { env });
+      for (const edit of edits) {
+        const clean = assertSafeRepoRelPath(edit.path);
+        const ls = await runGitRaw(repoRoot, ['ls-tree', '-z', baseTreeSha, '--', clean], { allowNonZero: true });
+        const existingLine = ls.stdout.split('\0').find((t) => t.length > 0) ?? '';
+        const modeMatch = /^(100644|100755) blob /.exec(existingLine);
+        const mode = modeMatch?.[1] ?? '100644';
+        const hashed = await runGitRaw(repoRoot, ['hash-object', '-w', '--stdin'], {
+          input: Buffer.from(edit.content, 'utf8'),
+        });
+        const oid = hashed.stdout.trim();
+        await runGitRaw(repoRoot, ['update-index', '--add', '--cacheinfo', `${mode},${oid},${clean}`], { env });
+      }
+      const written = await runGitRaw(repoRoot, ['write-tree'], { env });
+      return written.stdout.trim();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined);
+    }
   }
 }

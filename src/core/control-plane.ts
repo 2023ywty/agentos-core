@@ -76,6 +76,10 @@ export interface SubmitTaskInput {
   agentVersion?: number;
   harnessId?: string;
   sessionId?: string;
+  /** Internal override (e.g. Goal Team nodes & conflict resolvers sharing frozen `goal.base_sha`). */
+  approvalBaseOverride?: string;
+  /** Internal override for initial `task_runs.run_base` (must satisfy `assertBaseLineage` against approval base). */
+  runBaseOverride?: string;
 }
 
 export interface ForkVariantInput {
@@ -238,8 +242,16 @@ export class ControlPlane {
 
   async submitTask(input: SubmitTaskInput, idempotencyKey: string): Promise<{ taskId: string; runId: string; sessionId: string }> {
     const project = this.projects.get(input.projectId);
-    const headSha = await this.ledger.headSha(project.workspace_root);
-    const result = this.enqueueTaskWithBase(input, idempotencyKey, headSha);
+    const headSha = input.approvalBaseOverride && input.runBaseOverride
+      ? input.approvalBaseOverride
+      : await this.ledger.headSha(project.workspace_root);
+    const approvalBase = input.approvalBaseOverride ?? headSha;
+    const runBase = input.runBaseOverride ?? approvalBase;
+    if (runBase !== approvalBase) {
+      const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
+      await this.ledger.assertBaseLineage(project.workspace_root, acceptanceKind, approvalBase, runBase);
+    }
+    const result = this.enqueueTaskWithBase(input, idempotencyKey, approvalBase, runBase);
     this.kick();
     return result;
   }
@@ -363,6 +375,7 @@ export class ControlPlane {
     input: SubmitTaskInput,
     idempotencyKey: string,
     baseSha: string,
+    runBaseSha: string = baseSha,
   ): { taskId: string; runId: string; sessionId: string } {
     const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
     const scopedPaths = validateScopedPaths(input.paths ?? [], acceptanceKind === 'evidence-review');
@@ -454,7 +467,7 @@ export class ControlPlane {
         project.id,
         taskId,
         sessionId,
-        baseSha,
+        runBaseSha,
         harness.harnessId,
         harness.version,
         input.description.trim(),

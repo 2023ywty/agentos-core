@@ -343,6 +343,23 @@ const Schemas = {
   goalAccept: z.object({
     decidedBy: z.string().trim().min(1).max(120).default('owner'),
   }).strict(),
+  goalApplyBranch: z.object({
+    branchName: z.string().trim().min(1).max(80).optional(),
+  }).strict(),
+  goalReduce: z.object({
+    resolverHarnessId: z.string().trim().min(1).max(64).optional(),
+    instruction: z.string().max(8_000).optional(),
+    excludeNodeIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    includeNodeIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    resolutions: z.array(z.object({
+      path: z.string().trim().min(1).max(400),
+      choice: z.enum(['ours', 'theirs']),
+    }).strict()).max(100).optional(),
+  }).strict(),
+  goalFixTruth: z.object({
+    harnessId: z.string().trim().min(1).max(64).optional(),
+    instruction: z.string().max(8_000).optional(),
+  }).strict(),
 };
 
 function safeEquals(candidate: string | undefined, expected: string): boolean {
@@ -1033,6 +1050,52 @@ export async function startServer(
       match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/skip$/.exec(path);
       if (method === 'POST' && match) {
         const detail = await core.goals.skipNode(match[1]!, match[2]!);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/diff$/.exec(path);
+      if (method === 'GET' && match) {
+        const diff = await core.goals.getGoalDiff(match[1]!);
+        sendJson(res, 200, diff, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/patch$/.exec(path);
+      if (method === 'GET' && match) {
+        const exported = await core.goals.exportGoalPatch(match[1]!);
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${exported.filename}"`,
+          'X-Request-Id': requestId,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        });
+        res.end(exported.patch, 'utf8');
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/apply-branch$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalApplyBranch);
+        const applied = await core.goals.applyGoalToBranch(match[1]!, input.branchName);
+        sendJson(res, 200, applied, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/reduce$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalReduce);
+        const detail = await core.goals.reduceGoal(match[1]!, input);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/fix-truth$/.exec(path);
+      if (method === 'POST' && match) {
+        const input = await readJsonBody(req, Schemas.goalFixTruth);
+        const detail = await core.goals.fixGoalTruth(match[1]!, input);
+        sendJson(res, 200, detail, requestId);
+        return;
+      }
+      match = /^\/api\/v1\/goals\/([^/]+)\/verify$/.exec(path);
+      if (method === 'POST' && match) {
+        const detail = await core.goals.verifyGoalTruth(match[1]!);
         sendJson(res, 200, detail, requestId);
         return;
       }
