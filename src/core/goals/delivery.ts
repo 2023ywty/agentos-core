@@ -1,17 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { CoreError } from '../../domain/errors.js';
 import type {
+  BlindReviewRecord,
+  EvalCheckResult,
+  EvalCheckSpec,
   GoalMergeAttemptDetail,
   GoalNodeRow,
   GoalRow,
   GoalTotalTruthSummary,
   TaskRunRow,
+  TruthNegativeScope,
   TruthVerdictLevel,
   WriteEnforcementMode,
 } from '../../domain/types.js';
 import { sanitizeErrorForAgent } from '../../runtime/log-rotator.js';
+import { buildDefaultArtifactChecks, buildGroundedReworkNote } from '../artifact-verifier.js';
+import {
+  mergeBlindReviewPolicy,
+  resolveModelFamily,
+  runBlindReview,
+  shouldTriggerBlindReview,
+} from '../blind-reviewer.js';
 import type { ControlPlane } from '../control-plane.js';
-import { computeTruthVerdict, evaluateChecksAgainstSnapshot } from '../truth-grader.js';
+import {
+  collectProtectedTestBaseOids,
+  computeContractDigest,
+  computeEvaluatorDigest,
+  computeTruthVerdict,
+  computeVerdictDigest,
+  evaluateChecksAgainstSnapshot,
+  findModifiedProtectedTests,
+} from '../truth-grader.js';
 import { collectExcludedNodeIds } from './queries.js';
 import {
   combineWriteEnforcement,
@@ -21,6 +40,7 @@ import {
 } from './resolver-runner.js';
 import {
   classifyRunAudits,
+  parseBudget,
   readGoalMergeAttempts,
   readGoalNodes,
   readGoalOrThrow,
@@ -31,6 +51,29 @@ import {
 } from './shared.js';
 import { buildSummaryMarkdown } from './summary.js';
 
+function collectAuthorFamilies(
+  core: ControlPlane,
+  nodes: readonly GoalNodeRow[],
+  resolverRunIds: readonly string[] = [],
+): Array<string | null> {
+  const familyById = new Map<string, string | null>(
+    core.harnesses.list().map((h) => [h.harnessId, resolveModelFamily(h.policy)]),
+  );
+  const harnessIds = new Set<string>();
+  for (const n of nodes) {
+    if (n.harness_id) harnessIds.add(n.harness_id);
+  }
+  for (const rid of resolverRunIds) {
+    const row = core.storage.db.prepare('SELECT harness_id FROM task_runs WHERE id = ?').get(rid) as { harness_id: string } | undefined;
+    if (row?.harness_id) harnessIds.add(row.harness_id);
+  }
+  const seen = new Set<string | null>();
+  for (const hid of harnessIds) {
+    seen.add(familyById.get(hid) ?? null);
+  }
+  return [...seen];
+}
+
 export async function evaluateGoalTotalTruth(
   core: ControlPlane,
   now: () => number,
@@ -39,8 +82,15 @@ export async function evaluateGoalTotalTruth(
   mergedNodes: readonly GoalNodeRow[],
   resolverRunIds: readonly string[],
   writeEnforcement: WriteEnforcementMode,
+  options: { runBlindReview?: boolean; reviewerHarnessId?: string | null; skipBlindReview?: boolean } = {},
 ): Promise<GoalTotalTruthSummary> {
   const { project, profile } = core.projects.getTruthProfile(goal.project_id);
+  const budget = parseBudget(goal.budget_json, 4);
+  const effectiveBlindPolicy = mergeBlindReviewPolicy(profile.blindReview, budget.blindReview);
+  const effectiveProfile = {
+    ...profile,
+    ...(effectiveBlindPolicy ? { blindReview: effectiveBlindPolicy } : {}),
+  };
   const startTs = now();
 
   const diffText = await core.ledger.diffFromRunBase(project.workspace_root, goal.base_sha, mergedTreeSha);
@@ -65,6 +115,18 @@ export async function evaluateGoalTotalTruth(
   }
   const ignoredTouched = [...ignoredSet].sort();
 
+  const baseEntries = profile.protectedTestPaths.length > 0 || profile.checks.some((c) => c.kind === 'artifact_paths_exist')
+    ? await core.ledger.listTreeEntries(project.workspace_root, goal.base_sha)
+    : new Map<string, string>();
+  const targetEntries = profile.checks.some((c) => c.kind === 'artifact_paths_exist')
+    ? (changedFiles.length === 0 ? baseEntries : await core.ledger.listTreeEntries(project.workspace_root, mergedTreeSha))
+    : undefined;
+  const protectedTestBaseOids = collectProtectedTestBaseOids(baseEntries, profile.protectedTestPaths);
+  const changedWithStatus = profile.protectedTestPaths.length > 0 && changedFiles.length > 0
+    ? await core.ledger.listChangedFilesWithStatus(project.workspace_root, goal.base_sha, mergedTreeSha)
+    : [];
+  const modifiedProtectedTests = findModifiedProtectedTests(changedWithStatus, profile.protectedTestPaths);
+
   const results = profile.checks.length > 0
     ? await evaluateChecksAgainstSnapshot({
         ledger: core.ledger,
@@ -75,16 +137,79 @@ export async function evaluateGoalTotalTruth(
         checks: profile.checks,
         fallbackScopePaths: [],
         allowUnscopedPathsPass: true,
+        treeEntries: targetEntries,
       })
     : [];
 
+  let blindReview: BlindReviewRecord | null = null;
+  const autoTrigger = !options.skipBlindReview && shouldTriggerBlindReview(effectiveBlindPolicy, {
+    scope: 'goal_post_merge',
+    touchedSensitive: false,
+    touchedProtectedTests: modifiedProtectedTests.length > 0,
+  });
+  if (options.runBlindReview || autoTrigger) {
+    const pinned = options.reviewerHarnessId !== undefined
+      ? options.reviewerHarnessId
+      : (effectiveBlindPolicy?.reviewerHarnessId ?? null);
+    blindReview = await runBlindReview(
+      { harnesses: core.harnesses.list(), adapters: core.adapters, ledger: core.ledger, blobs: core.blobs, now },
+      {
+        deliveryMode: 'code',
+        title: goal.title,
+        contractDescription: goal.objective,
+        acceptance: mergedNodes.map((n) => `[${n.node_key}] ${n.deliverable || n.title}`).join('; '),
+        scopePaths: [],
+        changedFiles,
+        diffText,
+        tier1Results: results,
+        modifiedProtectedTests,
+        workspaceRoot: project.workspace_root,
+        baseSha: goal.base_sha,
+        targetTreeSha: mergedTreeSha,
+        authorFamilies: collectAuthorFamilies(core, mergedNodes, resolverRunIds),
+        pinnedReviewerHarnessId: pinned,
+        round: 1,
+      },
+    );
+  }
+
   const computed = computeTruthVerdict({
-    profile,
+    profile: effectiveProfile,
     results,
     changedFiles,
     ignoredTouched,
     auditDenialCount: hardDenialTotal,
     writeEnforcement,
+    modifiedProtectedTests,
+    protectedTestsLocked: protectedTestBaseOids.length,
+    blindReview,
+  });
+  const contractDigest = computeContractDigest({
+    kind: 'goal',
+    title: goal.title,
+    description: goal.objective,
+    baseSha: goal.base_sha,
+  });
+  const evaluatorDigest = computeEvaluatorDigest({
+    checks: profile.checks,
+    sensitivePaths: profile.sensitivePaths,
+    protectedTestPaths: profile.protectedTestPaths,
+    protectedTestBaseOids,
+    blindReview: effectiveBlindPolicy ?? null,
+    allowBypassGreen: profile.allowBypassGreen,
+  });
+  const verdictDigest = computeVerdictDigest({
+    targetId: goal.id,
+    treeSha: mergedTreeSha,
+    verdict: computed.verdict,
+    passedChecks: computed.passedChecks,
+    totalChecks: computed.totalChecks,
+    reasons: computed.reasons,
+    results,
+    contractDigest,
+    evaluatorDigest,
+    negativeScope: computed.negativeScope,
+    blindReview,
   });
 
   return {
@@ -97,6 +222,222 @@ export async function evaluateGoalTotalTruth(
     changedFiles,
     ignoredTouched,
     writeEnforcement,
+    verdictDigest,
+    contractDigest,
+    evaluatorDigest,
+    negativeScope: computed.negativeScope,
+    blindReview,
+    durationMs: Math.max(0, now() - startTs),
+    evaluatedAt: now(),
+  };
+}
+
+/**
+ * Honest `green` gate for artifact-only and zero-change workspace Goals (Decision D4).
+ * Never emits a hollow `green`: requires every non-skipped deliverable node to pass independent
+ * host checks (default `artifact_min_structure` + `artifact_paths_exist` for `artifact` nodes)
+ * OR a passing Tier 2 heterogeneous blind review; otherwise degrades honestly to `amber (unverified_no_checks)`.
+ */
+export async function evaluateNonWorkspaceGoalTruth(
+  core: ControlPlane,
+  now: () => number,
+  goal: GoalRow,
+  nodes: readonly GoalNodeRow[],
+  options: { runBlindReview?: boolean; reviewerHarnessId?: string | null; skipBlindReview?: boolean } = {},
+): Promise<GoalTotalTruthSummary> {
+  const { project, profile } = core.projects.getTruthProfile(goal.project_id);
+  const budget = parseBudget(goal.budget_json, 4);
+  const effectiveBlindPolicy = mergeBlindReviewPolicy(profile.blindReview, budget.blindReview);
+  const startTs = now();
+  const baseTreeSha = await core.ledger.treeShaForCommit(project.workspace_root, goal.base_sha);
+  const baseEntries = await core.ledger.listTreeEntries(project.workspace_root, baseTreeSha);
+  const protectedTestBaseOids = collectProtectedTestBaseOids(baseEntries, profile.protectedTestPaths);
+
+  const deliverableNodes = nodes.filter((n) => n.state === 'succeeded' || n.state === 'degraded');
+  const results: EvalCheckResult[] = [];
+  const redReasons: string[] = [];
+  const amberReasons: string[] = [];
+  const unverifiedNodeKeys: string[] = [];
+  let commandsExecuted = false;
+  let quoteCheckPartial = false;
+
+  for (const n of deliverableNodes) {
+    const existing = n.latest_run_id ? core.getRunTruthVerdict(n.latest_run_id) : null;
+    if (existing && (existing.totalChecks > 0 || existing.blindReview?.status === 'passed')) {
+      for (const r of existing.results) {
+        results.push({ ...r, detail: `[${n.node_key}] ${r.detail}` });
+        if (r.kind === 'command') commandsExecuted = true;
+        if (r.meta?.partial) quoteCheckPartial = true;
+      }
+      if (existing.verdict === 'red') {
+        redReasons.push(...existing.reasons.map((r) => `${n.node_key}:${r}`));
+      } else if (existing.verdict === 'amber') {
+        amberReasons.push(...existing.reasons.map((r) => `${n.node_key}:${r}`));
+      }
+      continue;
+    }
+
+    if (n.output_mode === 'artifact' && (n.artifact_text ?? '').trim().length > 0) {
+      let nodeChecks: EvalCheckSpec[] = [];
+      try {
+        const parsed = JSON.parse(n.checks_json) as unknown;
+        if (Array.isArray(parsed)) nodeChecks = parsed as EvalCheckSpec[];
+      } catch { nodeChecks = []; }
+      const defaultChecks = buildDefaultArtifactChecks(nodeChecks);
+      const artResults = await evaluateChecksAgainstSnapshot({
+        ledger: core.ledger,
+        workspaceRoot: project.workspace_root,
+        runBase: goal.base_sha,
+        resultTreeSha: baseTreeSha,
+        diff: { diff: '', changedFiles: [], ignoredTouched: [] },
+        checks: defaultChecks,
+        fallbackScopePaths: [],
+        allowUnscopedPathsPass: true,
+        artifactText: n.artifact_text ?? '',
+        treeEntries: baseEntries,
+      });
+      for (const r of artResults) {
+        results.push({ ...r, detail: `[${n.node_key}] ${r.detail}` });
+        if (!r.passed) redReasons.push(`check_failed:${r.kind}`);
+        if (r.meta?.partial) quoteCheckPartial = true;
+      }
+    } else {
+      unverifiedNodeKeys.push(n.node_key);
+      if (existing?.verdict === 'red') {
+        redReasons.push(...existing.reasons.map((r) => `${n.node_key}:${r}`));
+      }
+    }
+  }
+
+  let blindReview: BlindReviewRecord | null = null;
+  const autoTrigger = !options.skipBlindReview && shouldTriggerBlindReview(effectiveBlindPolicy, {
+    scope: 'goal_post_merge',
+    touchedSensitive: false,
+    touchedProtectedTests: false,
+  });
+  if ((options.runBlindReview || autoTrigger) && deliverableNodes.length > 0) {
+    const combinedArtifact = deliverableNodes
+      .map((n) => `## [${n.node_key}] ${n.title}\n${(n.artifact_text ?? '').trim() || '(empty)'}`)
+      .join('\n\n');
+    const pinned = options.reviewerHarnessId !== undefined
+      ? options.reviewerHarnessId
+      : (effectiveBlindPolicy?.reviewerHarnessId ?? null);
+    blindReview = await runBlindReview(
+      { harnesses: core.harnesses.list(), adapters: core.adapters, ledger: core.ledger, blobs: core.blobs, now },
+      {
+        deliveryMode: 'artifact',
+        title: goal.title,
+        contractDescription: goal.objective,
+        acceptance: deliverableNodes.map((n) => `[${n.node_key}] ${n.deliverable || n.title}`).join('; '),
+        scopePaths: [],
+        changedFiles: [],
+        artifactText: combinedArtifact,
+        tier1Results: results,
+        workspaceRoot: project.workspace_root,
+        baseSha: goal.base_sha,
+        targetTreeSha: baseTreeSha,
+        authorFamilies: collectAuthorFamilies(core, deliverableNodes),
+        pinnedReviewerHarnessId: pinned,
+        round: 1,
+      },
+    );
+  }
+
+  const blindPassed = Boolean(
+    blindReview
+    && blindReview.status === 'passed'
+    && blindReview.approved
+    && blindReview.p0Count === 0
+    && blindReview.mechanicalCheckPassed,
+  );
+  if (blindReview) {
+    if (blindReview.status === 'failed_p0') redReasons.push(`blind_review_p0:${blindReview.p0Count}`);
+    else if (blindReview.status === 'failed_p1') amberReasons.push(`blind_review_p1:${blindReview.p1Count}`);
+    else if (blindReview.status === 'same_model_family') amberReasons.push('same_model_family');
+    else if (blindReview.status === 'rejected_invalid_verdict') amberReasons.push('blind_review_invalid_verdict');
+    else if (blindReview.status === 'error') amberReasons.push('blind_review_error');
+  }
+
+  if (nodes.some((n) => n.state === 'degraded' || n.state === 'blocked_safety')) {
+    amberReasons.push('node_degraded');
+  }
+  if (nodes.some((n) => n.state === 'skipped' && n.criticality === 'critical')) {
+    amberReasons.push('critical_node_skipped');
+  }
+  if ((deliverableNodes.length === 0 || results.length === 0 || unverifiedNodeKeys.length > 0) && !blindPassed) {
+    amberReasons.push('unverified_no_checks');
+  }
+
+  const passedChecks = results.filter((r) => r.passed).length;
+  const totalChecks = results.length;
+  let verdict: TruthVerdictLevel;
+  let reasons: string[];
+  if (redReasons.length > 0) {
+    verdict = 'red';
+    reasons = [...new Set([...redReasons, ...amberReasons])];
+  } else if (amberReasons.length > 0) {
+    verdict = 'amber';
+    reasons = [...new Set(amberReasons)];
+  } else {
+    verdict = 'green';
+    reasons = totalChecks > 0
+      ? (blindPassed ? ['all_checks_passed', 'blind_review_passed'] : ['all_checks_passed'])
+      : ['blind_review_passed'];
+  }
+
+  const negativeScope: TruthNegativeScope = {
+    commandsExecuted,
+    binaryInspected: Boolean(blindReview?.negativeScopeFlags.binaryInspected),
+    fullRepoRead: Boolean(blindReview?.negativeScopeFlags.fullRepoRead),
+    blindReviewRun: Boolean(blindReview && blindReview.status !== 'same_model_family'),
+    quoteCheckPartial,
+    protectedTestsLocked: protectedTestBaseOids.length,
+    modifiedProtectedTestCount: 0,
+    ...(blindReview?.negativeScopeFlags.diffTruncated ? { diffTruncated: true } : {}),
+  };
+  const contractDigest = computeContractDigest({
+    kind: 'goal',
+    title: goal.title,
+    description: goal.objective,
+    baseSha: goal.base_sha,
+  });
+  const evaluatorDigest = computeEvaluatorDigest({
+    checks: profile.checks,
+    sensitivePaths: profile.sensitivePaths,
+    protectedTestPaths: profile.protectedTestPaths,
+    protectedTestBaseOids,
+    blindReview: effectiveBlindPolicy ?? null,
+    allowBypassGreen: profile.allowBypassGreen,
+  });
+  const verdictDigest = computeVerdictDigest({
+    targetId: goal.id,
+    treeSha: baseTreeSha,
+    verdict,
+    passedChecks,
+    totalChecks,
+    reasons,
+    results,
+    contractDigest,
+    evaluatorDigest,
+    negativeScope,
+    blindReview,
+  });
+
+  return {
+    treeSha: baseTreeSha,
+    verdict,
+    passedChecks,
+    totalChecks,
+    reasons,
+    results,
+    changedFiles: [],
+    ignoredTouched: [],
+    writeEnforcement: 'readonly-proposal',
+    verdictDigest,
+    contractDigest,
+    evaluatorDigest,
+    negativeScope,
+    blindReview,
     durationMs: Math.max(0, now() - startTs),
     evaluatedAt: now(),
   };
@@ -140,6 +481,18 @@ export async function runGoalTruthFix(params: {
   const failedLines = prevTruth
     ? prevTruth.results.filter((r) => !r.passed).map((r) => `- [${r.kind}] ${sanitizeErrorForAgent(r.detail, 400)}`)
     : ['(no prior truth results recorded)'];
+  const groundedBlindNote = prevTruth?.blindReview && prevTruth.blindReview.findings.length > 0
+    ? await buildGroundedReworkNote({
+        headline: 'Tier 2 post-merge blind review findings to address:',
+        failureDetail: prevTruth.blindReview.summary,
+        checkResults: prevTruth.results,
+        blindReview: prevTruth.blindReview,
+        ledger: core.ledger,
+        workspaceRoot: project.workspace_root,
+        treeSha: baseMergedTree,
+        maxChars: 3_000,
+      })
+    : '';
   const nodeLines = nodes
     .filter((n) => n.state === 'succeeded')
     .map((n) => `- [${n.node_key}] ${n.title}: ${n.deliverable || n.objective.slice(0, 160)}`);
@@ -147,11 +500,12 @@ export async function runGoalTruthFix(params: {
     `# Goal Integration Truth Fix: ${goal.title}`,
     goal.objective.slice(0, 1000),
     '',
-    'The Git 3-way merge succeeded cleanly, but project-level total truth checks failed (semantic integration issue).',
+    'The Git 3-way merge succeeded cleanly, but project-level total truth or Tier 2 blind review flagged defects.',
     'Fix the integration failures directly with minimal, focused changes.',
     '',
     '## Failed Truth Checks',
     ...failedLines,
+    ...(groundedBlindNote ? ['', groundedBlindNote] : []),
     '',
     '## Merged Sub-Goals',
     ...nodeLines,
@@ -300,25 +654,36 @@ export async function reverifyGoalTotalTruth(
   now: () => number,
   getGoalDetail: (goalId: string) => GoalDetailView,
   goalId: string,
+  options: { runBlindReview?: boolean; reviewerHarnessId?: string | null } = {},
 ): Promise<GoalDetailView> {
   const goal = readGoalOrThrow(core, goalId);
-  if (!goal.merged_tree_sha) throw new CoreError(409, 'Goal has no merged_tree_sha to verify');
   const nodes = readGoalNodes(core, goalId);
   const attempts = readGoalMergeAttempts(core, goalId);
+  const hasDeliverable = Boolean(goal.merged_tree_sha)
+    || nodes.some((n) => n.state === 'succeeded' || n.state === 'degraded');
+  if (!hasDeliverable) {
+    throw new CoreError(409, 'Goal has no merged_tree_sha or deliverable node output to verify');
+  }
   const prevWe: WriteEnforcementMode =
-    [...attempts].reverse().find((a) => a.parsedDetail?.writeEnforcement)?.parsedDetail?.writeEnforcement ?? 'client-fenced';
+    [...attempts].reverse().find((a) => a.parsedDetail?.writeEnforcement)?.parsedDetail?.writeEnforcement
+    ?? (goal.merged_tree_sha ? 'client-fenced' : 'readonly-proposal');
   const mergedNodes = nodes.filter((n) => n.state === 'succeeded' && n.output_mode === 'workspace' && Boolean(n.result_tree_sha));
   const resolverIds = attempts.map((a) => a.resolver_run_id).filter((id): id is string => Boolean(id));
-  const totalTruth = await evaluateGoalTotalTruth(core, now, goal, goal.merged_tree_sha, mergedNodes, resolverIds, prevWe);
 
-  insertMergeAttempt(core, now, goalId, 'deterministic', 'succeeded', [], goal.merged_tree_sha, {
+  const totalTruth = goal.merged_tree_sha
+    ? await evaluateGoalTotalTruth(core, now, goal, goal.merged_tree_sha, mergedNodes, resolverIds, prevWe, options)
+    : await evaluateNonWorkspaceGoalTruth(core, now, goal, nodes, options);
+
+  insertMergeAttempt(core, now, goalId, 'deterministic', 'succeeded', [], goal.merged_tree_sha ?? totalTruth.treeSha, {
     phase: 'total_truth',
     mergedNodeIds: mergedNodes.map((m) => m.id),
     mergedNodeKeys: mergedNodes.map((m) => m.node_key),
     excludedNodeIds: collectExcludedNodeIds(nodes),
-    writeEnforcement: prevWe,
+    writeEnforcement: totalTruth.writeEnforcement,
     totalTruth,
-    message: `Manual total truth re-check: ${totalTruth.verdict} (${totalTruth.passedChecks}/${totalTruth.totalChecks})`,
+    message: options.runBlindReview
+      ? `Post-merge Tier 2 blind review: ${totalTruth.blindReview?.status ?? 'none'} -> ${totalTruth.verdict} (${totalTruth.passedChecks}/${totalTruth.totalChecks})`
+      : `Manual total truth re-check: ${totalTruth.verdict} (${totalTruth.passedChecks}/${totalTruth.totalChecks})`,
   });
 
   const hasDegraded = nodes.some((n) => n.state === 'degraded' || n.state === 'blocked_safety');
@@ -329,8 +694,26 @@ export async function reverifyGoalTotalTruth(
       ? 'amber'
       : 'green';
   const summaryMd = buildSummaryMarkdown({ ...goal, verdict }, nodes, readGoalMergeAttempts(core, goalId), totalTruth);
-  core.storage.db.prepare('UPDATE goals SET verdict = ?, summary_markdown = ?, version = version + 1 WHERE id = ?')
-    .run(verdict, summaryMd, goalId);
+  // Post-merge Goal blind review NEVER auto-edits whole repo; stays parked in review_required (Decision D5).
+  core.storage.transaction(() => {
+    core.storage.db.prepare('UPDATE goals SET verdict = ?, summary_markdown = ?, version = version + 1 WHERE id = ?')
+      .run(verdict, summaryMd, goalId);
+    if (options.runBlindReview) {
+      core.events.emit({
+        type: 'goal.blind_reviewed',
+        projectId: goal.project_id,
+        payload: {
+          goalId,
+          verdict,
+          verdictDigest: totalTruth.verdictDigest ?? null,
+          blindReviewStatus: totalTruth.blindReview?.status ?? null,
+          reviewerHarnessId: totalTruth.blindReview?.reviewerHarnessId ?? null,
+          p0Count: totalTruth.blindReview?.p0Count ?? 0,
+          p1Count: totalTruth.blindReview?.p1Count ?? 0,
+        },
+      });
+    }
+  });
 
   return getGoalDetail(goalId);
 }

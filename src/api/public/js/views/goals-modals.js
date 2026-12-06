@@ -6,6 +6,7 @@
 
 import { api } from '../api.js';
 import {
+  clear,
   closeModal,
   el,
   formatDuration,
@@ -221,19 +222,45 @@ export function openConfirmArtifactModal(goalId, node) {
       ])
     : null;
 
+  const adjCatSel = el('select', {}, [
+    el('option', { value: 'process_violation', text: 'process_violation（流程违规：产物有效但缺检查/旁路告警）' }),
+    el('option', { value: 'accepted_risk', text: 'accepted_risk（风险已评估并接受）' }),
+    el('option', { value: 'business_defect', text: 'business_defect（已知业务缺陷·带限继续）' }),
+  ]);
+  const adjLimitsInput = el('input', {
+    type: 'text',
+    placeholder: '可选：已知局限 (knownLimits)，如“待下游补全单测”',
+  });
+  const adjRationaleInput = el('input', {
+    type: 'text',
+    placeholder: '可选：人工确认理由 (rationale)',
+  });
+  const showAdj = node.truthVerdict === 'amber' || node.truthVerdict === 'red' || !node.truthVerdict || node.advisoryAuditOnly;
+  const adjBlock = showAdj
+    ? el('div', { class: 'adjudication-box stack-xs' }, [
+        el('strong', { class: 'text-sm', text: `⚖️ 非破坏性人工裁决（原真值：${node.truthVerdict ?? 'unverified'}，绝不原地篡改）` }),
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '裁决分类' }), adjCatSel]),
+        el('div', { class: 'form-grid-2' }, [
+          el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '已知局限（可选）' }), adjLimitsInput]),
+          el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '确认理由（可选）' }), adjRationaleInput]),
+        ]),
+      ])
+    : null;
+
   const errEl = el('p', { class: 'inline-error hidden', role: 'alert' });
   const submitBtn = el('button', { type: 'submit', class: 'btn btn-primary', text: '确认产物并继续团队推进' });
 
   const form = el('form', { class: 'stack-md' }, [
     el('p', {
       class: 'muted text-sm',
-      text: '确认后将立即同步放行下游依赖节点；若所选 Run 已 succeeded 且工作台处于待验收状态，将自动同步完成工作台验收。',
+      text: '确认后将立即同步放行下游依赖节点，并在 run_adjudications 追加不可变裁决记录（不改写原 run_truth_verdicts）。',
     }),
     auditBox,
     el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '采用哪个 Run 的产物' }), runSelect]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '确认后节点状态' }), markAsSelect]),
     ]),
+    adjBlock,
     el('label', { class: 'field' }, [
       el('span', { class: 'field-label', text: `产物摘要（留空则沿用所选 Run 原文，当前 ${textArea.value.length} 字）` }),
       textArea,
@@ -255,6 +282,13 @@ export function openConfirmArtifactModal(goalId, node) {
       const editedText = textArea.value.trim();
       if (editedText !== (node.artifact_text ?? '').trim() || !runSelect.value) {
         if (editedText) body.artifactText = editedText;
+      }
+      if (showAdj) {
+        body.adjudication = {
+          category: adjCatSel.value,
+          knownLimits: adjLimitsInput.value.trim() || undefined,
+          rationale: adjRationaleInput.value.trim() || undefined,
+        };
       }
       const updated = await api(
         `/api/v1/goals/${encodeURIComponent(goalId)}/nodes/${encodeURIComponent(node.id)}/confirm`,
@@ -562,6 +596,65 @@ export function openNewGoalModal(onCreated) {
     placeholder: '留空 = 仅观测不熔断',
   });
   const autoPlanCheck = el('input', { type: 'checkbox' });
+  const blindOverrideSel = el('select', {}, [
+    el('option', { value: 'inherit', text: '继承项目真值策略（默认）' }),
+    el('option', { value: 'goal_only', text: '本 Goal 开启合后异构盲审 (goal_only)' }),
+    el('option', { value: 'always', text: '本 Goal 全节点+合后异构盲审 (always)' }),
+    el('option', { value: 'off', text: '本 Goal 显式关闭异构盲审' }),
+  ]);
+
+  // Optional zero-LLM lightweight ProblemFramer pre-check (1-click skip, zero mandatory delay)
+  const framerBox = el('div', { class: 'banner banner-warn stack-xs hidden', dataset: { panel: 'problem-framer' } });
+  let framerSkipped = false;
+  const runFramerCheck = async () => {
+    const title = titleInput.value.trim();
+    const objective = objectiveArea.value.trim();
+    if (!title && !objective) {
+      toast('请先填写目标标题或描述后再预检', 'warn');
+      return null;
+    }
+    try {
+      const res = await api('/api/v1/goals/frame', {
+        method: 'POST',
+        body: { title, objective },
+      });
+      clear(framerBox);
+      if (res.ready) {
+        framerBox.className = 'banner banner-info stack-xs';
+        framerBox.appendChild(el('strong', { class: 'text-sm', text: '✅ 出题预检通过：目标描述已包含较清晰的范围与验收线索。' }));
+      } else {
+        framerBox.className = 'banner banner-warn stack-xs';
+        framerBox.appendChild(el('div', { class: 'row-between' }, [
+          el('strong', { class: 'text-sm', text: `💡 出题预检建议（${res.suggestions.length} 条 · 可一键跳过）` }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            dataset: { action: 'framer-skip' },
+            text: '一键跳过',
+            onClick: () => {
+              framerSkipped = true;
+              framerBox.classList.add('hidden');
+            },
+          }),
+        ]));
+        for (const s of res.suggestions) {
+          framerBox.appendChild(el('div', { class: 'text-sm', text: `• ${s.label}：${s.promptHint}` }));
+        }
+      }
+      framerBox.classList.remove('hidden');
+      return res;
+    } catch (err) {
+      toast(err.message || '出题预检失败', 'danger');
+      return null;
+    }
+  };
+  const frameBtn = el('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-sm',
+    dataset: { action: 'goal-frame' },
+    text: '出题预检（可选）',
+    onClick: () => { void runFramerCheck(); },
+  });
 
   const errEl = el('p', { class: 'inline-error hidden', role: 'alert' });
   const submitBtn = el('button', { type: 'submit', class: 'btn btn-primary', text: '创建目标' });
@@ -569,7 +662,14 @@ export function openNewGoalModal(onCreated) {
   const form = el('form', { class: 'stack-md' }, [
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '所属项目' }), projectSelect]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '目标标题' }), titleInput]),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '目标描述与约束' }), objectiveArea]),
+    el('label', { class: 'field' }, [
+      el('div', { class: 'row-between' }, [
+        el('span', { class: 'field-label', text: '目标描述与约束' }),
+        frameBtn,
+      ]),
+      objectiveArea,
+    ]),
+    framerBox,
     el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Commander 规划 Harness' }), plannerSelect]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '冲突解决 Harness（可选）' }), resolverSelect]),
@@ -584,9 +684,15 @@ export function openNewGoalModal(onCreated) {
         wallMinInput,
       ]),
     ]),
-    el('label', { class: 'field' }, [
-      el('span', { class: 'field-label', text: '费用熔断上限（USD，留空 = 仅观测）' }),
-      maxCostUsdInput,
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [
+        el('span', { class: 'field-label', text: '费用熔断上限（USD，留空 = 仅观测）' }),
+        maxCostUsdInput,
+      ]),
+      el('label', { class: 'field' }, [
+        el('span', { class: 'field-label', text: 'Tier 2 异构盲审（Goal 级覆盖）' }),
+        blindOverrideSel,
+      ]),
     ]),
     el('label', { class: 'goal-dep-chip' }, [
       autoPlanCheck,
@@ -609,10 +715,17 @@ export function openNewGoalModal(onCreated) {
       errEl.classList.remove('hidden');
       return;
     }
+    void framerSkipped;
     const wallMin = Number(wallMinInput.value);
     const maxWallMs = wallMin === 0 ? 0 : Math.max(60_000, Math.round((wallMin || 120) * 60_000));
     const costRaw = maxCostUsdInput.value.trim();
     const maxCostMicroUsd = costRaw !== '' && Number(costRaw) > 0 ? Math.round(Number(costRaw) * 1_000_000) : null;
+    const brMode = blindOverrideSel.value;
+    const blindReview = brMode === 'off'
+      ? { enabled: false }
+      : brMode === 'goal_only' || brMode === 'always'
+        ? { enabled: true, trigger: brMode }
+        : undefined;
 
     submitBtn.disabled = true;
     submitBtn.textContent = autoPlanCheck.checked ? '创建并拆解中...' : '创建中...';
@@ -629,6 +742,7 @@ export function openNewGoalModal(onCreated) {
             goalMaxSlots: Number(slotsInput.value) || defaultSlots,
             maxWallMs,
             maxCostMicroUsd,
+            ...(blindReview ? { blindReview } : {}),
           },
           autoPlan: autoPlanCheck.checked,
         },
@@ -651,4 +765,73 @@ export function openNewGoalModal(onCreated) {
   });
 
   openModal('新建多 Agent 目标团队', form);
+}
+
+/** Non-destructive adjudication modal when accepting an `amber` or `red` Goal (v2.0-b). */
+export function openAcceptGoalModal(detail) {
+  const goal = detail.goal;
+  const tt = detail.totalTruth ?? null;
+  const catSel = el('select', {}, [
+    el('option', { value: 'process_violation', text: 'process_violation（流程违规：如未配真值/同源降级但产物有效）' }),
+    el('option', { value: 'accepted_risk', text: 'accepted_risk（风险已评估并接受）' }),
+    el('option', { value: 'business_defect', text: 'business_defect（已知业务缺陷·带限验收）' }),
+  ]);
+  if (goal.verdict === 'red') catSel.value = 'accepted_risk';
+  const limitsInput = el('textarea', { rows: '2', placeholder: '可选：已知局限 / 后续补救计划 (knownLimits)...' });
+  const rationaleInput = el('textarea', { rows: '2', placeholder: '可选：人工放行理由 (rationale)...' });
+  const errEl = el('p', { class: 'inline-error hidden', role: 'alert' });
+  const submitBtn = el('button', { type: 'submit', class: 'btn btn-ok', text: '记录裁决并验收 Goal' });
+
+  const form = el('form', { class: 'stack-md' }, [
+    el('div', { class: 'adjudication-box stack-xs' }, [
+      el('div', { class: 'row-inline' }, [
+        el('strong', { text: `⚖️ 非破坏性 Goal 裁决（原总真值：${(goal.verdict ?? 'unverified').toUpperCase()}）` }),
+        tt?.verdictDigest ? el('span', { class: 'badge badge-neutral mono', text: `anchor ${shortSha(tt.verdictDigest)}` }) : null,
+      ]),
+      el('p', {
+        class: 'text-sm muted',
+        text: '将在只追加表 run_adjudications 新增 Goal 级裁决票据，绝不原地改写 goals.verdict 或子节点 run_truth_verdicts.verdict。',
+      }),
+      tt?.reasons?.length ? el('div', { class: 'mono text-sm muted', text: `判定说明：${tt.reasons.join(' · ')}` }) : null,
+    ]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '裁决分类 (category)' }), catSel]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '已知局限 (knownLimits)' }), limitsInput]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '放行理由 (rationale)' }), rationaleInput]),
+    errEl,
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+      submitBtn,
+    ]),
+  ]);
+
+  form.addEventListener('submit', async (evt) => {
+    evt.preventDefault();
+    errEl.classList.add('hidden');
+    submitBtn.disabled = true;
+    try {
+      const updated = await api(`/api/v1/goals/${encodeURIComponent(goal.id)}/accept`, {
+        method: 'POST',
+        body: {
+          decidedBy: 'owner',
+          adjudication: {
+            category: catSel.value,
+            knownLimits: limitsInput.value.trim() || undefined,
+            rationale: rationaleInput.value.trim() || undefined,
+          },
+        },
+      });
+      closeModal();
+      state.goalDetail = updated;
+      toast('已验收目标团队并追加不可变裁决票据（原真值保持不变）', 'ok');
+      await loadOverview({ quiet: true });
+      hooks.renderGoalDetail();
+    } catch (err) {
+      errEl.textContent = err.message || '验收失败';
+      errEl.classList.remove('hidden');
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  openModal(`裁决并验收：${goal.title}`, form);
 }

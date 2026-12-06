@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { canonicalDigest } from '../domain/canonical-json.js';
 import { CoreError } from '../domain/errors.js';
 import type {
+  AdjudicationInput,
   EvidenceSource,
+  RunAdjudicationRecord,
+  RunTruthVerdictRow,
   TaskRow,
   TaskRunRow,
   TokenUsageSource,
@@ -12,6 +15,7 @@ import type { EventLedger } from '../storage/audit.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ProjectRegistry } from '../storage/registries.js';
 import type { GitLedger } from '../workspace/git-ledger.js';
+import { defaultAdjudicationCategory, insertAdjudicationInTx } from './truth-service.js';
 
 export interface DeliveryServiceDeps {
   storage: StorageDatabase;
@@ -36,8 +40,14 @@ export class DeliveryService {
     runId: string,
     decidedBy: string,
     feedbackTag?: string,
-    options: { suppressNotify?: boolean } = {},
-  ): { taskId: string; runId: string; experimentGroupId: string | null } {
+    options: {
+      suppressNotify?: boolean;
+      adjudication?: AdjudicationInput;
+      skipAdjudication?: boolean;
+      goalId?: string | null;
+      nodeId?: string | null;
+    } = {},
+  ): { taskId: string; runId: string; experimentGroupId: string | null; adjudication: RunAdjudicationRecord | null } {
     const { storage, events, now, approvalTtlMs, getTask, getRun } = this.deps;
     return storage.transaction(() => {
       const task = getTask(taskId);
@@ -58,6 +68,42 @@ export class DeliveryService {
           effect_class, state, expires_at, decided_at, decided_by, feedback_tag
         ) VALUES (?, ?, 'delivery_accept', 1, ?, ?, NULL, 'in-worktree', 'consumed', ?, ?, ?, ?)
       `).run(approvalId, run.id, digest, task.approval_base, ts + approvalTtlMs, ts, decidedBy, feedbackTag ?? null);
+
+      // Non-destructive human adjudication (v2.0-b): NEVER mutate `run_truth_verdicts.verdict` in-place.
+      let adjudication: RunAdjudicationRecord | null = null;
+      if (!options.skipAdjudication) {
+        const verdictRow = storage.db
+          .prepare('SELECT verdict, verdict_digest, reasons_json FROM run_truth_verdicts WHERE run_id = ?')
+          .get(run.id) as Pick<RunTruthVerdictRow, 'verdict' | 'verdict_digest' | 'reasons_json'> | undefined;
+        const needsAutoReceipt = verdictRow && (verdictRow.verdict === 'amber' || verdictRow.verdict === 'red');
+        if (needsAutoReceipt || options.adjudication) {
+          let reasons: string[] = [];
+          if (verdictRow?.reasons_json) {
+            try { reasons = JSON.parse(verdictRow.reasons_json) as string[]; } catch { reasons = []; }
+          }
+          const targetVerdict = verdictRow ? verdictRow.verdict : 'unverified';
+          const targetDigest = verdictRow
+            ? verdictRow.verdict_digest
+            : canonicalDigest({ runId: run.id, treeSha: run.result_tree_sha, verdict: 'unverified' });
+          adjudication = insertAdjudicationInTx(storage, events, now, {
+            projectId: task.project_id,
+            targetKind: 'run',
+            runId: run.id,
+            taskId: task.id,
+            goalId: options.goalId ?? null,
+            nodeId: options.nodeId ?? null,
+            targetVerdict,
+            targetVerdictDigest: targetDigest,
+            action: 'accept_delivery',
+            category: options.adjudication?.category ?? defaultAdjudicationCategory(reasons),
+            dispositions: options.adjudication?.dispositions ?? [],
+            knownLimits: options.adjudication?.knownLimits ?? '',
+            rationale: options.adjudication?.rationale ?? '',
+            feedbackTag: feedbackTag ?? null,
+            decidedBy,
+          });
+        }
+      }
 
       if (run.experiment_group_id) {
         storage.db.prepare(`
@@ -88,11 +134,12 @@ export class DeliveryService {
         payload: {
           decidedBy,
           feedbackTag: feedbackTag ?? null,
+          ...(adjudication ? { adjudicationId: adjudication.id, adjudicationCategory: adjudication.category } : {}),
           ...(options.suppressNotify ? { suppressNotify: true } : {}),
         },
       });
 
-      return { taskId: task.id, runId: run.id, experimentGroupId: run.experiment_group_id };
+      return { taskId: task.id, runId: run.id, experimentGroupId: run.experiment_group_id, adjudication };
     });
   }
 

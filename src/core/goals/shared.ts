@@ -2,6 +2,8 @@ import { existsSync } from 'node:fs';
 import { CoreError } from '../../domain/errors.js';
 import {
   currentEnvPlatform,
+  type BlindReviewStatus,
+  type BlueprintWarning,
   type EvalCheckSpec,
   type GoalBlueprintNodeInput,
   type GoalBudgetEnvelope,
@@ -14,6 +16,7 @@ import {
   type GoalState,
   type GoalTotalTruthSummary,
   type HarnessRevision,
+  type RunAdjudicationRecord,
   type SessionRow,
   type TaskRunRow,
   type TruthVerdictLevel,
@@ -131,6 +134,8 @@ export interface GoalDetailView {
     truthTreeSha: string | null;
     truthPassed: number | null;
     truthTotal: number | null;
+    truthReasons: string[];
+    truthBlindReviewStatus: BlindReviewStatus | null;
     advisoryAuditOnly: boolean;
     auditDetails: GoalNodeAuditDetail[];
     pendingExperimentGroupId: string | null;
@@ -148,6 +153,8 @@ export interface GoalDetailView {
   mergeAttempts: GoalMergeAttemptView[];
   totalTruth: GoalTotalTruthSummary | null;
   stopHandoff: GoalStopHandoff | null;
+  blueprintWarnings: BlueprintWarning[];
+  adjudications: RunAdjudicationRecord[];
   writeEnforcement: WriteEnforcementMode | null;
   activeConflicts: {
     nodeId: string | null;

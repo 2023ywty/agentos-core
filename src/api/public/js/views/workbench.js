@@ -249,7 +249,7 @@ export function renderTaskDetail() {
                       type: 'button',
                       class: 'btn btn-ok btn-sm',
                       text: '选为胜出者',
-                      onClick: () => openAcceptModal(task, r),
+                      onClick: () => openAcceptModal(task, r, detail.truthVerdicts?.[r.id] ?? null),
                     })
                   : null,
               ]),
@@ -280,7 +280,7 @@ export function renderTaskDetail() {
   const runSec = el('div', { class: 'section-block' }, [
     el('div', { class: 'row-between' }, [
       el('div', { class: 'section-title', text: `执行记录 (${runs.length})` }),
-      activeRun ? renderRunActions(task, activeRun) : null,
+      activeRun ? renderRunActions(task, activeRun, detail.truthVerdicts?.[activeRun.id] ?? null) : null,
     ]),
     el('div', { class: 'run-tabs' }, runs.map((r) => el('button', {
       type: 'button',
@@ -348,11 +348,12 @@ export function renderTaskDetail() {
   }
   panel.appendChild(runSec);
 
-  // 4. Pre-delivery Truth Gate Verdict & Diff Summary
+  // 4. Pre-delivery Truth Gate Verdict, Tier 2 Blind Review, Adjudications & Diff Summary
   if (activeRun) {
     const verdict = detail.truthVerdicts?.[activeRun.id] ?? null;
-    if (verdict) {
-      panel.appendChild(renderTruthVerdictSection(verdict));
+    const runAdjs = (detail.adjudications ?? []).filter((a) => a.runId === activeRun.id);
+    if (verdict || runAdjs.length > 0) {
+      panel.appendChild(renderTruthVerdictSection(verdict, runAdjs));
     }
     panel.appendChild(renderDiffSection(activeRun));
   }
@@ -373,7 +374,7 @@ export function renderTaskDetail() {
   }
 }
 
-function renderRunActions(task, run) {
+function renderRunActions(task, run, verdict = null) {
   const buttons = [];
   if (['queued', 'starting', 'running', 'waiting_approval'].includes(run.state)) {
     buttons.push(el('button', {
@@ -428,11 +429,13 @@ function renderRunActions(task, run) {
       buttons.push(el('button', {
         type: 'button',
         class: 'btn btn-ok btn-sm',
-        text: '验收交付',
-        onClick: () => openAcceptModal(task, run),
+        dataset: { action: 'accept-delivery' },
+        text: verdict && (verdict.verdict === 'amber' || verdict.verdict === 'red') ? '裁决并验收' : '验收交付',
+        onClick: () => openAcceptModal(task, run, verdict),
       }));
     }
-    if (run.result_tree_sha) {
+    const canVerifyOrReview = Boolean(run.result_tree_sha || (run.summary && run.summary.trim()));
+    if (canVerifyOrReview) {
       buttons.push(el('button', {
         type: 'button',
         class: 'btn btn-secondary btn-sm',
@@ -446,6 +449,24 @@ function renderRunActions(task, run) {
             await loadTaskDetail(task.id, { keepRun: true, quiet: true });
           } catch (err) {
             toast(err.message || '重新验真失败', 'danger');
+          }
+        },
+      }));
+      buttons.push(el('button', {
+        type: 'button',
+        class: 'btn btn-secondary btn-sm',
+        dataset: { action: 'run-blind-review' },
+        text: '异构盲审',
+        onClick: async () => {
+          try {
+            toast('正在执行 Tier 2 异构盲审（blind-diff-only）…', 'ok');
+            const res = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/blind-review`, { method: 'POST', body: {} });
+            const br = res.verdict?.blindReview;
+            toast(`盲审完成：${br?.status ?? 'unknown'}（P0=${br?.p0Count ?? 0}, P1=${br?.p1Count ?? 0}）`, br?.status === 'failed_p0' ? 'danger' : 'ok');
+            await loadOverview({ quiet: true });
+            await loadTaskDetail(task.id, { keepRun: true, quiet: true });
+          } catch (err) {
+            toast(err.message || '异构盲审失败', 'danger');
           }
         },
       }));
@@ -466,45 +487,124 @@ function renderRunActions(task, run) {
   return el('div', { class: 'row' }, buttons);
 }
 
-function renderTruthVerdictSection(verdict) {
-  const sec = el('div', { class: 'section-block' });
-  sec.appendChild(el('div', { class: 'row-between' }, [
-    el('div', { class: 'section-title', text: '前置自动真值门禁（Truth Gate）' }),
-    el('div', { class: 'row' }, [
-      truthVerdictBadge(verdict.verdict, verdict.passedChecks, verdict.totalChecks, verdict.notifySuppressed),
-      el('span', { class: 'text-sm muted mono', text: `耗时 ${formatDuration(verdict.durationMs)}` }),
-    ]),
-  ]));
-
-  if (verdict.reasons && verdict.reasons.length > 0) {
-    sec.appendChild(el('div', { class: 'row text-sm' }, verdict.reasons.map((r) => el('span', {
-      class: `badge mono ${verdict.verdict === 'red' ? 'badge-danger' : verdict.verdict === 'green' ? 'badge-ok' : 'badge-warn'}`,
-      text: r,
-    }))));
-  }
-
-  if (verdict.results && verdict.results.length > 0) {
-    sec.appendChild(el('div', { class: 'table-wrap' }, [
-      el('table', { class: 'data-table' }, [
-        el('thead', {}, [
-          el('tr', {}, [
-            el('th', { text: '检查项' }),
-            el('th', { text: '状态' }),
-            el('th', { text: '详情（宿主实证）' }),
-          ]),
-        ]),
-        el('tbody', {}, verdict.results.map((r) => el('tr', {}, [
-          el('td', { class: 'mono text-sm', text: r.kind }),
-          el('td', {}, [el('span', { class: `badge ${r.passed ? 'badge-ok' : 'badge-danger'} mono`, text: r.passed ? 'PASS' : 'FAIL' })]),
-          el('td', { class: 'mono text-sm', text: r.detail }),
-        ]))),
+function renderTruthVerdictSection(verdict, adjudications = []) {
+  const sec = el('div', { class: 'section-block stack-sm', dataset: { panel: 'truth-verdict' } });
+  if (verdict) {
+    sec.appendChild(el('div', { class: 'row-between' }, [
+      el('div', { class: 'section-title', text: '前置自动真值门禁（Truth Gate · Tier 1 / Tier 2）' }),
+      el('div', { class: 'row' }, [
+        truthVerdictBadge(verdict.verdict, verdict.passedChecks, verdict.totalChecks, verdict.notifySuppressed),
+        el('span', { class: 'text-sm muted mono', text: `耗时 ${formatDuration(verdict.durationMs)}` }),
       ]),
     ]));
-  } else {
-    sec.appendChild(el('p', {
-      class: 'muted text-sm',
-      text: '该项目尚未配置默认真值检查（当前自动归入 🟡 待复核并照常推送飞书）。前往「项目与定时 → 真值策略」即可配置。',
-    }));
+
+    if (verdict.reasons && verdict.reasons.length > 0) {
+      sec.appendChild(el('div', { class: 'row text-sm' }, verdict.reasons.map((r) => el('span', {
+        class: `badge mono ${verdict.verdict === 'red' ? 'badge-danger' : verdict.verdict === 'green' ? 'badge-ok' : 'badge-warn'}`,
+        text: r,
+      }))));
+    }
+
+    // Cryptographic digest pins & negativeScopeFlags
+    const ns = verdict.negativeScope ?? null;
+    const metaChips = [
+      verdict.contractDigest ? el('span', { class: 'badge badge-neutral mono', title: `contractDigest: ${verdict.contractDigest}`, text: `contract:${shortSha(verdict.contractDigest)}` }) : null,
+      verdict.evaluatorDigest ? el('span', { class: 'badge badge-neutral mono', title: `evaluatorDigest: ${verdict.evaluatorDigest}`, text: `eval:${shortSha(verdict.evaluatorDigest)}` }) : null,
+      verdict.verdictDigest ? el('span', { class: 'badge badge-neutral mono', title: `verdictDigest: ${verdict.verdictDigest}`, text: `verdict:${shortSha(verdict.verdictDigest)}` }) : null,
+      ns ? el('span', { class: 'badge badge-neutral mono', text: `commands:${ns.commandsExecuted ? 'yes' : 'false'}` }) : null,
+      ns ? el('span', { class: 'badge badge-neutral mono', text: `fullRepoRead:${ns.fullRepoRead ? 'yes' : 'false'}` }) : null,
+      ns ? el('span', { class: 'badge badge-neutral mono', text: `binary:${ns.binaryInspected ? 'yes' : 'false'}` }) : null,
+      ns?.protectedTestsLocked > 0 ? el('span', { class: 'badge badge-info mono', text: `锁定测试:${ns.protectedTestsLocked}` }) : null,
+      ns?.modifiedProtectedTestCount > 0 ? el('span', { class: 'badge badge-warn mono', text: `⚠ 改动既有测试:${ns.modifiedProtectedTestCount}` }) : null,
+      ns?.quoteCheckPartial ? el('span', { class: 'badge badge-warn mono', text: 'partial:截断风险' }) : null,
+    ].filter(Boolean);
+    if (metaChips.length > 0) {
+      sec.appendChild(el('div', { class: 'row-inline text-sm' }, metaChips));
+    }
+
+    if (verdict.results && verdict.results.length > 0) {
+      sec.appendChild(el('div', { class: 'table-wrap' }, [
+        el('table', { class: 'data-table' }, [
+          el('thead', {}, [
+            el('tr', {}, [
+              el('th', { text: '检查项' }),
+              el('th', { text: '状态' }),
+              el('th', { text: '详情（宿主实证）' }),
+            ]),
+          ]),
+          el('tbody', {}, verdict.results.map((r) => el('tr', {}, [
+            el('td', { class: 'mono text-sm', text: r.kind }),
+            el('td', {}, [el('span', { class: `badge ${r.passed ? 'badge-ok' : 'badge-danger'} mono`, text: r.passed ? 'PASS' : 'FAIL' })]),
+            el('td', { class: 'mono text-sm', text: r.detail }),
+          ]))),
+        ]),
+      ]));
+    } else if (!verdict.blindReview) {
+      sec.appendChild(el('p', {
+        class: 'muted text-sm',
+        text: '无独立真值检查且未通过 Tier 2 异构盲审，按诚实绿灯原则自动标 🟡 amber (unverified_no_checks)。前往「项目与定时 → 真值策略」配置。',
+      }));
+    }
+
+    if (verdict.blindReview) {
+      const br = verdict.blindReview;
+      const brCls = br.status === 'passed' ? 'badge-ok' : br.status === 'failed_p0' ? 'badge-danger' : 'badge-warn';
+      const brBox = el('div', { class: 'blind-review-box stack-xs', dataset: { panel: 'blind-review' } }, [
+        el('div', { class: 'row-between' }, [
+          el('div', { class: 'row-inline' }, [
+            el('strong', { class: 'text-sm', text: `🔍 Tier 2 异构交叉盲审 (Round #${br.round})` }),
+            el('span', { class: `badge mono ${brCls}`, text: br.status }),
+            el('span', { class: 'badge badge-neutral mono', text: `reviewer: ${br.reviewerHarnessId ?? '—'} (${br.reviewerModelFamily ?? '未声明'})` }),
+            el('span', { class: 'badge badge-neutral mono', text: `P0=${br.p0Count} · P1=${br.p1Count}` }),
+            el('span', {
+              class: `badge mono ${br.mechanicalCheckPassed ? 'badge-ok' : 'badge-danger'}`,
+              text: br.mechanicalCheckPassed ? '机械强检通过' : '机械强检拒收',
+            }),
+          ]),
+          el('span', { class: 'text-sm muted mono', text: formatDuration(br.durationMs) }),
+        ]),
+        br.summary ? el('div', { class: 'text-sm', text: br.summary }) : null,
+        br.mechanicalError ? el('div', { class: 'text-sm mono muted', text: `mechanicalError: ${br.mechanicalError}` }) : null,
+        el('div', { class: 'row-inline text-sm muted mono' }, [
+          el('span', { text: `commands_executed=${String(br.negativeScopeFlags?.commandsExecuted ?? false)}` }),
+          el('span', { text: `binary_inspected=${String(br.negativeScopeFlags?.binaryInspected ?? false)}` }),
+          el('span', { text: `full_repo_read=${String(br.negativeScopeFlags?.fullRepoRead ?? false)}` }),
+          br.negativeScopeFlags?.diffTruncated ? el('span', { class: 'badge badge-warn mono', text: 'diff_truncated=true' }) : null,
+          br.promptBlobSha ? el('span', { text: `promptBlob:${shortSha(br.promptBlobSha)}` }) : null,
+        ]),
+        br.findings && br.findings.length > 0
+          ? el('div', { class: 'table-wrap' }, [
+              el('table', { class: 'data-table' }, [
+                el('thead', {}, [el('tr', {}, [el('th', { text: '级别' }), el('th', { text: '位置' }), el('th', { text: '问题与建议' })])]),
+                el('tbody', {}, br.findings.map((f) => el('tr', {}, [
+                  el('td', {}, [el('span', { class: `badge mono ${f.severity === 'P0' ? 'badge-danger' : f.severity === 'P1' ? 'badge-warn' : 'badge-neutral'}`, text: f.severity })]),
+                  el('td', { class: 'mono text-sm', text: f.location || '—' }),
+                  el('td', { class: 'text-sm', text: `${f.title}：${f.detail}${f.suggestion ? `（建议：${f.suggestion}）` : ''}` }),
+                ]))),
+              ]),
+            ])
+          : null,
+      ]);
+      sec.appendChild(brBox);
+    }
+  }
+
+  if (adjudications.length > 0) {
+    sec.appendChild(el('div', { class: 'adjudication-box stack-xs', dataset: { panel: 'adjudications' } }, [
+      el('strong', { class: 'text-sm', text: `⚖️ 不可变人工裁决记录 (${adjudications.length}) — 原始 TruthVerdict 未被篡改` }),
+      ...adjudications.map((a) => el('div', { class: 'adjudication-item text-sm' }, [
+        el('div', { class: 'row-between' }, [
+          el('div', { class: 'row-inline' }, [
+            el('span', { class: 'badge badge-info mono', text: a.category }),
+            el('span', { class: 'badge badge-neutral mono', text: `${a.action} · 原:${a.targetVerdict}` }),
+            el('span', { class: 'badge badge-neutral mono', text: `anchor:${shortSha(a.targetVerdictDigest)}` }),
+          ]),
+          el('span', { class: 'muted mono', text: `${a.decidedBy} · ${formatTime(a.decidedAt)}` }),
+        ]),
+        a.knownLimits ? el('div', { class: 'muted', text: `已知局限：${a.knownLimits}` }) : null,
+        a.rationale ? el('div', { text: `裁决理由：${a.rationale}` }) : null,
+      ])),
+    ]));
   }
   return sec;
 }

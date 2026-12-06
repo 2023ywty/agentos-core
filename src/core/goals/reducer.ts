@@ -15,6 +15,7 @@ import { collectGoalStopHandoff, computeGoalBudgetStatus } from './handoff.js';
 import {
   applyGoalMergedBranch,
   evaluateGoalTotalTruth,
+  evaluateNonWorkspaceGoalTruth,
   exportGoalMergedPatch,
   readGoalDiff,
   reverifyGoalTotalTruth,
@@ -235,8 +236,26 @@ export class GoalReducer {
     const hasSkippedCritical = nodes.some((n) => n.state === 'skipped' && n.criticality === 'critical');
 
     if (changedWorkspaceNodes.length === 0) {
-      const verdict: TruthVerdictLevel = hasDegraded || hasSkippedCritical ? 'amber' : 'green';
-      const summaryMd = buildSummaryMarkdown({ ...goal, merged_tree_sha: null, state: 'review_required' }, nodes, readGoalMergeAttempts(core, goalId), null);
+      // Honest `green` gate (Decision D4): zero-change workspace Goals NEVER receive a hollow `green`.
+      const totalTruth = await evaluateNonWorkspaceGoalTruth(core, now, goal, nodes, {
+        skipBlindReview: Boolean(options.skipAiResolve),
+      });
+      const verdict: TruthVerdictLevel = totalTruth.verdict === 'red'
+        ? 'red'
+        : totalTruth.verdict === 'amber' || hasDegraded || hasSkippedCritical
+          ? 'amber'
+          : 'green';
+      insertMergeAttempt(core, now, goalId, 'deterministic', 'succeeded', [], totalTruth.treeSha, {
+        phase: 'total_truth',
+        mergedNodeIds: [],
+        mergedNodeKeys: [],
+        excludedNodeIds: collectExcludedNodeIds(nodes),
+        writeEnforcement: totalTruth.writeEnforcement,
+        totalTruth,
+        message: `Zero-change Goal truth gate: ${verdict} (${totalTruth.passedChecks}/${totalTruth.totalChecks}) · ${totalTruth.reasons.join(', ')}`,
+      });
+      const allAttempts = readGoalMergeAttempts(core, goalId);
+      const summaryMd = buildSummaryMarkdown({ ...goal, merged_tree_sha: null, state: 'review_required', verdict }, nodes, allAttempts, totalTruth);
       core.storage.transaction(() => {
         core.storage.db.prepare(`
           UPDATE goals
@@ -249,6 +268,9 @@ export class GoalReducer {
           projectId: goal.project_id,
           payload: {
             goalId, state: 'review_required', verdict,
+            verdictDigest: totalTruth.verdictDigest ?? null,
+            truthPassed: totalTruth.passedChecks, truthTotal: totalTruth.totalChecks,
+            truthReasons: totalTruth.reasons,
             notifySuppressed: verdict === 'green' && profile.notifyMode === 'exception_only',
             succeeded: nodes.filter((n) => n.state === 'succeeded').length, total: nodes.length,
             changedFilesCount: 0, aiRounds: 0,
@@ -470,7 +492,9 @@ export class GoalReducer {
       const mergedCommit = await core.ledger.createSyntheticCommit(project.workspace_root, accumTreeSha, goal.base_sha, `agentos: goal ${goal.id.slice(0, 8)} merged`);
       await core.ledger.pinRef(project.workspace_root, `refs/agentos/goals/${goalId}/merged`, mergedCommit);
 
-      const totalTruth = await evaluateGoalTotalTruth(core, now, goal, accumTreeSha, mergedNodes, resolverRunIds, writeEnforcement);
+      const totalTruth = await evaluateGoalTotalTruth(core, now, goal, accumTreeSha, mergedNodes, resolverRunIds, writeEnforcement, {
+        skipBlindReview: Boolean(options.skipAiResolve),
+      });
       if (lastRoundId && aiRoundsThisPass > 0 && lastRoundTreeSha === accumTreeSha) {
         updateMergeAttempt(core, lastRoundId, 'succeeded', accumTreeSha, {
           ...(lastRoundDetail ?? {}),
@@ -580,6 +604,13 @@ export class GoalReducer {
 
   verifyGoalTruth(goalId: string): Promise<GoalDetailView> {
     return reverifyGoalTotalTruth(this.deps.core, this.deps.now, this.deps.getGoalDetail, goalId);
+  }
+
+  runGoalBlindReview(goalId: string, reviewerHarnessId?: string | null): Promise<GoalDetailView> {
+    return reverifyGoalTotalTruth(this.deps.core, this.deps.now, this.deps.getGoalDetail, goalId, {
+      runBlindReview: true,
+      reviewerHarnessId,
+    });
   }
 
   getGoalDiff(goalId: string): Promise<GoalDeliveryDiffView> {

@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { canonicalDigest } from '../../domain/canonical-json.js';
 import { CoreError } from '../../domain/errors.js';
-import type { GoalNodeRow, GoalRow, TaskRunRow } from '../../domain/types.js';
+import type { AdjudicationInput, GoalNodeRow, GoalRow, TaskRunRow } from '../../domain/types.js';
 import type { ControlPlane, ForkVariantInput } from '../control-plane.js';
+import { defaultAdjudicationCategory, insertAdjudicationInTx } from '../truth-service.js';
 import { isNodeTerminal } from './dag.js';
 import { collectGoalStopHandoff, computeGoalBudgetStatus } from './handoff.js';
 import {
@@ -334,6 +336,7 @@ export class GoalRecoveryCoordinator {
       markAs?: 'succeeded' | 'degraded';
       decidedBy?: string;
       feedbackTag?: string;
+      adjudication?: AdjudicationInput;
     } = {},
   ): Promise<GoalDetailView> {
     const { core, now, getGoalDetail, advanceGoal } = this.deps;
@@ -364,6 +367,15 @@ export class GoalRecoveryCoordinator {
     const markAs = options.markAs === 'degraded' ? 'degraded' : 'succeeded';
     const decidedBy = options.decidedBy?.trim() || 'owner';
 
+    const existingVerdict = targetRun ? core.getRunTruthVerdict(targetRun.id) : null;
+    const shouldRecordAdjudication = Boolean(
+      options.adjudication
+      || markAs === 'degraded'
+      || !existingVerdict
+      || existingVerdict.verdict === 'amber'
+      || existingVerdict.verdict === 'red',
+    );
+
     if (targetRun && targetRun.state === 'succeeded') {
       const taskRow = core.storage.db
         .prepare('SELECT id, state FROM tasks WHERE id = ?')
@@ -372,6 +384,7 @@ export class GoalRecoveryCoordinator {
         core.acceptDelivery(taskRow.id, targetRun.id, decidedBy, options.feedbackTag, {
           suppressNotify: true,
           skipGoalSync: true,
+          skipAdjudication: shouldRecordAdjudication,
         });
       }
     }
@@ -382,6 +395,35 @@ export class GoalRecoveryCoordinator {
     let shouldAdvance = true;
 
     core.storage.transaction(() => {
+      if (shouldRecordAdjudication) {
+        const targetVerdict = existingVerdict ? existingVerdict.verdict : 'unverified';
+        const targetVerdictDigest = existingVerdict
+          ? existingVerdict.verdictDigest
+          : canonicalDigest({
+              goalId: goal.id,
+              nodeId: node.id,
+              runId: targetRun?.id ?? null,
+              treeSha: resolvedTree,
+              verdict: 'unverified',
+            });
+        insertAdjudicationInTx(core.storage, core.events, now, {
+          projectId: goal.project_id,
+          targetKind: targetRun ? 'run' : 'goal',
+          runId: targetRun?.id ?? null,
+          taskId: targetRun?.task_id ?? node.task_id ?? null,
+          goalId: goal.id,
+          nodeId: node.id,
+          targetVerdict,
+          targetVerdictDigest,
+          action: 'confirm_node_artifact',
+          category: options.adjudication?.category ?? defaultAdjudicationCategory(existingVerdict?.reasons ?? ['unverified_no_checks']),
+          dispositions: options.adjudication?.dispositions ?? [],
+          knownLimits: options.adjudication?.knownLimits ?? (markAs === 'degraded' ? 'Confirmed partial/degraded node output' : ''),
+          rationale: options.adjudication?.rationale ?? '',
+          feedbackTag: options.feedbackTag ?? null,
+          decidedBy,
+        });
+      }
       core.storage.db.prepare(`
         UPDATE goal_nodes
         SET latest_run_id = COALESCE(?, latest_run_id),

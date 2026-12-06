@@ -32,8 +32,8 @@ async function initTempGitRepo(root: string): Promise<string> {
 }
 
 describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-Platform Backup', () => {
-  it('initializes clean single-version v200 schema with default truth_profile_json and rejects legacy v4 DBs', () => {
-    assert.equal(SCHEMA_VERSION, 200);
+  it('initializes clean v201 schema with default truth_profile_json and rejects legacy v4 DBs', () => {
+    assert.equal(SCHEMA_VERSION, 201);
     const legacy = new DatabaseSync(':memory:');
     try {
       legacy.exec(`PRAGMA user_version = 4; PRAGMA application_id = ${APPLICATION_ID};`);
@@ -67,6 +67,7 @@ describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-
     const baseProfile: ProjectTruthProfile = {
       checks: [{ kind: 'no_ignored_touched', allowPrefixes: ['dist/'] }],
       sensitivePaths: ['package.json'],
+      protectedTestPaths: ['test/', '*.test.*'],
       notifyMode: 'exception_only',
       allowBypassGreen: false,
     };
@@ -96,9 +97,9 @@ describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-
     assert.equal(greenNotifyAll.verdict, 'green');
     assert.equal(greenNotifyAll.notifySuppressed, false);
 
-    // 3. No checks configured -> amber (fail-closed backward compatible)
+    // 3. No checks configured -> amber `unverified_no_checks` (Decision D4)
     const unconfigured = computeTruthVerdict({
-      profile: { checks: [], sensitivePaths: [], notifyMode: 'exception_only', allowBypassGreen: false },
+      profile: { checks: [], sensitivePaths: [], protectedTestPaths: [], notifyMode: 'exception_only', allowBypassGreen: false },
       results: [],
       changedFiles: ['README.md'],
       ignoredTouched: [],
@@ -107,7 +108,7 @@ describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-
     });
     assert.equal(unconfigured.verdict, 'amber');
     assert.equal(unconfigured.notifySuppressed, false);
-    assert.ok(unconfigured.reasons.includes('no_truth_checks_configured'));
+    assert.ok(unconfigured.reasons.includes('unverified_no_checks'));
 
     // 4. Sensitive path touched -> amber even when checks passed
     const sensitive = computeTruthVerdict({

@@ -5,6 +5,7 @@ import { CoreError } from '../domain/errors.js';
 import { sessionResourceKey, worktreeResourceKey } from '../domain/resource-key.js';
 import type { SessionRow } from '../domain/types.js';
 import type { EventLedger } from '../storage/audit.js';
+import { queryReferencedBlobShas } from '../storage/backup.js';
 import type { BlobStats, BlobStore } from '../storage/blob-store.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ResourceLockManager } from '../storage/locks.js';
@@ -308,10 +309,7 @@ export class WorktreeGcService {
   }
 
   private referencedBlobShas(): Set<string> {
-    const rows = this.deps.storage.db
-      .prepare('SELECT DISTINCT blob_sha FROM task_run_events WHERE blob_sha IS NOT NULL')
-      .all() as Array<{ blob_sha: string }>;
-    return new Set(rows.map((r) => r.blob_sha));
+    return new Set(queryReferencedBlobShas(this.deps.storage.db));
   }
 
   private classifyEntries(config: WorktreeGcConfig, ts: number): {

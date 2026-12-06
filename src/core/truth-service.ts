@@ -1,31 +1,68 @@
+import { randomUUID } from 'node:crypto';
+import { canonicalDigest } from '../domain/canonical-json.js';
 import { CoreError } from '../domain/errors.js';
 import type {
+  AdjudicationAction,
+  AdjudicationCategory,
+  AdjudicationDisposition,
+  AdjudicationInput,
   ApprovalKind,
   AttentionDigest,
   AttentionDigestItem,
+  BlindReviewRecord,
   EffectClass,
   EvalCheckResult,
+  EvalCheckSpec,
   GoalAttentionDigestItem,
   GoalAttentionDigestSummary,
+  GoalBudgetEnvelope,
   GoalState,
   ProjectTruthProfile,
+  RunAdjudicationRecord,
+  RunAdjudicationRow,
   RunTruthVerdictRow,
   RunTruthVerdictSummary,
   TaskRow,
   TaskRunRow,
   TaskState,
+  TruthNegativeScope,
   TruthVerdictLevel,
 } from '../domain/types.js';
+import type { RuntimeAdapterRegistry } from '../runtime/adapter.js';
 import type { EventLedger } from '../storage/audit.js';
+import type { BlobStore } from '../storage/blob-store.js';
 import type { StorageDatabase } from '../storage/database.js';
-import type { ProjectRegistry } from '../storage/registries.js';
+import {
+  normalizeBlindReviewPolicy,
+  normalizeProtectedTestPaths,
+  type HarnessRegistry,
+  type ProjectRegistry,
+} from '../storage/registries.js';
 import type { GitLedger } from '../workspace/git-ledger.js';
 import { validateScopedPaths } from '../workspace/scope-guard.js';
-import { computeTruthVerdict, evaluateChecksAgainstSnapshot, validateCheckSpecs } from './truth-grader.js';
+import { buildDefaultArtifactChecks } from './artifact-verifier.js';
+import {
+  mergeBlindReviewPolicy,
+  resolveModelFamily,
+  runBlindReview,
+} from './blind-reviewer.js';
+import {
+  collectProtectedTestBaseOids,
+  computeContractDigest,
+  computeEvaluatorDigest,
+  computeTruthVerdict,
+  computeVerdictDigest,
+  evaluateChecksAgainstSnapshot,
+  findModifiedProtectedTests,
+  validateCheckSpecs,
+} from './truth-grader.js';
 
 export interface TruthServiceDeps {
   storage: StorageDatabase;
   projects: ProjectRegistry;
+  harnesses: HarnessRegistry;
+  adapters: RuntimeAdapterRegistry;
+  blobs: BlobStore;
   ledger: GitLedger;
   events: EventLedger;
   now: () => number;
@@ -42,11 +79,38 @@ export interface TruthServiceDeps {
     runId: string,
     decidedBy: string,
     feedbackTag?: string,
-    options?: { suppressNotify?: boolean },
+    options?: { suppressNotify?: boolean; adjudication?: AdjudicationInput },
   ) => unknown;
 }
 
+const DEFAULT_NEGATIVE_SCOPE: TruthNegativeScope = {
+  commandsExecuted: false,
+  binaryInspected: false,
+  fullRepoRead: false,
+  blindReviewRun: false,
+  quoteCheckPartial: false,
+  protectedTestsLocked: 0,
+  modifiedProtectedTestCount: 0,
+};
+
 export function mapTruthVerdictRow(row: RunTruthVerdictRow): RunTruthVerdictSummary {
+  let negativeScope: TruthNegativeScope = { ...DEFAULT_NEGATIVE_SCOPE };
+  if (row.negative_scope_json) {
+    try {
+      const parsed = JSON.parse(row.negative_scope_json) as Partial<TruthNegativeScope>;
+      negativeScope = { ...DEFAULT_NEGATIVE_SCOPE, ...parsed };
+    } catch {
+      negativeScope = { ...DEFAULT_NEGATIVE_SCOPE };
+    }
+  }
+  let blindReview: BlindReviewRecord | null = null;
+  if (row.blind_review_json) {
+    try {
+      blindReview = JSON.parse(row.blind_review_json) as BlindReviewRecord;
+    } catch {
+      blindReview = null;
+    }
+  }
   return {
     runId: row.run_id,
     taskId: row.task_id,
@@ -57,10 +121,212 @@ export function mapTruthVerdictRow(row: RunTruthVerdictRow): RunTruthVerdictSumm
     totalChecks: row.total_checks,
     reasons: JSON.parse(row.reasons_json) as string[],
     results: JSON.parse(row.results_json) as EvalCheckResult[],
+    verdictDigest: row.verdict_digest,
+    contractDigest: row.contract_digest,
+    evaluatorDigest: row.evaluator_digest,
+    negativeScope,
+    blindReview,
     durationMs: row.duration_ms,
     notifySuppressed: row.notify_suppressed === 1,
     evaluatedAt: row.evaluated_at,
   };
+}
+
+export function mapAdjudicationRow(row: RunAdjudicationRow): RunAdjudicationRecord {
+  let dispositions: AdjudicationDisposition[] = [];
+  if (row.dispositions_json) {
+    try {
+      const parsed = JSON.parse(row.dispositions_json) as unknown;
+      if (Array.isArray(parsed)) dispositions = parsed as AdjudicationDisposition[];
+    } catch {
+      dispositions = [];
+    }
+  }
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    targetKind: row.target_kind,
+    runId: row.run_id,
+    taskId: row.task_id,
+    goalId: row.goal_id,
+    nodeId: row.node_id,
+    targetVerdict: row.target_verdict,
+    targetVerdictDigest: row.target_verdict_digest,
+    action: row.action,
+    category: row.category,
+    dispositions,
+    knownLimits: row.known_limits,
+    rationale: row.rationale,
+    feedbackTag: row.feedback_tag,
+    decidedBy: row.decided_by,
+    decidedAt: row.decided_at,
+  };
+}
+
+const PROCESS_ONLY_REASONS = new Set([
+  'unverified_no_checks',
+  'no_truth_checks_configured',
+  'write_fence_bypassed',
+  'same_model_family',
+  'grading_aborted',
+  'blind_review_error',
+  'blind_review_invalid_verdict',
+]);
+
+export function defaultAdjudicationCategory(reasons: readonly string[]): AdjudicationCategory {
+  if (reasons.length === 0) return 'accepted_risk';
+  const allProcess = reasons.every(
+    (r) => PROCESS_ONLY_REASONS.has(r) || r.startsWith('ignored_touched:'),
+  );
+  return allProcess ? 'process_violation' : 'accepted_risk';
+}
+
+export function insertAdjudicationInTx(
+  storage: StorageDatabase,
+  events: EventLedger,
+  now: () => number,
+  params: {
+    projectId: string;
+    targetKind: 'run' | 'goal';
+    runId?: string | null;
+    taskId?: string | null;
+    goalId?: string | null;
+    nodeId?: string | null;
+    targetVerdict: TruthVerdictLevel | 'unverified';
+    targetVerdictDigest: string;
+    action: AdjudicationAction;
+    category: AdjudicationCategory;
+    dispositions?: readonly AdjudicationDisposition[];
+    knownLimits?: string;
+    rationale?: string;
+    feedbackTag?: string | null;
+    decidedBy: string;
+  },
+): RunAdjudicationRecord {
+  const id = randomUUID();
+  const decidedAt = now();
+  const digest = /^[a-f0-9]{64}$/i.test(params.targetVerdictDigest)
+    ? params.targetVerdictDigest.toLowerCase()
+    : canonicalDigest({ targetKind: params.targetKind, targetVerdict: params.targetVerdict, raw: params.targetVerdictDigest });
+  const dispositions = (params.dispositions ?? []).slice(0, 50);
+  const knownLimits = (params.knownLimits ?? '').trim().slice(0, 2_000);
+  const rationale = (params.rationale ?? '').trim().slice(0, 2_000);
+  const decidedBy = params.decidedBy.trim().slice(0, 120) || 'owner';
+
+  storage.db.prepare(`
+    INSERT INTO run_adjudications (
+      id, project_id, target_kind, run_id, task_id, goal_id, node_id,
+      target_verdict, target_verdict_digest, action, category,
+      dispositions_json, known_limits, rationale, feedback_tag, decided_by, decided_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    params.projectId,
+    params.targetKind,
+    params.runId ?? null,
+    params.taskId ?? null,
+    params.goalId ?? null,
+    params.nodeId ?? null,
+    params.targetVerdict,
+    digest,
+    params.action,
+    params.category,
+    JSON.stringify(dispositions),
+    knownLimits,
+    rationale,
+    params.feedbackTag ?? null,
+    decidedBy,
+    decidedAt,
+  );
+
+  events.emit({
+    type: params.targetKind === 'goal' ? 'goal.adjudicated' : 'run.adjudicated',
+    projectId: params.projectId,
+    taskId: params.taskId ?? undefined,
+    runId: params.runId ?? undefined,
+    payload: {
+      adjudicationId: id,
+      targetKind: params.targetKind,
+      goalId: params.goalId ?? null,
+      nodeId: params.nodeId ?? null,
+      targetVerdict: params.targetVerdict,
+      targetVerdictDigest: digest,
+      action: params.action,
+      category: params.category,
+      decidedBy,
+    },
+  });
+
+  const row = storage.db
+    .prepare('SELECT * FROM run_adjudications WHERE id = ?')
+    .get(id) as unknown as RunAdjudicationRow;
+  return mapAdjudicationRow(row);
+}
+
+export interface UpsertRunTruthVerdictParams {
+  runId: string;
+  taskId: string;
+  projectId: string;
+  treeSha: string;
+  verdict: TruthVerdictLevel;
+  passedChecks: number;
+  totalChecks: number;
+  reasons: readonly string[];
+  results: readonly EvalCheckResult[];
+  verdictDigest: string;
+  contractDigest: string;
+  evaluatorDigest: string;
+  negativeScope: TruthNegativeScope;
+  blindReview: BlindReviewRecord | null;
+  durationMs: number;
+  notifySuppressed: boolean;
+  evaluatedAt: number;
+}
+
+export function upsertRunTruthVerdictInTx(
+  storage: StorageDatabase,
+  params: UpsertRunTruthVerdictParams,
+): void {
+  storage.db.prepare(`
+    INSERT INTO run_truth_verdicts (
+      run_id, task_id, project_id, tree_sha, verdict, passed_checks, total_checks,
+      reasons_json, results_json, verdict_digest, contract_digest, evaluator_digest,
+      negative_scope_json, blind_review_json, duration_ms, notify_suppressed, evaluated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(run_id) DO UPDATE SET
+      tree_sha = excluded.tree_sha,
+      verdict = excluded.verdict,
+      passed_checks = excluded.passed_checks,
+      total_checks = excluded.total_checks,
+      reasons_json = excluded.reasons_json,
+      results_json = excluded.results_json,
+      verdict_digest = excluded.verdict_digest,
+      contract_digest = excluded.contract_digest,
+      evaluator_digest = excluded.evaluator_digest,
+      negative_scope_json = excluded.negative_scope_json,
+      blind_review_json = excluded.blind_review_json,
+      duration_ms = excluded.duration_ms,
+      notify_suppressed = excluded.notify_suppressed,
+      evaluated_at = excluded.evaluated_at
+  `).run(
+    params.runId,
+    params.taskId,
+    params.projectId,
+    params.treeSha,
+    params.verdict,
+    params.passedChecks,
+    params.totalChecks,
+    JSON.stringify(params.reasons),
+    JSON.stringify(params.results),
+    params.verdictDigest,
+    params.contractDigest,
+    params.evaluatorDigest,
+    JSON.stringify(params.negativeScope),
+    params.blindReview ? JSON.stringify(params.blindReview) : null,
+    params.durationMs,
+    params.notifySuppressed ? 1 : 0,
+    params.evaluatedAt,
+  );
 }
 
 /**
@@ -86,16 +352,24 @@ export class TruthGateService {
     const sensitivePaths = patch.sensitivePaths !== undefined
       ? validateScopedPaths(patch.sensitivePaths, true)
       : current.sensitivePaths;
+    const protectedTestPaths = patch.protectedTestPaths !== undefined
+      ? normalizeProtectedTestPaths(patch.protectedTestPaths)
+      : current.protectedTestPaths;
     const notifyMode = patch.notifyMode ?? current.notifyMode;
     if (notifyMode !== 'exception_only' && notifyMode !== 'all') {
       throw new CoreError(422, 'notifyMode must be "exception_only" or "all"');
     }
     const allowBypassGreen = patch.allowBypassGreen ?? current.allowBypassGreen;
+    const blindReview = patch.blindReview !== undefined
+      ? normalizeBlindReviewPolicy(patch.blindReview)
+      : current.blindReview;
     return this.deps.projects.updateTruthProfile(projectId, expectedVersion, {
       checks,
       sensitivePaths,
+      protectedTestPaths,
       notifyMode,
       allowBypassGreen,
+      ...(blindReview ? { blindReview } : {}),
     });
   }
 
@@ -106,9 +380,88 @@ export class TruthGateService {
     return row ? mapTruthVerdictRow(row) : null;
   }
 
-  async verifyRunTruth(runId: string): Promise<RunTruthVerdictSummary> {
-    const { storage, projects, ledger, events, now, getRun, getTask, getRunDiff } = this.deps;
+  listRunAdjudications(runId: string): RunAdjudicationRecord[] {
+    const rows = this.deps.storage.db
+      .prepare('SELECT * FROM run_adjudications WHERE run_id = ? ORDER BY decided_at DESC, id DESC')
+      .all(runId) as unknown as RunAdjudicationRow[];
+    return rows.map(mapAdjudicationRow);
+  }
+
+  listTaskAdjudications(taskId: string): RunAdjudicationRecord[] {
+    const rows = this.deps.storage.db
+      .prepare('SELECT * FROM run_adjudications WHERE task_id = ? ORDER BY decided_at DESC, id DESC')
+      .all(taskId) as unknown as RunAdjudicationRow[];
+    return rows.map(mapAdjudicationRow);
+  }
+
+  listGoalAdjudications(goalId: string): RunAdjudicationRecord[] {
+    const rows = this.deps.storage.db
+      .prepare('SELECT * FROM run_adjudications WHERE goal_id = ? ORDER BY decided_at DESC, id DESC')
+      .all(goalId) as unknown as RunAdjudicationRow[];
+    return rows.map(mapAdjudicationRow);
+  }
+
+  recordRunAdjudication(
+    runId: string,
+    input: AdjudicationInput & {
+      decidedBy?: string;
+      feedbackTag?: string;
+      action?: AdjudicationAction;
+      goalId?: string | null;
+      nodeId?: string | null;
+    },
+  ): RunAdjudicationRecord {
+    const { storage, events, now, getRun, getTask } = this.deps;
+    return storage.transaction(() => {
+      const run = getRun(runId);
+      const task = getTask(run.task_id);
+      const existing = this.getRunTruthVerdict(run.id);
+      const targetVerdict = existing ? existing.verdict : 'unverified';
+      const targetVerdictDigest = existing
+        ? existing.verdictDigest
+        : canonicalDigest({ runId: run.id, treeSha: run.result_tree_sha, verdict: 'unverified' });
+      const category = input.category ?? defaultAdjudicationCategory(existing?.reasons ?? []);
+      return insertAdjudicationInTx(storage, events, now, {
+        projectId: run.project_id,
+        targetKind: 'run',
+        runId: run.id,
+        taskId: task.id,
+        goalId: input.goalId ?? null,
+        nodeId: input.nodeId ?? null,
+        targetVerdict,
+        targetVerdictDigest,
+        action: input.action ?? 'manual_waiver',
+        category,
+        dispositions: input.dispositions ?? [],
+        knownLimits: input.knownLimits ?? '',
+        rationale: input.rationale ?? '',
+        feedbackTag: input.feedbackTag ?? null,
+        decidedBy: input.decidedBy ?? 'owner',
+      });
+    });
+  }
+
+  async verifyRunTruth(
+    runId: string,
+    options: { runBlindReview?: boolean; reviewerHarnessId?: string | null } = {},
+  ): Promise<RunTruthVerdictSummary> {
+    const { storage, projects, harnesses, adapters, blobs, ledger, events, now, getRun, getTask, getRunDiff } = this.deps;
     const run = getRun(runId);
+    const task = getTask(run.task_id);
+    const { project, profile } = projects.getTruthProfile(run.project_id);
+
+    const goalNodeMeta = storage.db.prepare(`
+      SELECT gn.output_mode, gn.checks_json, g.budget_json
+      FROM goal_nodes gn
+      JOIN goals g ON g.id = gn.goal_id
+      WHERE gn.task_id = ?
+      LIMIT 1
+    `).get(task.id) as { output_mode: 'workspace' | 'artifact'; checks_json: string | null; budget_json: string } | undefined;
+
+    const isArtifactDelivery =
+      goalNodeMeta?.output_mode === 'artifact'
+      || (run.write_enforcement === 'readonly-proposal' && !run.result_tree_sha && Boolean(run.summary?.trim()));
+
     let targetTreeSha = run.result_tree_sha;
     if (!targetTreeSha) {
       const ckptRow = storage.db.prepare(
@@ -116,11 +469,13 @@ export class TruthGateService {
       ).get(runId) as { tree_sha: string } | undefined;
       targetTreeSha = ckptRow?.tree_sha ?? null;
     }
+    if (!targetTreeSha && isArtifactDelivery) {
+      targetTreeSha = await ledger.treeShaForCommit(project.workspace_root, run.run_base);
+    }
     if (!targetTreeSha) {
       throw new CoreError(409, `Run ${runId} has no snapshot or checkpoint tree_sha to verify`);
     }
-    const task = getTask(run.task_id);
-    const { project, profile } = projects.getTruthProfile(run.project_id);
+
     const scopeRow = storage.db
       .prepare('SELECT paths_json FROM task_scope WHERE task_id = ?')
       .get(task.id) as { paths_json: string } | undefined;
@@ -135,77 +490,197 @@ export class TruthGateService {
           changedFiles: await ledger.listChangedFiles(project.workspace_root, run.run_base, targetTreeSha),
           ignoredTouched: baseDiff.ignoredTouched,
         };
-    const results = profile.checks.length > 0
+
+    let checksToRun: EvalCheckSpec[] = profile.checks;
+    if (isArtifactDelivery) {
+      let nodeChecks: EvalCheckSpec[] = [];
+      if (goalNodeMeta?.checks_json) {
+        try {
+          const parsed = JSON.parse(goalNodeMeta.checks_json) as unknown;
+          if (Array.isArray(parsed)) nodeChecks = parsed as EvalCheckSpec[];
+        } catch { nodeChecks = []; }
+      }
+      const lightweight = nodeChecks.some((c) => c.kind === 'no_ignored_touched')
+        ? []
+        : profile.checks.filter((c) => c.kind === 'no_ignored_touched');
+      checksToRun = [...lightweight, ...buildDefaultArtifactChecks(nodeChecks)];
+    }
+
+    let goalBlindOverride: Partial<NonNullable<ProjectTruthProfile['blindReview']>> | undefined;
+    if (goalNodeMeta?.budget_json) {
+      try {
+        goalBlindOverride = (JSON.parse(goalNodeMeta.budget_json) as Partial<GoalBudgetEnvelope>).blindReview;
+      } catch { goalBlindOverride = undefined; }
+    }
+    const effectiveBlindPolicy = mergeBlindReviewPolicy(profile.blindReview, goalBlindOverride);
+    const effectiveProfile: ProjectTruthProfile = {
+      ...profile,
+      checks: checksToRun,
+      ...(effectiveBlindPolicy ? { blindReview: effectiveBlindPolicy } : {}),
+    };
+
+    const needsTreeEntries =
+      profile.protectedTestPaths.length > 0 || checksToRun.some((c) => c.kind === 'artifact_paths_exist');
+    const baseEntries = needsTreeEntries
+      ? await ledger.listTreeEntries(project.workspace_root, run.run_base)
+      : new Map<string, string>();
+    const targetEntries = checksToRun.some((c) => c.kind === 'artifact_paths_exist')
+      ? (diff.changedFiles.length === 0 ? baseEntries : await ledger.listTreeEntries(project.workspace_root, targetTreeSha))
+      : undefined;
+    const protectedTestBaseOids = collectProtectedTestBaseOids(baseEntries, profile.protectedTestPaths);
+    const changedWithStatus = profile.protectedTestPaths.length > 0 && diff.changedFiles.length > 0
+      ? await ledger.listChangedFilesWithStatus(project.workspace_root, run.run_base, targetTreeSha)
+      : [];
+    const modifiedProtectedTests = findModifiedProtectedTests(changedWithStatus, profile.protectedTestPaths);
+
+    const results = checksToRun.length > 0
       ? await evaluateChecksAgainstSnapshot({
           ledger,
           workspaceRoot: project.workspace_root,
           runBase: run.run_base,
           resultTreeSha: targetTreeSha,
           diff,
-          checks: profile.checks,
+          checks: checksToRun,
           fallbackScopePaths: taskScopePaths,
           allowUnscopedPathsPass: true,
+          artifactText: run.summary ?? '',
+          treeEntries: targetEntries,
         })
       : [];
+
+    const prevVerdict = this.getRunTruthVerdict(run.id);
+    let blindReview: BlindReviewRecord | null =
+      prevVerdict && prevVerdict.treeSha === targetTreeSha ? prevVerdict.blindReview : null;
+
+    if (options.runBlindReview) {
+      const authorHarness = harnesses.list().find((h) => h.harnessId === run.harness_id);
+      const authorFamily = resolveModelFamily(authorHarness?.policy);
+      const pinned = options.reviewerHarnessId !== undefined
+        ? options.reviewerHarnessId
+        : (effectiveBlindPolicy?.reviewerHarnessId ?? null);
+      const nextRound = (blindReview?.round ?? 0) + 1;
+      blindReview = await runBlindReview(
+        { harnesses: harnesses.list(), adapters, ledger, blobs, now },
+        {
+          deliveryMode: isArtifactDelivery ? 'artifact' : 'code',
+          title: task.title,
+          contractDescription: task.description,
+          acceptance: task.acceptance,
+          scopePaths: taskScopePaths,
+          changedFiles: diff.changedFiles,
+          diffText: isArtifactDelivery ? undefined : diff.diff,
+          artifactText: isArtifactDelivery ? (run.summary ?? '') : undefined,
+          tier1Results: results,
+          modifiedProtectedTests,
+          workspaceRoot: project.workspace_root,
+          baseSha: run.run_base,
+          targetTreeSha,
+          authorFamilies: [authorFamily],
+          pinnedReviewerHarnessId: pinned,
+          round: nextRound,
+        },
+      );
+    }
+
     const denialRow = storage.db
       .prepare('SELECT COUNT(*) AS c FROM security_audit WHERE run_id = ?')
       .get(run.id) as { c: number };
     const computed = computeTruthVerdict({
-      profile,
+      profile: effectiveProfile,
       results,
       changedFiles: diff.changedFiles,
       ignoredTouched: diff.ignoredTouched,
       auditDenialCount: Number(denialRow.c),
       writeEnforcement: run.write_enforcement,
+      modifiedProtectedTests,
+      protectedTestsLocked: protectedTestBaseOids.length,
+      blindReview,
+    });
+    const contractDigest = computeContractDigest({
+      kind: 'task',
+      title: task.title,
+      description: task.description,
+      acceptance: task.acceptance,
+      acceptanceKind: task.acceptance_kind,
+      scopePaths: taskScopePaths,
+      baseSha: run.run_base,
+    });
+    const evaluatorDigest = computeEvaluatorDigest({
+      checks: checksToRun,
+      sensitivePaths: profile.sensitivePaths,
+      protectedTestPaths: profile.protectedTestPaths,
+      protectedTestBaseOids,
+      blindReview: effectiveBlindPolicy ?? null,
+      allowBypassGreen: profile.allowBypassGreen,
+    });
+    const verdictDigest = computeVerdictDigest({
+      targetId: run.id,
+      treeSha: targetTreeSha,
+      verdict: computed.verdict,
+      passedChecks: computed.passedChecks,
+      totalChecks: computed.totalChecks,
+      reasons: computed.reasons,
+      results,
+      contractDigest,
+      evaluatorDigest,
+      negativeScope: computed.negativeScope,
+      blindReview,
     });
     const endTs = now();
     const durationMs = Math.max(0, endTs - startTs);
 
     storage.transaction(() => {
-      storage.db.prepare(`
-        INSERT INTO run_truth_verdicts (
-          run_id, task_id, project_id, tree_sha, verdict, passed_checks, total_checks,
-          reasons_json, results_json, duration_ms, notify_suppressed, evaluated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(run_id) DO UPDATE SET
-          tree_sha = excluded.tree_sha,
-          verdict = excluded.verdict,
-          passed_checks = excluded.passed_checks,
-          total_checks = excluded.total_checks,
-          reasons_json = excluded.reasons_json,
-          results_json = excluded.results_json,
-          duration_ms = excluded.duration_ms,
-          notify_suppressed = excluded.notify_suppressed,
-          evaluated_at = excluded.evaluated_at
-      `).run(
-        run.id,
-        task.id,
-        run.project_id,
-        targetTreeSha,
-        computed.verdict,
-        computed.passedChecks,
-        computed.totalChecks,
-        JSON.stringify(computed.reasons),
-        JSON.stringify(results),
+      upsertRunTruthVerdictInTx(storage, {
+        runId: run.id,
+        taskId: task.id,
+        projectId: run.project_id,
+        treeSha: targetTreeSha,
+        verdict: computed.verdict,
+        passedChecks: computed.passedChecks,
+        totalChecks: computed.totalChecks,
+        reasons: computed.reasons,
+        results,
+        verdictDigest,
+        contractDigest,
+        evaluatorDigest,
+        negativeScope: computed.negativeScope,
+        blindReview,
         durationMs,
-        computed.notifySuppressed ? 1 : 0,
-        endTs,
-      );
+        notifySuppressed: computed.notifySuppressed,
+        evaluatedAt: endTs,
+      });
       events.emit({
-        type: 'run.truth_verified',
+        type: options.runBlindReview ? 'run.blind_reviewed' : 'run.truth_verified',
         projectId: run.project_id,
         taskId: task.id,
         runId: run.id,
         payload: {
           verdict: computed.verdict,
+          verdictDigest,
+          contractDigest,
+          evaluatorDigest,
           passedChecks: computed.passedChecks,
           totalChecks: computed.totalChecks,
           reasons: computed.reasons,
+          ...(blindReview
+            ? {
+                blindReviewStatus: blindReview.status,
+                reviewerHarnessId: blindReview.reviewerHarnessId,
+                reviewerModelFamily: blindReview.reviewerModelFamily,
+                p0Count: blindReview.p0Count,
+                p1Count: blindReview.p1Count,
+                mechanicalCheckPassed: blindReview.mechanicalCheckPassed,
+              }
+            : {}),
         },
       });
     });
 
     return this.getRunTruthVerdict(run.id)!;
+  }
+
+  runManualBlindReview(runId: string, reviewerHarnessId?: string | null): Promise<RunTruthVerdictSummary> {
+    return this.verifyRunTruth(runId, { runBlindReview: true, reviewerHarnessId });
   }
 
   batchAcceptGreen(options: {

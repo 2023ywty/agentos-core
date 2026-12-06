@@ -35,6 +35,24 @@ export function normalizeGoalBudget(
   const maxTransientRetries = Math.max(0, Math.min(2, Math.trunc(raw?.maxTransientRetries ?? 1)));
   const maxReworkAttempts = Math.max(0, Math.min(2, Math.trunc(raw?.maxReworkAttempts ?? 1)));
   const maxConflictResolveRounds = Math.max(0, Math.min(3, Math.trunc(raw?.maxConflictResolveRounds ?? 2)));
+  const rawBlind = raw?.blindReview;
+  let blindReview: GoalBudgetEnvelope['blindReview'];
+  if (rawBlind && typeof rawBlind === 'object') {
+    const out: NonNullable<GoalBudgetEnvelope['blindReview']> = {};
+    if (typeof rawBlind.enabled === 'boolean') out.enabled = rawBlind.enabled;
+    if (rawBlind.trigger === 'always' || rawBlind.trigger === 'goal_only' || rawBlind.trigger === 'sensitive_or_goal') {
+      out.trigger = rawBlind.trigger;
+    }
+    if (rawBlind.reviewerHarnessId === null) {
+      out.reviewerHarnessId = null;
+    } else if (typeof rawBlind.reviewerHarnessId === 'string' && rawBlind.reviewerHarnessId.trim()) {
+      out.reviewerHarnessId = rawBlind.reviewerHarnessId.trim();
+    }
+    if (typeof rawBlind.maxReviewRounds === 'number' && Number.isFinite(rawBlind.maxReviewRounds)) {
+      out.maxReviewRounds = Math.max(0, Math.min(2, Math.trunc(rawBlind.maxReviewRounds)));
+    }
+    if (Object.keys(out).length > 0) blindReview = out;
+  }
 
   return {
     goalMaxSlots,
@@ -44,6 +62,7 @@ export function normalizeGoalBudget(
     maxTransientRetries,
     maxReworkAttempts,
     maxConflictResolveRounds,
+    ...(blindReview ? { blindReview } : {}),
   };
 }
 

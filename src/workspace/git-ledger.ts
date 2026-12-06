@@ -237,6 +237,59 @@ export class GitLedger {
   }
 
   /**
+   * Lists changed paths with single-letter Git status (`A` added, `M` modified, `D` deleted, `T` typechange)
+   * without rename pairing so existing protected test edits/deletes are separated cleanly from newly added tests.
+   */
+  async listChangedFilesWithStatus(
+    repoRoot: string,
+    runBase: string,
+    treeSha: string,
+  ): Promise<Array<{ path: string; status: 'A' | 'M' | 'D' | 'T' | 'U' }>> {
+    const { stdout } = await runGit(repoRoot, [
+      '--no-replace-objects',
+      'diff-tree',
+      '-r',
+      '--name-status',
+      '--no-renames',
+      '-z',
+      runBase,
+      treeSha,
+    ]);
+    if (!stdout) return [];
+    const tokens = stdout.split('\0');
+    const items: Array<{ path: string; status: 'A' | 'M' | 'D' | 'T' | 'U' }> = [];
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const code = tokens[i]!.trim().charAt(0).toUpperCase();
+      const relPath = tokens[i + 1]!.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!code || !relPath) continue;
+      const status = code === 'A' || code === 'M' || code === 'D' || code === 'T' ? code : 'U';
+      items.push({ path: relPath, status });
+    }
+    return items;
+  }
+
+  /**
+   * Lists every blob entry (`relPath -> objectOid`) inside an immutable Git commit or tree without touching disk.
+   */
+  async listTreeEntries(repoRoot: string, treeOrCommit: string): Promise<Map<string, string>> {
+    const { stdout } = await runGit(repoRoot, ['--no-replace-objects', 'ls-tree', '-r', '-z', treeOrCommit]);
+    const entries = new Map<string, string>();
+    if (!stdout) return entries;
+    for (const record of stdout.split('\0')) {
+      if (!record) continue;
+      const tabIdx = record.indexOf('\t');
+      if (tabIdx <= 0) continue;
+      const metaParts = record.slice(0, tabIdx).trim().split(/\s+/);
+      const oid = metaParts[2];
+      const relPath = record.slice(tabIdx + 1).replace(/\\/g, '/').replace(/^\/+/, '');
+      if (oid && relPath) {
+        entries.set(relPath, oid);
+      }
+    }
+    return entries;
+  }
+
+  /**
    * Reads a UTF-8 file directly from an immutable Git tree without touching disk.
    * Returns null if the path does not exist in `treeSha`.
    */

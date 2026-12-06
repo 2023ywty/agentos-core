@@ -48,8 +48,8 @@ async function initTempGitRepo(root: string): Promise<string> {
 }
 
 describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
-  it('initializes clean single-version v200 schema (33 STRICT tables), rejects legacy v5 DBs, and enforces DAG edge invariants', () => {
-    assert.equal(SCHEMA_VERSION, 200);
+  it('initializes clean v201 schema (34 STRICT tables), rejects legacy v5 DBs, and enforces DAG edge invariants', () => {
+    assert.equal(SCHEMA_VERSION, 201);
     const legacy = new DatabaseSync(':memory:');
     try {
       legacy.exec(`PRAGMA user_version = 5; PRAGMA application_id = ${APPLICATION_ID};`);
@@ -72,7 +72,7 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
       const countRow = db
         .prepare("SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .get() as { cnt: number };
-      assert.equal(Number(countRow.cnt), 33);
+      assert.equal(Number(countRow.cnt), 34);
 
       const proj = db.prepare('SELECT name, version, truth_profile_json FROM projects WHERE id = ?').get('p-v5') as {
         name: string;
@@ -391,14 +391,14 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
         if (input.instruction.includes('[NODE:audit-a]')) {
           promptsByNode.set('audit-a', input.instruction);
           return {
-            summary: 'SECRET_TOKEN_ALPHA: auth invariant verified',
+            summary: '# Auth Audit\n\nSECRET_TOKEN_ALPHA: auth invariant verified cleanly.',
             steps: [{ op: 'delay', ms: 40 }, { op: 'message', text: 'audit-a done' }],
           };
         }
         if (input.instruction.includes('[NODE:audit-b]')) {
           promptsByNode.set('audit-b', input.instruction);
           return {
-            summary: 'SECRET_TOKEN_BETA: storage invariant verified',
+            summary: '# Storage Audit\n\nSECRET_TOKEN_BETA: storage invariant verified cleanly.',
             steps: [{ op: 'delay', ms: 40 }, { op: 'message', text: 'audit-b done' }],
           };
         }
@@ -561,8 +561,8 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
       const accepted = (await accRes.json()) as GoalDetailView;
       assert.equal(accepted.goal.state, 'completed');
 
-      // Static asset & strict CSP audit on goals.js, goals-delivery.js, and goals-modals.js
-      for (const file of ['goals.js', 'goals-delivery.js', 'goals-modals.js']) {
+      // Static asset & strict CSP audit on split goals modules
+      for (const file of ['goals.js', 'goals-dag.js', 'goals-node-card.js', 'goals-delivery.js', 'goals-modals.js']) {
         const jsRes = await fetch(`${server.origin}/js/views/${file}`);
         assert.equal(jsRes.status, 200);
         assert.match(jsRes.headers.get('content-security-policy') ?? '', /style-src 'self'/);
@@ -616,7 +616,7 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
         };
       });
       fake.setHarnessScript('h-ok', {
-        summary: 'Recovered cleanly',
+        summary: '# Recovery Report\n\nRecovered cleanly via safe allowlisted harness path.',
         steps: [{ op: 'message', text: 'safe output' }],
       });
 
@@ -841,7 +841,7 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
             message: 'Autonomous web_fetch under externalEffectDefault=ask',
           });
           input.onEvent({ kind: 'usage', tokenIn: 10_000, tokenOut: 500, source: 'provider-usage' });
-          return { summary: 'FULL_ADVISORY_REPORT: 100% complete findings', nativeSessionId: 'sess-adv' };
+          return { summary: '# Advisory Audit Report\n\nFULL_ADVISORY_REPORT: 100% complete findings verified.', nativeSessionId: 'sess-adv' };
         }
         if (input.instruction.includes('[TEST:TIMEOUT_STEP]') && timeoutCalls === 0) {
           timeoutCalls += 1;
@@ -853,7 +853,7 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
         return origRun(input);
       };
       fake.setHarnessScript('paid-acp', {
-        summary: 'Resumed and finished cleanly',
+        summary: '# Resumed Node Report\n\nResumed and finished cleanly with verified repository output.',
         steps: [
           { op: 'usage', tokenIn: 5_000, tokenOut: 200, source: 'provider-usage' },
           { op: 'message', text: 'done' },
@@ -974,7 +974,7 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
       // Confirm artifact via REST `/confirm` with custom edited summary -> restores `succeeded` & `green`!
       const confRes = await fetch(
         `${server.origin}/api/v1/goals/${created.goal.id}/nodes/${skipNodeTarget.id}/confirm`,
-        { method: 'POST', headers, body: JSON.stringify({ artifactText: 'Owner confirmed manual summary', markAs: 'succeeded' }) },
+        { method: 'POST', headers, body: JSON.stringify({ artifactText: '# Owner Confirmed Summary\n\nOwner confirmed manual summary with verified output.', markAs: 'succeeded' }) },
       );
       assert.equal(confRes.status, 200);
       const afterConf = await core.goals.waitForGoalSettled(created.goal.id, 10_000);

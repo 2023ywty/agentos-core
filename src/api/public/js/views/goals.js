@@ -1,8 +1,5 @@
-// Multi-Agent Goal Team view (v1.1-a):
-// - Strict CSP compliant (zero inline style="...", zero innerHTML, DOM via textContent + SVG createElementNS)
-// - Layered inline SVG DAG topology board with click-to-drilldown into Workbench task detail
-// - Lightweight inline blueprint editor (drafting / awaiting_approval) with optimistic lock version
-// - Runtime node status cards with retry / skip recovery & report summary display
+// Multi-Agent Goal Team view (split in v2.0-b: DAG in `goals-dag.js`, runtime cards in `goals-node-card.js`).
+// Strict CSP compliant: zero inline style="...", zero innerHTML.
 
 import { api } from '../api.js';
 import {
@@ -13,79 +10,26 @@ import {
   formatDuration,
   formatTime,
   parseLinesOrComma,
-  pricingTierBadge,
   shortSha,
   stateBadge,
   toast,
   truthVerdictBadge,
 } from '../dom.js';
-import { hooks, state } from '../state.js';
-import { getFilteredGoals, loadGoalDetail, loadOverview, loadTaskDetail } from '../store.js';
+import { state } from '../state.js';
+import { getFilteredGoals, loadGoalDetail, loadOverview } from '../store.js';
+import { buildDagBoard, computeDraftBlueprintWarnings, computeDraftLayers } from './goals-dag.js';
+import { renderGoalDeliverySection } from './goals-delivery.js';
 import {
   buildSortedHarnessOptions,
   getDefaultHarnessId,
-  getSortedHarnesses,
-  openConfirmArtifactModal,
-  openForkNodeModal,
+  openAcceptGoalModal,
   openNewGoalModal as openNewGoalDialog,
-  openNodeExperimentModal,
   openReplanModal,
-  openResumeNodeModal,
-  openRetryNodeModal,
 } from './goals-modals.js';
-import { renderGoalDeliverySection } from './goals-delivery.js';
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-const NODE_STATE_LABELS = {
-  pending: '待就绪',
-  ready: '已就绪',
-  running: '执行中',
-  retrying: '重试中',
-  succeeded: '已完成',
-  degraded: '已降级',
-  failed: '失败',
-  blocked: '已阻塞',
-  blocked_safety: '安全阻塞',
-  skipped: '已跳过',
-};
-
-const FAILURE_CATEGORY_LABELS = {
-  transient: '瞬时故障 (transient)',
-  truth_failed: '真值未过 (truth_failed)',
-  conflict: '合并冲突 (conflict)',
-  safety_denied: '安全拒绝 (safety_denied · 禁止重试)',
-  budget_or_cancelled: '预算/取消 (budget_or_cancelled · 禁止重试)',
-};
-
-function svgEl(tag, attrs = {}, text = null) {
-  const node = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v === null || v === undefined) continue;
-    node.setAttribute(k, String(v));
-  }
-  if (text !== null && text !== undefined) {
-    node.textContent = String(text);
-  }
-  return node;
-}
-
-function truncateText(text, maxLen) {
-  const s = String(text ?? '');
-  if (s.length <= maxLen) return s;
-  return `${s.slice(0, Math.max(1, maxLen - 1))}…`;
-}
+import { renderRuntimeNodes } from './goals-node-card.js';
 
 function isEditableGoalState(goalState) {
   return goalState === 'drafting' || goalState === 'awaiting_approval';
-}
-
-function isRetryableGoalState(goalState) {
-  return ['running', 'partial_failed', 'conflict_escalated', 'review_required', 'halted_budget'].includes(goalState);
-}
-
-function findHarnessObj(harnessId) {
-  return (state.overview?.harnesses ?? []).find((h) => h.harnessId === harnessId) ?? null;
 }
 
 function formatWallBudget(maxWallMs) {
@@ -100,6 +44,14 @@ function formatCountShort(n) {
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
   if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
   return String(num);
+}
+
+function renderBlueprintWarningsBanner(warnings) {
+  if (!warnings || warnings.length === 0) return null;
+  return el('div', { class: 'banner banner-warn stack-xs blueprint-warn-box', dataset: { panel: 'blueprint-warnings' } }, [
+    el('strong', { class: 'text-sm', text: `⚠️ 蓝图反锚定与结构预检告警（${warnings.length} 条）` }),
+    ...warnings.map((w) => el('div', { class: 'text-sm', text: `• [${w.code}] ${w.message}` })),
+  ]);
 }
 
 async function downloadGoalSummaryMarkdown(goalId) {
@@ -165,230 +117,6 @@ export function syncGoalDraftFromDetail(detail, force = false) {
   state.goalDraftDirty = false;
 }
 
-function computeDraftLayers(draftNodes) {
-  const keyToNode = new Map();
-  for (const n of draftNodes) {
-    if (n.nodeKey) keyToNode.set(n.nodeKey, n);
-  }
-  const memo = new Map();
-  const visiting = new Set();
-  function depth(key) {
-    if (memo.has(key)) return memo.get(key);
-    if (visiting.has(key)) return 0; // cycle tolerated for preview; backend validates 422 on save
-    visiting.add(key);
-    const node = keyToNode.get(key);
-    let maxParent = -1;
-    if (node) {
-      for (const dep of node.dependsOn ?? []) {
-        if (dep !== key && keyToNode.has(dep)) {
-          maxParent = Math.max(maxParent, depth(dep));
-        }
-      }
-    }
-    visiting.delete(key);
-    const layer = maxParent + 1;
-    memo.set(key, layer);
-    return layer;
-  }
-  const out = {};
-  for (const n of draftNodes) {
-    out[n.nodeKey] = depth(n.nodeKey);
-  }
-  return out;
-}
-
-function buildDagBoard(nodes, isPreview) {
-  const wrap = el('div', { class: 'goal-dag-section' });
-  const head = el('div', { class: 'goal-section-head' }, [
-    el('h4', { text: isPreview ? 'DAG 拓扑预览（实时映射下方蓝图）' : 'DAG 执行拓扑板（点击已派发节点下钻任务详情）' }),
-    el('div', { class: 'goal-dag-legend' }, [
-      el('span', { class: 'goal-legend-item' }, [el('span', { class: 'goal-dot state-pending' }), '待执行']),
-      el('span', { class: 'goal-legend-item' }, [el('span', { class: 'goal-dot state-running' }), '执行中']),
-      el('span', { class: 'goal-legend-item' }, [el('span', { class: 'goal-dot state-succeeded' }), '已完成']),
-      el('span', { class: 'goal-legend-item' }, [el('span', { class: 'goal-dot state-degraded' }), '降级']),
-      el('span', { class: 'goal-legend-item' }, [el('span', { class: 'goal-dot state-failed' }), '失败']),
-      el('span', { class: 'goal-legend-item' }, [el('span', { class: 'goal-dot state-blocked_safety' }), '安全阻塞']),
-    ]),
-  ]);
-  wrap.appendChild(head);
-
-  if (!nodes || nodes.length === 0) {
-    wrap.appendChild(
-      el('div', { class: 'goal-dag-empty muted', text: '暂无子目标节点。点击上方「生成蓝图」由 Commander 自动拆解，或在下方「+ 添加子目标」手工构建 DAG。' }),
-    );
-    return wrap;
-  }
-
-  // Group nodes by topological layer
-  const columns = new Map();
-  let maxLayer = 0;
-  for (const n of nodes) {
-    const layer = typeof n.layer === 'number' ? n.layer : 0;
-    maxLayer = Math.max(maxLayer, layer);
-    if (!columns.has(layer)) columns.set(layer, []);
-    columns.get(layer).push(n);
-  }
-
-  const NODE_W = 204;
-  const NODE_H = 74;
-  const COL_GAP = 64;
-  const ROW_GAP = 22;
-  const PAD_X = 24;
-  const PAD_Y = 28;
-
-  let maxRows = 1;
-  for (const col of columns.values()) {
-    maxRows = Math.max(maxRows, col.length);
-  }
-
-  const svgW = Math.max(520, PAD_X * 2 + (maxLayer + 1) * NODE_W + maxLayer * COL_GAP);
-  const svgH = Math.max(150, PAD_Y * 2 + maxRows * NODE_H + (maxRows - 1) * ROW_GAP + 14);
-
-  const svg = svgEl('svg', {
-    class: 'goal-svg',
-    viewBox: `0 0 ${svgW} ${svgH}`,
-    width: svgW,
-    height: svgH,
-    role: 'img',
-    'aria-label': '目标团队子目标依赖 DAG 拓扑图',
-  });
-
-  // Arrowhead markers
-  const defs = svgEl('defs');
-  const makeMarker = (id, cls) => {
-    const m = svgEl('marker', {
-      id,
-      viewBox: '0 0 10 10',
-      refX: '9',
-      refY: '5',
-      markerWidth: '6',
-      markerHeight: '6',
-      orient: 'auto-start-reverse',
-    });
-    m.appendChild(svgEl('path', { d: 'M 0 1.5 L 10 5 L 0 8.5 z', class: cls }));
-    return m;
-  };
-  defs.appendChild(makeMarker('goal-arrow-default', 'goal-arrow-head'));
-  defs.appendChild(makeMarker('goal-arrow-ok', 'goal-arrow-head is-ok'));
-  defs.appendChild(makeMarker('goal-arrow-blocked', 'goal-arrow-head is-blocked'));
-  svg.appendChild(defs);
-
-  // Layer header labels & compute exact node centers
-  const posByKey = new Map();
-  for (let l = 0; l <= maxLayer; l += 1) {
-    const col = columns.get(l) ?? [];
-    const x = PAD_X + l * (NODE_W + COL_GAP);
-    svg.appendChild(
-      svgEl('text', { x: x + NODE_W / 2, y: 16, 'text-anchor': 'middle', class: 'goal-svg-layer-label' }, `Layer ${l}`),
-    );
-    const colH = col.length * NODE_H + Math.max(0, col.length - 1) * ROW_GAP;
-    const startY = PAD_Y + (svgH - PAD_Y * 2 - colH) / 2;
-    col.forEach((n, idx) => {
-      const y = startY + idx * (NODE_H + ROW_GAP);
-      posByKey.set(n.key, { x, y, node: n });
-    });
-  }
-
-  // Draw cubic Bezier dependency edges first (behind nodes)
-  const edgeGroup = svgEl('g', { class: 'goal-svg-edges' });
-  for (const n of nodes) {
-    const dst = posByKey.get(n.key);
-    if (!dst) continue;
-    for (const depKey of n.dependsOnKeys ?? []) {
-      const src = posByKey.get(depKey);
-      if (!src) continue;
-      const x1 = src.x + NODE_W;
-      const y1 = src.y + NODE_H / 2;
-      const x2 = dst.x;
-      const y2 = dst.y + NODE_H / 2;
-      const dx = Math.max(28, (x2 - x1) * 0.45);
-      const pathD = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-      const srcState = src.node.state;
-      let edgeCls = 'goal-svg-edge';
-      let marker = 'url(#goal-arrow-default)';
-      if (srcState === 'succeeded') {
-        edgeCls += ' is-ok';
-        marker = 'url(#goal-arrow-ok)';
-      } else if (srcState === 'failed' || srcState === 'blocked' || srcState === 'blocked_safety') {
-        edgeCls += ' is-blocked';
-        marker = 'url(#goal-arrow-blocked)';
-      } else if (n.criticality === 'optional') {
-        edgeCls += ' is-optional';
-      }
-      edgeGroup.appendChild(svgEl('path', { d: pathD, class: edgeCls, 'marker-end': marker }));
-    }
-  }
-  svg.appendChild(edgeGroup);
-
-  // Draw nodes
-  const nodeGroup = svgEl('g', { class: 'goal-svg-nodes' });
-  for (const n of nodes) {
-    const pos = posByKey.get(n.key);
-    if (!pos) continue;
-    const nodeState = n.state || 'pending';
-    const clickable = Boolean(n.taskId);
-    const g = svgEl('g', {
-      class: `goal-svg-node state-${nodeState} crit-${n.criticality}${clickable ? ' is-clickable' : ''}`,
-      'data-node-key': n.key,
-    });
-    if (clickable) {
-      g.setAttribute('tabindex', '0');
-      g.setAttribute('role', 'button');
-      g.setAttribute('aria-label', `查看子目标 ${n.title} 对应的任务详情`);
-      const openTask = () => {
-        hooks.switchView('workbench');
-        void loadTaskDetail(n.taskId);
-      };
-      g.addEventListener('click', openTask);
-      g.addEventListener('keydown', (evt) => {
-        if (evt.key === 'Enter' || evt.key === ' ') {
-          evt.preventDefault();
-          openTask();
-        }
-      });
-    }
-
-    g.appendChild(
-      svgEl('rect', {
-        x: pos.x,
-        y: pos.y,
-        width: NODE_W,
-        height: NODE_H,
-        rx: 9,
-        ry: 9,
-        class: 'goal-svg-rect',
-      }),
-    );
-
-    const critLabel = n.criticality === 'optional' ? '支线' : '主线';
-    const modeLabel = n.outputMode === 'artifact' ? '产物' : '代码';
-    g.appendChild(
-      svgEl('text', { x: pos.x + 11, y: pos.y + 18, class: 'goal-svg-key' }, truncateText(n.key, 15)),
-    );
-    g.appendChild(
-      svgEl('text', { x: pos.x + NODE_W - 11, y: pos.y + 18, 'text-anchor': 'end', class: 'goal-svg-tag' }, `${critLabel}·${modeLabel}`),
-    );
-    g.appendChild(
-      svgEl('text', { x: pos.x + 11, y: pos.y + 41, class: 'goal-svg-title' }, truncateText(n.title || '(未命名)', 20)),
-    );
-    const truthDot = n.truthVerdict === 'green' ? '🟢 ' : n.truthVerdict === 'red' ? '🔴 ' : n.truthVerdict === 'amber' ? '🟡 ' : '';
-    const stateText = isPreview ? '待批准' : (NODE_STATE_LABELS[nodeState] ?? nodeState);
-    g.appendChild(
-      svgEl('text', { x: pos.x + 11, y: pos.y + 60, class: 'goal-svg-meta' }, `${truthDot}${stateText}`),
-    );
-    g.appendChild(
-      svgEl('text', { x: pos.x + NODE_W - 11, y: pos.y + 60, 'text-anchor': 'end', class: 'goal-svg-meta' }, truncateText(n.harnessId || '—', 14)),
-    );
-
-    nodeGroup.appendChild(g);
-  }
-  svg.appendChild(nodeGroup);
-
-  const scrollBox = el('div', { class: 'goal-dag-wrap' }, [svg]);
-  wrap.appendChild(scrollBox);
-  return wrap;
-}
-
 function renderBlueprintEditor(detail) {
   const goal = detail.goal;
   const draftNodes = state.goalDraftNodes ?? [];
@@ -415,6 +143,13 @@ function renderBlueprintEditor(detail) {
         truthVerdict: null,
       }));
       dagHolder.appendChild(buildDagBoard(previewNodes, true));
+    }
+    const warnHolder = $('goal-blueprint-warn-holder');
+    if (warnHolder) {
+      clear(warnHolder);
+      const warns = computeDraftBlueprintWarnings(state.goalDraftNodes ?? [], state.overview?.harnesses ?? []);
+      const banner = renderBlueprintWarningsBanner(warns);
+      if (banner) warnHolder.appendChild(banner);
     }
     const dirtyPill = $('goal-draft-dirty-pill');
     if (dirtyPill) dirtyPill.classList.remove('hidden');
@@ -620,14 +355,11 @@ function renderBlueprintEditor(detail) {
       el('option', { value: 'upstream-summary', text: 'upstream-summary（注入上游摘要）' }),
       el('option', { value: 'blind-diff', text: 'blind-diff（盲审 Diff）' }),
     ]);
-    ctxSelect.value = node.contextMode;
+    ctxSelect.value = node.dependsOn.length === 0 ? 'isolated' : node.contextMode;
     ctxSelect.addEventListener('change', () => {
-      node.contextMode = ctxSelect.value;
-      state.goalDraftDirty = true;
-      const dirtyPill = $('goal-draft-dirty-pill');
-      if (dirtyPill) dirtyPill.classList.remove('hidden');
-      const approveBtn = $('btn-goal-approve');
-      if (approveBtn) approveBtn.disabled = true;
+      node.contextMode = node.dependsOn.length === 0 ? 'isolated' : ctxSelect.value;
+      ctxSelect.value = node.contextMode;
+      markDirtyAndRefreshDag();
     });
 
     const accSelect = el('select', {}, [
@@ -701,6 +433,10 @@ function renderBlueprintEditor(detail) {
             if (!node.dependsOn.includes(other.nodeKey)) node.dependsOn.push(other.nodeKey);
           } else {
             node.dependsOn = node.dependsOn.filter((d) => d !== other.nodeKey);
+            if (node.dependsOn.length === 0) {
+              node.contextMode = 'isolated';
+              ctxSelect.value = 'isolated';
+            }
           }
           markDirtyAndRefreshDag();
         });
@@ -768,264 +504,6 @@ function renderBlueprintEditor(detail) {
     section.appendChild(card);
   });
 
-  return section;
-}
-
-function renderRuntimeNodes(detail) {
-  const goal = detail.goal;
-  const canRecover = isRetryableGoalState(goal.state);
-  const allowDirectResume = detail.stopHandoff
-    ? detail.stopHandoff.allowDirectResume
-    : !(goal.state === 'halted_budget' || detail.budgetUsage?.budgetExhausted);
-  const enabledHarnessCount = getSortedHarnesses().filter((h) => h.enabled).length;
-  const section = el('div', { class: 'stack-sm' }, [
-    el('div', { class: 'goal-section-head' }, [
-      el('h4', { text: `子目标执行明细与 6 合 1 恢复动作箱（${detail.nodes.length}）` }),
-      el('span', { class: 'muted text-sm', text: '1 节点 = 1 持久化任务；工作台验收 / 续跑 / 分叉 / 实验选胜者自动回流推进' }),
-    ]),
-  ]);
-
-  for (const node of detail.nodes) {
-    const active = node.state === 'running' || node.state === 'retrying';
-    const runs = node.runs ?? [];
-    const ckpts = node.checkpoints ?? [];
-    const hasResumable = runs.some((r) => r.canResumeL1 || r.canResumeL2);
-    const hasConfirmableArtifact = Boolean(
-      (node.artifact_text && node.artifact_text.trim())
-      || node.result_tree_sha
-      || runs.some((r) => r.hasSummary || r.resultTreeSha)
-      || ckpts.length > 0,
-    );
-    const verifiableRunId = node.latest_run_id && (node.result_tree_sha || runs.some((r) => r.id === node.latest_run_id && r.resultTreeSha) || ckpts.some((c) => c.runId === node.latest_run_id))
-      ? node.latest_run_id
-      : (runs.find((r) => r.resultTreeSha)?.id ?? ckpts[0]?.runId ?? null);
-    const harnessObj = findHarnessObj(node.harness_id);
-
-    const actions = el('div', { class: 'goal-actions-bar' });
-    if (canRecover && !active && node.state !== 'succeeded' && verifiableRunId) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          dataset: { action: 'node-verify', nodeKey: node.node_key },
-          text: '独立验真',
-          onClick: async () => {
-            try {
-              const res = await api(`/api/v1/runs/${encodeURIComponent(verifiableRunId)}/verify`, { method: 'POST', body: {} });
-              const v = res.verdict;
-              toast(`[${node.node_key}] 验真完成：${v.verdict.toUpperCase()} (${v.passedChecks}/${v.totalChecks})`, v.verdict === 'red' ? 'danger' : 'ok');
-              await Promise.all([loadGoalDetail(goal.id), loadOverview({ quiet: true })]);
-            } catch (err) {
-              toast(err.message || '独立验真失败', 'danger');
-            }
-          },
-        }),
-      );
-    }
-    if (canRecover && !active && node.state !== 'succeeded' && hasConfirmableArtifact) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: node.advisoryAuditOnly ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm',
-          dataset: { action: 'node-confirm', nodeKey: node.node_key },
-          text: '确认产物继续',
-          onClick: () => openConfirmArtifactModal(goal.id, node),
-        }),
-      );
-    }
-    if (canRecover && allowDirectResume && !active && hasResumable) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          dataset: { action: 'node-resume', nodeKey: node.node_key },
-          text: 'L1/L2 续跑',
-          onClick: () => openResumeNodeModal(goal.id, node),
-        }),
-      );
-    }
-    if (canRecover && allowDirectResume && !active && ckpts.length > 0) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          dataset: { action: 'node-fork', nodeKey: node.node_key },
-          text: `检查点分叉 (${ckpts.length})`,
-          onClick: () => openForkNodeModal(goal.id, node),
-        }),
-      );
-    }
-    if (canRecover && allowDirectResume && !active && enabledHarnessCount >= 2) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          dataset: { action: 'node-experiment', nodeKey: node.node_key },
-          text: '对比实验',
-          onClick: () => openNodeExperimentModal(goal.id, node),
-        }),
-      );
-    }
-    if (canRecover && allowDirectResume && !active) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          dataset: { action: 'node-retry', nodeKey: node.node_key },
-          text: '干净重跑',
-          onClick: () => openRetryNodeModal(goal.id, node),
-        }),
-      );
-    }
-    if (canRecover && ['failed', 'blocked', 'blocked_safety', 'pending', 'ready', 'degraded'].includes(node.state)) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: 'btn btn-ghost btn-sm',
-          dataset: { action: 'node-skip', nodeKey: node.node_key },
-          text: '跳过',
-          onClick: async () => {
-            try {
-              const updated = await api(
-                `/api/v1/goals/${encodeURIComponent(goal.id)}/nodes/${encodeURIComponent(node.id)}/skip`,
-                { method: 'POST', body: {} },
-              );
-              state.goalDetail = updated;
-              toast(
-                node.criticality === 'critical'
-                  ? `已跳过主线节点 ${node.node_key}（最终结论将降为 amber）`
-                  : `已跳过节点 ${node.node_key}`,
-                'ok',
-              );
-              await loadOverview({ quiet: true });
-              renderGoalDetail();
-            } catch (err) {
-              toast(err.message || '跳过节点失败', 'danger');
-            }
-          },
-        }),
-      );
-    }
-    if (node.task_id) {
-      actions.appendChild(
-        el('button', {
-          type: 'button',
-          class: 'btn btn-ghost btn-sm',
-          dataset: { action: 'node-open-task', nodeKey: node.node_key },
-          text: '工作台详情 →',
-          onClick: () => {
-            hooks.switchView('workbench');
-            void loadTaskDetail(node.task_id);
-          },
-        }),
-      );
-    }
-
-    const totalTcs = Number(node.totalToolCalls ?? 0);
-    const totalIn = Number(node.totalTokenIn ?? 0);
-    const totalOut = Number(node.totalTokenOut ?? 0);
-    const tcBadge = totalTcs >= 80
-      ? el('span', { class: 'badge badge-usage-danger mono', text: `⚠ ${totalTcs} calls` })
-      : totalTcs >= 40
-        ? el('span', { class: 'badge badge-usage-warn mono', text: `${totalTcs} calls` })
-        : totalTcs > 0
-          ? el('span', { class: 'badge badge-neutral mono', text: `${totalTcs} calls` })
-          : null;
-    const tokBadge = totalIn >= 400_000
-      ? el('span', { class: 'badge badge-usage-danger mono', text: `⚠ ${formatCountShort(totalIn)} tok` })
-      : totalIn >= 200_000
-        ? el('span', { class: 'badge badge-usage-warn mono', text: `${formatCountShort(totalIn)} tok` })
-        : totalIn > 0
-          ? el('span', { class: 'badge badge-neutral mono', text: `${formatCountShort(totalIn)}/${formatCountShort(totalOut)} tok` })
-          : null;
-
-    const badges = el('div', { class: 'row-inline' }, [
-      stateBadge(node.state),
-      el('span', {
-        class: `badge ${node.criticality === 'optional' ? 'badge-neutral' : 'badge-info'}`,
-        text: node.criticality === 'optional' ? '支线 optional' : '主线 critical',
-      }),
-      el('span', { class: 'badge badge-neutral mono', text: node.output_mode }),
-      el('span', { class: 'badge badge-neutral mono', text: node.context_mode }),
-      el('span', { class: 'badge badge-neutral mono', text: node.harness_id }),
-      harnessObj ? pricingTierBadge(harnessObj) : null,
-      tcBadge,
-      tokBadge,
-      truthVerdictBadge(node.truthVerdict, node.truthPassed, node.truthTotal),
-      node.unknownUsageCount > 0
-        ? el('span', { class: 'badge badge-warn mono', text: `usage unknown ×${node.unknownUsageCount}` })
-        : null,
-      node.interruptedRunCount > 0
-        ? el('span', { class: 'badge badge-neutral mono', text: `中断 ×${node.interruptedRunCount}` })
-        : null,
-    ]);
-
-    const metaParts = [
-      `尝试 ${node.attempt_count} 次${runs.length > 0 ? `（同一 Task 下 ${runs.length} Run）` : ''}`,
-      node.rework_count > 0 ? ` · 返工 ${node.rework_count} 次` : '',
-      node.durationMs !== null ? ` · 耗时 ${formatDuration(node.durationMs)}` : '',
-      node.totalCostMicroUsd > 0 ? ` · 费用 ${formatCostUsd(node.totalCostMicroUsd, node.hasContextDeltaEstimate)}` : '',
-      node.dependsOnKeys.length > 0 ? ` · 依赖: ${node.dependsOnKeys.join(', ')}` : ' · 根层节点',
-      node.result_tree_sha ? ` · tree ${shortSha(node.result_tree_sha)}` : '',
-    ];
-
-    const auditDetails = node.auditDetails ?? [];
-    const issuePanel = node.pendingExperimentGroupId
-      ? el('div', { class: 'goal-exp-box' }, [
-          el('strong', { text: '🧪 Fork-Run 对比实验待决出胜出者' }),
-          el('div', { class: 'text-sm', text: '请点「工作台详情 →」对比各变体并验收胜出 Run，目标团队将自动推进下游；或直接点「确认产物继续」。' }),
-        ])
-      : node.advisoryAuditOnly
-        ? el('div', { class: 'goal-advisory-box stack-xs' }, [
-            el('strong', { text: `⚠ 产物已完整生成（${(node.artifact_text ?? '').length} 字），检测到 ${auditDetails.length} 条 ask 旁路审计告警，确认无风险可一键「确认产物继续」：` }),
-            ...auditDetails.slice(0, 5).map((a) =>
-              el('div', {
-                class: 'mono text-sm',
-                text: `• ${a.toolName ?? a.operation} (${a.reason})${a.message ? `: ${a.message.slice(0, 140)}` : ''}`,
-              }),
-            ),
-          ])
-        : (node.failure_category || node.failure_detail)
-          ? el('div', { class: 'goal-failure-box' }, [
-              node.failure_category
-                ? el('div', {
-                    class: 'goal-failure-cat',
-                    text: FAILURE_CATEGORY_LABELS[node.failure_category] ?? node.failure_category,
-                  })
-                : null,
-              node.failure_detail ? el('div', { class: 'mono', text: node.failure_detail }) : null,
-              ...auditDetails.slice(0, 4).map((a) =>
-                el('div', {
-                  class: 'mono text-sm',
-                  text: `• [${a.severity}] ${a.toolName ?? a.operation}: ${a.reason}`,
-                }),
-              ),
-            ])
-          : null;
-
-    const card = el('div', { class: `goal-runtime-card state-${node.state}` }, [
-      el('div', { class: 'goal-runtime-head' }, [
-        el('div', { class: 'stack-xs' }, [
-          el('div', { class: 'row-inline' }, [
-            el('span', { class: 'mono muted', text: `#${node.ordinal + 1} · L${node.layer}` }),
-            el('strong', { text: `${node.node_key} — ${node.title}` }),
-          ]),
-          badges,
-        ]),
-      ]),
-      el('div', { class: 'goal-runtime-meta muted mono' }, metaParts),
-      actions,
-      issuePanel,
-      node.artifact_text
-        ? el('details', { class: 'goal-artifact-details' }, [
-            el('summary', { text: `查看节点产出全文（${node.artifact_text.length.toLocaleString()} 字）` }),
-            el('pre', { class: 'goal-artifact-pre', text: node.artifact_text }),
-          ])
-        : null,
-    ]);
-
-    section.appendChild(card);
-  }
   return section;
 }
 
@@ -1223,13 +701,18 @@ export function renderGoalDetail() {
   }
 
   if (goal.state === 'review_required' || goal.state === 'partial_failed') {
+    const needsAdj = goal.verdict === 'amber' || goal.verdict === 'red' || !goal.verdict;
     actionRow.appendChild(
       el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm',
         dataset: { action: 'goal-accept' },
-        text: '验收汇总',
+        text: needsAdj ? '裁决并验收汇总' : '验收汇总',
         onClick: async () => {
+          if (needsAdj) {
+            openAcceptGoalModal(detail);
+            return;
+          }
           try {
             const updated = await api(`/api/v1/goals/${encodeURIComponent(goal.id)}/accept`, {
               method: 'POST',
@@ -1345,6 +828,15 @@ export function renderGoalDetail() {
     dagHolder.appendChild(buildDagBoard(runtimeNodes, false));
   }
   container.appendChild(dagHolder);
+
+  // Anti-anchoring & structural blueprint warnings (amber alert)
+  const warnHolder = el('div', { id: 'goal-blueprint-warn-holder' });
+  const initialWarnings = editable
+    ? computeDraftBlueprintWarnings(state.goalDraftNodes ?? [], state.overview?.harnesses ?? [])
+    : (detail.blueprintWarnings ?? []);
+  const warnBanner = renderBlueprintWarningsBanner(initialWarnings);
+  if (warnBanner) warnHolder.appendChild(warnBanner);
+  container.appendChild(warnHolder);
 
   // v1.2-a: Reduce merge / conflict resolution / total truth / delivery bar
   if (!editable) {

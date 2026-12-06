@@ -1846,3 +1846,28 @@ table.data-table th {
   opacity: 0.65;
   text-decoration: line-through;
 }
+
+/* v2.0-b: Tier 2 Blind Review, Immutable Adjudication Receipts & Blueprint Warnings */
+.blind-review-box,
+.adjudication-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+}
+
+.adjudication-box {
+  border-style: dashed;
+}
+
+.adjudication-item {
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.blueprint-warn-box {
+  margin-top: 6px;
+}

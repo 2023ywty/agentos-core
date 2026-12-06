@@ -1,5 +1,7 @@
 import { CoreError } from '../../domain/errors.js';
 import type {
+  BlindReviewRecord,
+  BlindReviewStatus,
   EvalCheckSpec,
   GoalConflictItem,
   GoalNodeRow,
@@ -10,8 +12,9 @@ import type {
   WriteEnforcementMode,
 } from '../../domain/types.js';
 import type { ControlPlane } from '../control-plane.js';
+import { resolveModelFamily } from '../blind-reviewer.js';
 import { addNullableInt, isUnknownUsageRun } from '../run-accounting.js';
-import { computeNodeLayers } from './dag.js';
+import { computeBlueprintWarnings, computeNodeLayers } from './dag.js';
 import { collectGoalStopHandoff, computeGoalBudgetStatus } from './handoff.js';
 import {
   ACTIVE_NODE_STATES,
@@ -63,7 +66,7 @@ export function deriveDetailReduceFields(
 } {
   const totalTruth = goal.merged_tree_sha
     ? ([...mergeAttempts].reverse().find((a) => a.parsedDetail?.totalTruth?.treeSha === goal.merged_tree_sha)?.parsedDetail?.totalTruth ?? null)
-    : null;
+    : ([...mergeAttempts].reverse().find((a) => a.parsedDetail?.phase === 'total_truth' && a.parsedDetail?.totalTruth)?.parsedDetail?.totalTruth ?? null);
   const writeEnforcement = totalTruth?.writeEnforcement
     ?? [...mergeAttempts].reverse().find((a) => a.parsedDetail?.writeEnforcement)?.parsedDetail?.writeEnforcement
     ?? null;
@@ -184,7 +187,8 @@ export function queryGoalDetail(
            r.state AS run_state, r.duration_ms, r.token_in, r.token_out, r.token_source,
            r.cost_micro_usd, r.write_enforcement,
            v.verdict AS truth_verdict, v.tree_sha AS truth_tree_sha,
-           v.passed_checks AS truth_passed, v.total_checks AS truth_total
+           v.passed_checks AS truth_passed, v.total_checks AS truth_total,
+           v.reasons_json AS truth_reasons_json, v.blind_review_json AS truth_blind_review_json
     FROM goal_nodes n
     LEFT JOIN task_runs r ON r.id = n.latest_run_id
     LEFT JOIN run_truth_verdicts v ON v.run_id = n.latest_run_id
@@ -195,6 +199,7 @@ export function queryGoalDetail(
     token_source: string | null; cost_micro_usd: number | null; write_enforcement: string | null;
     truth_verdict: TruthVerdictLevel | null; truth_tree_sha: string | null;
     truth_passed: number | null; truth_total: number | null;
+    truth_reasons_json: string | null; truth_blind_review_json: string | null;
   }>;
 
   const edges = readGoalEdges(core, goalId);
@@ -219,8 +224,17 @@ export function queryGoalDetail(
     const {
       run_state, duration_ms, token_in, token_out, token_source,
       cost_micro_usd, write_enforcement, truth_verdict, truth_tree_sha, truth_passed, truth_total,
+      truth_reasons_json, truth_blind_review_json,
       ...baseNode
     } = n;
+    let truthReasons: string[] = [];
+    if (truth_reasons_json) {
+      try { truthReasons = JSON.parse(truth_reasons_json) as string[]; } catch { truthReasons = []; }
+    }
+    let truthBlindReviewStatus: BlindReviewStatus | null = null;
+    if (truth_blind_review_json) {
+      try { truthBlindReviewStatus = (JSON.parse(truth_blind_review_json) as BlindReviewRecord).status ?? null; } catch { truthBlindReviewStatus = null; }
+    }
 
     const taskRuns = n.task_id
       ? (core.storage.db.prepare(
@@ -324,6 +338,7 @@ export function queryGoalDetail(
       runState: run_state, durationMs: duration_ms, tokenIn: token_in, tokenOut: token_out,
       tokenSource: token_source, costMicroUsd: cost_micro_usd, writeEnforcement: write_enforcement,
       truthVerdict: truth_verdict, truthTreeSha: truth_tree_sha, truthPassed: truth_passed, truthTotal: truth_total,
+      truthReasons, truthBlindReviewStatus,
       advisoryAuditOnly, auditDetails: latestAudit.details,
       pendingExperimentGroupId: pendingExpRow?.id ?? null,
       totalToolCalls: nodeToolCalls, totalTokenIn: nodeTokenIn, totalTokenOut: nodeTokenOut,
@@ -354,6 +369,11 @@ export function queryGoalDetail(
   }
 
   const stopHandoff = collectGoalStopHandoff(core, goal, rawNodes, mergeAttempts, budget, nowTs, budgetStatus);
+  const harnessFamilyById = new Map<string, string | null>(
+    core.harnesses.list().map((h) => [h.harnessId, resolveModelFamily(h.policy)]),
+  );
+  const blueprintWarnings = computeBlueprintWarnings(rawNodes, edges, harnessFamilyById);
+  const adjudications = core.listGoalAdjudications(goal.id);
   return {
     goal: { ...goal, budget },
     nodes,
@@ -361,6 +381,8 @@ export function queryGoalDetail(
     mergeAttempts,
     ...deriveDetailReduceFields(goal, rawNodes, mergeAttempts),
     stopHandoff,
+    blueprintWarnings,
+    adjudications,
     budgetUsage: {
       elapsedMs: budgetStatus.elapsedMs,
       maxWallMs: budget.maxWallMs,

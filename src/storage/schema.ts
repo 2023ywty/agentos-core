@@ -1,13 +1,74 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 export const APPLICATION_ID = 0x414F5333; // AOS3
 
 /**
- * Clean single-version v2.0 SQLite STRICT schema (Decision D3).
+ * Clean v2.x SQLite STRICT schema (Decision D3).
  * Legacy v1.x databases (`user_version` 1..6) fail closed with explicit rebuild instructions.
+ * Additive v2.0-a (`200`) -> v2.0-b (`201`) upgrade preserves existing v2.0 configs cleanly.
  */
-export const SCHEMA_VERSION = 200;
+export const SCHEMA_VERSION = 201;
 export const LEGACY_MAX_SCHEMA_VERSION = 6;
+
+const RUN_TRUTH_VERDICTS_DDL = `
+  CREATE TABLE run_truth_verdicts (
+    run_id              TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(id),
+    task_id             TEXT NOT NULL REFERENCES tasks(id),
+    project_id          TEXT NOT NULL REFERENCES projects(id),
+    tree_sha            TEXT NOT NULL,
+    verdict             TEXT NOT NULL CHECK (verdict IN ('green', 'amber', 'red')),
+    passed_checks       INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
+    total_checks        INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
+    reasons_json        TEXT NOT NULL CHECK (json_valid(reasons_json)),
+    results_json        TEXT NOT NULL CHECK (json_valid(results_json)),
+    verdict_digest      TEXT NOT NULL CHECK (length(verdict_digest) = 64),
+    contract_digest     TEXT NOT NULL CHECK (length(contract_digest) = 64),
+    evaluator_digest    TEXT NOT NULL CHECK (length(evaluator_digest) = 64),
+    negative_scope_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(negative_scope_json)),
+    blind_review_json   TEXT CHECK (blind_review_json IS NULL OR json_valid(blind_review_json)),
+    duration_ms         INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    notify_suppressed   INTEGER NOT NULL DEFAULT 0 CHECK (notify_suppressed IN (0, 1)),
+    evaluated_at        INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX run_truth_verdicts_by_project ON run_truth_verdicts(project_id, verdict, evaluated_at);
+`;
+
+const RUN_ADJUDICATIONS_DDL = `
+  CREATE TABLE run_adjudications (
+    id                    TEXT PRIMARY KEY NOT NULL,
+    project_id            TEXT NOT NULL REFERENCES projects(id),
+    target_kind           TEXT NOT NULL CHECK (target_kind IN ('run', 'goal')),
+    run_id                TEXT REFERENCES task_runs(id),
+    task_id               TEXT REFERENCES tasks(id),
+    goal_id               TEXT REFERENCES goals(id),
+    node_id               TEXT,
+    target_verdict        TEXT NOT NULL CHECK (target_verdict IN ('green', 'amber', 'red', 'unverified')),
+    target_verdict_digest TEXT NOT NULL CHECK (length(target_verdict_digest) = 64),
+    action                TEXT NOT NULL CHECK (action IN ('accept_delivery', 'confirm_node_artifact', 'accept_goal', 'manual_waiver')),
+    category              TEXT NOT NULL CHECK (category IN ('process_violation', 'business_defect', 'accepted_risk')),
+    dispositions_json     TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(dispositions_json)),
+    known_limits          TEXT NOT NULL DEFAULT '',
+    rationale             TEXT NOT NULL DEFAULT '',
+    feedback_tag          TEXT,
+    decided_by            TEXT NOT NULL,
+    decided_at            INTEGER NOT NULL,
+    CHECK ((target_kind = 'run' AND run_id IS NOT NULL) OR (target_kind = 'goal' AND goal_id IS NOT NULL))
+  ) STRICT;
+  CREATE INDEX run_adjudications_by_run ON run_adjudications(run_id, decided_at) WHERE run_id IS NOT NULL;
+  CREATE INDEX run_adjudications_by_goal ON run_adjudications(goal_id, decided_at) WHERE goal_id IS NOT NULL;
+  CREATE INDEX run_adjudications_by_project ON run_adjudications(project_id, decided_at);
+  CREATE TRIGGER run_adjudications_no_update
+    BEFORE UPDATE ON run_adjudications
+  BEGIN
+    SELECT RAISE(ABORT, 'run_adjudications is append-only');
+  END;
+  CREATE TRIGGER run_adjudications_no_delete
+    BEFORE DELETE ON run_adjudications
+  BEGIN
+    SELECT RAISE(ABORT, 'run_adjudications is append-only');
+  END;
+`;
 
 export const SCHEMA_SQL = `
   CREATE TABLE projects (
@@ -386,21 +447,7 @@ export const SCHEMA_SQL = `
   ) STRICT;
   CREATE INDEX eval_batch_items_by_batch ON eval_batch_items(batch_id, case_id, variant_index);
 
-  CREATE TABLE run_truth_verdicts (
-    run_id            TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(id),
-    task_id           TEXT NOT NULL REFERENCES tasks(id),
-    project_id        TEXT NOT NULL REFERENCES projects(id),
-    tree_sha          TEXT NOT NULL,
-    verdict           TEXT NOT NULL CHECK (verdict IN ('green', 'amber', 'red')),
-    passed_checks     INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
-    total_checks      INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
-    reasons_json      TEXT NOT NULL CHECK (json_valid(reasons_json)),
-    results_json      TEXT NOT NULL CHECK (json_valid(results_json)),
-    duration_ms       INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
-    notify_suppressed INTEGER NOT NULL DEFAULT 0 CHECK (notify_suppressed IN (0, 1)),
-    evaluated_at      INTEGER NOT NULL
-  ) STRICT;
-  CREATE INDEX run_truth_verdicts_by_project ON run_truth_verdicts(project_id, verdict, evaluated_at);
+${RUN_TRUTH_VERDICTS_DDL}
 
   CREATE TABLE goals (
     id                  TEXT PRIMARY KEY NOT NULL,
@@ -493,6 +540,7 @@ export const SCHEMA_SQL = `
     duration_ms         INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
     UNIQUE (goal_id, round)
   ) STRICT;
+${RUN_ADJUDICATIONS_DDL}
 `;
 
 export function readSchemaVersion(db: DatabaseSync): number {
@@ -550,6 +598,82 @@ export function assertStorageSchema(db: DatabaseSync): number {
   return version;
 }
 
+function sha256Hex(input: string): string {
+  return createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+function upgradeV200ToV201(db: DatabaseSync): void {
+  assertStorageIdentity(db);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existingRows = db.prepare(`
+      SELECT run_id, task_id, project_id, tree_sha, verdict, passed_checks, total_checks,
+             reasons_json, results_json, duration_ms, notify_suppressed, evaluated_at
+      FROM run_truth_verdicts
+    `).all() as Array<{
+      run_id: string;
+      task_id: string;
+      project_id: string;
+      tree_sha: string;
+      verdict: string;
+      passed_checks: number;
+      total_checks: number;
+      reasons_json: string;
+      results_json: string;
+      duration_ms: number;
+      notify_suppressed: number;
+      evaluated_at: number;
+    }>;
+
+    // `run_truth_verdicts` has zero incoming FKs; recreating from exact DDL keeps sqlite_schema byte-identical to fresh v201.
+    db.exec('DROP TABLE run_truth_verdicts');
+    db.exec(RUN_TRUTH_VERDICTS_DDL);
+
+    const insertStmt = db.prepare(`
+      INSERT INTO run_truth_verdicts (
+        run_id, task_id, project_id, tree_sha, verdict, passed_checks, total_checks,
+        reasons_json, results_json, verdict_digest, contract_digest, evaluator_digest,
+        negative_scope_json, blind_review_json, duration_ms, notify_suppressed, evaluated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, ?, ?, ?)
+    `);
+    for (const r of existingRows) {
+      const contractDigest = sha256Hex(`v200-backfill:contract:${r.task_id}`);
+      const evaluatorDigest = sha256Hex(`v200-backfill:evaluator:${r.project_id}:${r.total_checks}`);
+      const verdictDigest = sha256Hex(
+        `v200-backfill:verdict:${r.run_id}:${r.tree_sha}:${r.verdict}:${r.reasons_json}:${r.results_json}`,
+      );
+      insertStmt.run(
+        r.run_id,
+        r.task_id,
+        r.project_id,
+        r.tree_sha,
+        r.verdict,
+        r.passed_checks,
+        r.total_checks,
+        r.reasons_json,
+        r.results_json,
+        verdictDigest,
+        contractDigest,
+        evaluatorDigest,
+        r.duration_ms,
+        r.notify_suppressed,
+        r.evaluated_at,
+      );
+    }
+
+    db.exec(RUN_ADJUDICATIONS_DDL);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkIssues.length > 0) {
+      throw new Error(`Foreign key check failed during v200->v201 upgrade (${fkIssues.length} violation(s))`);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function migrateSchema(db: DatabaseSync): void {
   const current = readSchemaVersion(db);
   if (!Number.isInteger(current) || current < 0) {
@@ -572,6 +696,10 @@ export function migrateSchema(db: DatabaseSync): void {
       throw error;
     }
     return;
+  }
+
+  if (current === 200) {
+    upgradeV200ToV201(db);
   }
 
   assertStorageSchema(db);

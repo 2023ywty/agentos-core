@@ -284,7 +284,7 @@ export async function generateGoalBlueprint(
     deliverable: n.deliverable ?? '',
     outputMode: n.outputMode ?? 'workspace',
     criticality: n.criticality ?? 'critical',
-    contextMode: n.contextMode ?? (n.dependsOn && n.dependsOn.length > 0 ? 'upstream-summary' : 'isolated'),
+    contextMode: n.dependsOn && n.dependsOn.length > 0 ? (n.contextMode ?? 'upstream-summary') : 'isolated',
     dependsOn: n.dependsOn ?? [],
     harnessId: n.harnessId && enabledIds.has(n.harnessId) ? n.harnessId : defaultExecHarness,
     fallbackHarnessId:

@@ -27,9 +27,26 @@ import type { GitLedger } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
 import { RunEventWriter, type RunEventWriterOptions } from './event-writer.js';
 import { evaluateCapabilityGate } from './gates.js';
+import { isPathWithinScope } from '../workspace/scope-guard.js';
+import { buildDefaultArtifactChecks, buildGroundedReworkNote } from './artifact-verifier.js';
+import {
+  mergeBlindReviewPolicy,
+  resolveModelFamily,
+  runBlindReview,
+  shouldTriggerBlindReview,
+} from './blind-reviewer.js';
 import type { SchedulingPolicy } from './policy.js';
 import { computeRunCostMicroUsd, UsageAccumulator, type UsageSnapshot } from './run-accounting.js';
-import { computeTruthVerdict, evaluateChecksAgainstSnapshot } from './truth-grader.js';
+import {
+  collectProtectedTestBaseOids,
+  computeContractDigest,
+  computeEvaluatorDigest,
+  computeTruthVerdict,
+  computeVerdictDigest,
+  evaluateChecksAgainstSnapshot,
+  findModifiedProtectedTests,
+} from './truth-grader.js';
+import { upsertRunTruthVerdictInTx, type UpsertRunTruthVerdictParams } from './truth-service.js';
 
 export { computeRunCostMicroUsd, type UsageSnapshot };
 
@@ -67,6 +84,18 @@ export interface RunExecutorDeps {
   lockLeaseMs: number;
   getTask: (id: string) => TaskRow;
   onRunSettled?: (runId: string) => void;
+  scheduleBlindReviewRework?: (params: {
+    taskId: string;
+    parentRunId: string;
+    harnessId: string;
+    agentId?: string;
+    agentVersion?: number;
+    acceptanceKind: 'byte-review' | 'evidence-review';
+    paths: string[];
+    baseSha: string;
+    instruction: string;
+    round: number;
+  }) => Promise<void>;
   eventWriterOptions?: RunEventWriterOptions;
 }
 
@@ -560,8 +589,169 @@ export class RunExecutor {
           checkPathScope(edit.path, allowedPaths, 'byte-review');
         }
         const usageSummary = usageAcc.snapshot(harness.policy);
-        // Zero-change proposal or read-only artifact report: complete directly into review_required without empty approval!
+        // Zero-change proposal or read-only artifact report: run default artifact checks when report-only, then enter review_required.
         if (edits.length === 0) {
+          const isEvalReplayRO = Boolean(
+            storage.db.prepare('SELECT 1 FROM eval_batch_items WHERE run_id = ? LIMIT 1').get(run.id),
+          );
+          const goalNodeRO = storage.db.prepare(`
+            SELECT gn.output_mode, gn.checks_json, gn.rework_count, g.budget_json
+            FROM goal_nodes gn
+            JOIN goals g ON g.id = gn.goal_id
+            WHERE gn.task_id = ?
+            LIMIT 1
+          `).get(task.id) as {
+            output_mode: 'workspace' | 'artifact';
+            checks_json: string | null;
+            rework_count: number;
+            budget_json: string;
+          } | undefined;
+          let roTruthEval: UpsertRunTruthVerdictParams | null = null;
+          let roBlindPolicy: ReturnType<typeof mergeBlindReviewPolicy>;
+          let roPriorReworks = 0;
+
+          if (!isEvalReplayRO && (isReportOnly || goalNodeRO?.output_mode === 'artifact')) {
+            const truthStart = now();
+            const profile = parseProjectTruthProfile(project.truth_profile_json);
+            const baseTreeSha = await ledger.treeShaForCommit(project.workspace_root, run.run_base);
+            let nodeChecks: typeof profile.checks = [];
+            if (goalNodeRO?.checks_json) {
+              try {
+                const parsed = JSON.parse(goalNodeRO.checks_json) as unknown;
+                if (Array.isArray(parsed)) nodeChecks = parsed as typeof profile.checks;
+              } catch { nodeChecks = []; }
+            }
+            const checksToRun = buildDefaultArtifactChecks(nodeChecks);
+            let goalBlindOverride: Partial<NonNullable<typeof profile.blindReview>> | undefined;
+            if (goalNodeRO?.budget_json) {
+              try {
+                goalBlindOverride = (JSON.parse(goalNodeRO.budget_json) as { blindReview?: Partial<NonNullable<typeof profile.blindReview>> }).blindReview;
+              } catch { goalBlindOverride = undefined; }
+            }
+            roBlindPolicy = mergeBlindReviewPolicy(profile.blindReview, goalBlindOverride);
+            const effectiveProfile = {
+              ...profile,
+              checks: checksToRun,
+              ...(roBlindPolicy ? { blindReview: roBlindPolicy } : {}),
+            };
+            const baseEntries = await ledger.listTreeEntries(project.workspace_root, baseTreeSha);
+            const protectedTestBaseOids = collectProtectedTestBaseOids(baseEntries, profile.protectedTestPaths);
+            const results = await evaluateChecksAgainstSnapshot({
+              ledger,
+              workspaceRoot: project.workspace_root,
+              runBase: run.run_base,
+              resultTreeSha: baseTreeSha,
+              diff: { diff: '', changedFiles: [], ignoredTouched: [] },
+              checks: checksToRun,
+              fallbackScopePaths: allowedPaths,
+              allowUnscopedPathsPass: true,
+              artifactText: output.summary,
+              treeEntries: baseEntries,
+              signal,
+            });
+            let blindReview: UpsertRunTruthVerdictParams['blindReview'] = null;
+            if (
+              !signal.aborted
+              && shouldTriggerBlindReview(roBlindPolicy, {
+                scope: goalNodeRO ? 'goal_node' : 'solo_run',
+                touchedSensitive: false,
+                touchedProtectedTests: false,
+              })
+            ) {
+              roPriorReworks = goalNodeRO
+                ? goalNodeRO.rework_count
+                : Number(
+                    (storage.db
+                      .prepare("SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = 'run.blind_review_rework'")
+                      .get(task.id) as { c: number }).c,
+                  );
+              blindReview = await runBlindReview(
+                { harnesses: this.deps.harnesses.list(), adapters: this.deps.adapters, ledger, blobs: this.deps.blobs, now },
+                {
+                  deliveryMode: 'artifact',
+                  title: task.title,
+                  contractDescription: task.description,
+                  acceptance: task.acceptance,
+                  scopePaths: allowedPaths,
+                  changedFiles: [],
+                  artifactText: output.summary,
+                  tier1Results: results,
+                  workspaceRoot: project.workspace_root,
+                  baseSha: run.run_base,
+                  targetTreeSha: baseTreeSha,
+                  authorFamilies: [resolveModelFamily(harness.policy)],
+                  pinnedReviewerHarnessId: roBlindPolicy?.reviewerHarnessId ?? null,
+                  round: roPriorReworks + 1,
+                  signal,
+                },
+              );
+            }
+            const denialRow = storage.db
+              .prepare('SELECT COUNT(*) AS c FROM security_audit WHERE run_id = ?')
+              .get(run.id) as { c: number };
+            const computed = computeTruthVerdict({
+              profile: effectiveProfile,
+              results,
+              changedFiles: [],
+              ignoredTouched: [],
+              auditDenialCount: Number(denialRow.c),
+              writeEnforcement,
+              aborted: signal.aborted,
+              modifiedProtectedTests: [],
+              protectedTestsLocked: protectedTestBaseOids.length,
+              blindReview,
+            });
+            const contractDigest = computeContractDigest({
+              kind: 'task',
+              title: task.title,
+              description: task.description,
+              acceptance: task.acceptance,
+              acceptanceKind: task.acceptance_kind,
+              scopePaths: allowedPaths,
+              baseSha: run.run_base,
+            });
+            const evaluatorDigest = computeEvaluatorDigest({
+              checks: checksToRun,
+              sensitivePaths: profile.sensitivePaths,
+              protectedTestPaths: profile.protectedTestPaths,
+              protectedTestBaseOids,
+              blindReview: roBlindPolicy ?? null,
+              allowBypassGreen: profile.allowBypassGreen,
+            });
+            const verdictDigest = computeVerdictDigest({
+              targetId: run.id,
+              treeSha: baseTreeSha,
+              verdict: computed.verdict,
+              passedChecks: computed.passedChecks,
+              totalChecks: computed.totalChecks,
+              reasons: computed.reasons,
+              results,
+              contractDigest,
+              evaluatorDigest,
+              negativeScope: computed.negativeScope,
+              blindReview,
+            });
+            roTruthEval = {
+              runId: run.id,
+              taskId: task.id,
+              projectId: run.project_id,
+              treeSha: baseTreeSha,
+              verdict: computed.verdict,
+              passedChecks: computed.passedChecks,
+              totalChecks: computed.totalChecks,
+              reasons: computed.reasons,
+              results,
+              verdictDigest,
+              contractDigest,
+              evaluatorDigest,
+              negativeScope: computed.negativeScope,
+              blindReview,
+              durationMs: Math.max(0, now() - truthStart),
+              notifySuppressed: computed.notifySuppressed,
+              evaluatedAt: now(),
+            };
+          }
+
           const endTs = now();
           storage.transaction(() => {
             this.eventWriter.append(
@@ -593,14 +783,64 @@ export class RunExecutor {
               run.id,
             );
             storage.db.prepare("UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?").run(task.id);
+            if (roTruthEval) {
+              upsertRunTruthVerdictInTx(storage, { ...roTruthEval, evaluatedAt: endTs });
+            }
             events.emit({
               type: 'task.review_required',
               projectId: run.project_id,
               taskId: run.task_id,
               runId: run.id,
-              payload: { treeSha: null, noChanges: true, ignoredTouched: [], ...(isReportOnly ? { reportOnly: true } : {}) },
+              payload: {
+                treeSha: null,
+                noChanges: true,
+                ignoredTouched: [],
+                ...(isReportOnly ? { reportOnly: true } : {}),
+                ...(roTruthEval
+                  ? {
+                      truthVerdict: roTruthEval.verdict,
+                      passedChecks: roTruthEval.passedChecks,
+                      totalChecks: roTruthEval.totalChecks,
+                      reasons: roTruthEval.reasons,
+                      notifySuppressed: roTruthEval.notifySuppressed,
+                    }
+                  : {}),
+              },
             });
           });
+          if (
+            !goalNodeRO
+            && !isEvalReplayRO
+            && !run.experiment_group_id
+            && roTruthEval?.blindReview
+            && (roTruthEval.blindReview.status === 'failed_p0' || roTruthEval.blindReview.status === 'failed_p1')
+            && roBlindPolicy
+            && roPriorReworks < roBlindPolicy.maxReviewRounds
+            && this.deps.scheduleBlindReviewRework
+          ) {
+            const note = await buildGroundedReworkNote({
+              headline: `Tier 2 blind review round ${roTruthEval.blindReview.round} reported ${roTruthEval.blindReview.p0Count} P0 / ${roTruthEval.blindReview.p1Count} P1 finding(s).`,
+              failureDetail: roTruthEval.blindReview.summary,
+              checkResults: roTruthEval.results,
+              blindReview: roTruthEval.blindReview,
+              ledger,
+              workspaceRoot: project.workspace_root,
+              treeSha: roTruthEval.treeSha,
+              priorDraft: output.summary,
+            });
+            await this.deps.scheduleBlindReviewRework({
+              taskId: task.id,
+              parentRunId: run.id,
+              harnessId: run.harness_id,
+              agentId: session.agent_id ?? undefined,
+              agentVersion: session.agent_version ?? undefined,
+              acceptanceKind: task.acceptance_kind,
+              paths: allowedPaths,
+              baseSha: run.run_base,
+              instruction: `${task.description}\n\n${note}`,
+              round: roPriorReworks + 1,
+            });
+          }
           return;
         }
         const proposalPayload = {
@@ -686,18 +926,22 @@ export class RunExecutor {
       const isGoalResolverRun = Boolean(
         storage.db.prepare('SELECT 1 FROM goal_merge_attempts WHERE resolver_run_id = ? LIMIT 1').get(run.id),
       );
-      const goalNodeTruthMeta = storage.db
-        .prepare('SELECT output_mode, checks_json FROM goal_nodes WHERE task_id = ? LIMIT 1')
-        .get(task.id) as { output_mode: 'workspace' | 'artifact'; checks_json: string | null } | undefined;
-      let truthEval: {
-        verdict: 'green' | 'amber' | 'red';
-        passedChecks: number;
-        totalChecks: number;
-        reasons: string[];
-        results: Awaited<ReturnType<typeof evaluateChecksAgainstSnapshot>>;
-        durationMs: number;
-        notifySuppressed: boolean;
-      } | null = null;
+      const goalNodeTruthMeta = storage.db.prepare(`
+        SELECT gn.output_mode, gn.checks_json, gn.rework_count, g.budget_json
+        FROM goal_nodes gn
+        JOIN goals g ON g.id = gn.goal_id
+        WHERE gn.task_id = ?
+        LIMIT 1
+      `).get(task.id) as {
+        output_mode: 'workspace' | 'artifact';
+        checks_json: string | null;
+        rework_count: number;
+        budget_json: string;
+      } | undefined;
+      let truthEval: UpsertRunTruthVerdictParams | null = null;
+      let effectiveBlindPolicy: ReturnType<typeof mergeBlindReviewPolicy>;
+      let priorBlindReworks = 0;
+      let soloScopePaths: string[] = [];
 
       if (!isEvalReplay && !isGoalResolverRun) {
         const truthStart = now();
@@ -706,6 +950,7 @@ export class RunExecutor {
           .prepare('SELECT paths_json FROM task_scope WHERE task_id = ?')
           .get(task.id) as { paths_json: string } | undefined;
         const taskScopePaths = scopeRow ? (JSON.parse(scopeRow.paths_json) as string[]) : [];
+        soloScopePaths = taskScopePaths;
         const diffText = await ledger.diffFromRunBase(project.workspace_root, run.run_base, finalSnap.treeSha);
         const changedFiles = await ledger.listChangedFiles(project.workspace_root, run.run_base, finalSnap.treeSha);
         const priorIgnoredRows = storage.db
@@ -718,7 +963,7 @@ export class RunExecutor {
         const allIgnored = [...ignoredSet];
 
         let checksToRun = profile.checks;
-        let effectiveProfile = profile;
+        let goalBlindOverride: Partial<NonNullable<typeof profile.blindReview>> | undefined;
         if (goalNodeTruthMeta) {
           let nodeChecks: typeof profile.checks = [];
           try {
@@ -727,17 +972,44 @@ export class RunExecutor {
           } catch {
             nodeChecks = [];
           }
+          if (goalNodeTruthMeta.budget_json) {
+            try {
+              goalBlindOverride = (JSON.parse(goalNodeTruthMeta.budget_json) as { blindReview?: Partial<NonNullable<typeof profile.blindReview>> }).blindReview;
+            } catch { goalBlindOverride = undefined; }
+          }
           const hasNodeIgnored = nodeChecks.some((c) => c.kind === 'no_ignored_touched');
           const lightweight = hasNodeIgnored
             ? []
             : profile.checks.filter((c) => c.kind === 'no_ignored_touched');
-          if (goalNodeTruthMeta.output_mode === 'artifact' || changedFiles.length === 0) {
+          if (goalNodeTruthMeta.output_mode === 'artifact') {
+            checksToRun = [...lightweight, ...buildDefaultArtifactChecks(nodeChecks)];
+          } else if (changedFiles.length === 0) {
             checksToRun = [...lightweight, ...nodeChecks];
           } else {
             checksToRun = nodeChecks.length > 0 ? [...lightweight, ...nodeChecks] : lightweight;
           }
-          effectiveProfile = { ...profile, checks: checksToRun };
         }
+
+        effectiveBlindPolicy = mergeBlindReviewPolicy(profile.blindReview, goalBlindOverride);
+        const effectiveProfile = {
+          ...profile,
+          checks: checksToRun,
+          ...(effectiveBlindPolicy ? { blindReview: effectiveBlindPolicy } : {}),
+        };
+
+        const needsTreeEntries =
+          profile.protectedTestPaths.length > 0 || checksToRun.some((c) => c.kind === 'artifact_paths_exist');
+        const baseEntries = needsTreeEntries
+          ? await ledger.listTreeEntries(project.workspace_root, run.run_base)
+          : new Map<string, string>();
+        const targetEntries = checksToRun.some((c) => c.kind === 'artifact_paths_exist')
+          ? (changedFiles.length === 0 ? baseEntries : await ledger.listTreeEntries(project.workspace_root, finalSnap.treeSha))
+          : undefined;
+        const protectedTestBaseOids = collectProtectedTestBaseOids(baseEntries, profile.protectedTestPaths);
+        const changedWithStatus = profile.protectedTestPaths.length > 0 && changedFiles.length > 0
+          ? await ledger.listChangedFilesWithStatus(project.workspace_root, run.run_base, finalSnap.treeSha)
+          : [];
+        const modifiedProtectedTests = findModifiedProtectedTests(changedWithStatus, profile.protectedTestPaths);
 
         const results = checksToRun.length > 0
           ? await evaluateChecksAgainstSnapshot({
@@ -749,9 +1021,55 @@ export class RunExecutor {
               checks: checksToRun,
               fallbackScopePaths: taskScopePaths,
               allowUnscopedPathsPass: true,
+              artifactText: output.summary,
+              treeEntries: targetEntries,
               signal,
             })
           : [];
+
+        const touchedSensitive = profile.sensitivePaths.length > 0
+          && changedFiles.some((file) => isPathWithinScope(file, profile.sensitivePaths));
+        let blindReview: UpsertRunTruthVerdictParams['blindReview'] = null;
+        if (
+          !signal.aborted
+          && shouldTriggerBlindReview(effectiveBlindPolicy, {
+            scope: goalNodeTruthMeta ? 'goal_node' : 'solo_run',
+            touchedSensitive,
+            touchedProtectedTests: modifiedProtectedTests.length > 0,
+          })
+        ) {
+          priorBlindReworks = goalNodeTruthMeta
+            ? goalNodeTruthMeta.rework_count
+            : Number(
+                (storage.db
+                  .prepare("SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = 'run.blind_review_rework'")
+                  .get(task.id) as { c: number }).c,
+              );
+          const isArtifactMode = goalNodeTruthMeta?.output_mode === 'artifact';
+          blindReview = await runBlindReview(
+            { harnesses: this.deps.harnesses.list(), adapters: this.deps.adapters, ledger, blobs: this.deps.blobs, now },
+            {
+              deliveryMode: isArtifactMode ? 'artifact' : 'code',
+              title: task.title,
+              contractDescription: task.description,
+              acceptance: task.acceptance,
+              scopePaths: taskScopePaths,
+              changedFiles,
+              // Strict blind-diff-only: NEVER pass author `output.summary` when reviewing code changes!
+              diffText: isArtifactMode ? undefined : diffText,
+              artifactText: isArtifactMode ? output.summary : undefined,
+              tier1Results: results,
+              modifiedProtectedTests,
+              workspaceRoot: project.workspace_root,
+              baseSha: run.run_base,
+              targetTreeSha: finalSnap.treeSha,
+              authorFamilies: [resolveModelFamily(harness.policy)],
+              pinnedReviewerHarnessId: effectiveBlindPolicy?.reviewerHarnessId ?? null,
+              round: priorBlindReworks + 1,
+              signal,
+            },
+          );
+        }
 
         const denialRow = storage.db
           .prepare('SELECT COUNT(*) AS c FROM security_audit WHERE run_id = ?')
@@ -767,11 +1085,58 @@ export class RunExecutor {
           auditDenialCount: Number(denialRow.c),
           writeEnforcement: runWeRow?.write_enforcement ?? null,
           aborted: signal.aborted,
+          modifiedProtectedTests,
+          protectedTestsLocked: protectedTestBaseOids.length,
+          blindReview,
+        });
+        const contractDigest = computeContractDigest({
+          kind: 'task',
+          title: task.title,
+          description: task.description,
+          acceptance: task.acceptance,
+          acceptanceKind: task.acceptance_kind,
+          scopePaths: taskScopePaths,
+          baseSha: run.run_base,
+        });
+        const evaluatorDigest = computeEvaluatorDigest({
+          checks: checksToRun,
+          sensitivePaths: profile.sensitivePaths,
+          protectedTestPaths: profile.protectedTestPaths,
+          protectedTestBaseOids,
+          blindReview: effectiveBlindPolicy ?? null,
+          allowBypassGreen: profile.allowBypassGreen,
+        });
+        const verdictDigest = computeVerdictDigest({
+          targetId: run.id,
+          treeSha: finalSnap.treeSha,
+          verdict: computed.verdict,
+          passedChecks: computed.passedChecks,
+          totalChecks: computed.totalChecks,
+          reasons: computed.reasons,
+          results,
+          contractDigest,
+          evaluatorDigest,
+          negativeScope: computed.negativeScope,
+          blindReview,
         });
         truthEval = {
-          ...computed,
+          runId: run.id,
+          taskId: task.id,
+          projectId: run.project_id,
+          treeSha: finalSnap.treeSha,
+          verdict: computed.verdict,
+          passedChecks: computed.passedChecks,
+          totalChecks: computed.totalChecks,
+          reasons: computed.reasons,
           results,
+          verdictDigest,
+          contractDigest,
+          evaluatorDigest,
+          negativeScope: computed.negativeScope,
+          blindReview,
           durationMs: Math.max(0, now() - truthStart),
+          notifySuppressed: computed.notifySuppressed,
+          evaluatedAt: now(),
         };
       }
 
@@ -821,35 +1186,7 @@ export class RunExecutor {
         `).run(randomUUID(), task.id, run.id, finalSnap.refName, `Snapshot ${finalSnap.treeSha.slice(0, 12)}`, endTs);
 
         if (truthEval) {
-          storage.db.prepare(`
-            INSERT INTO run_truth_verdicts (
-              run_id, task_id, project_id, tree_sha, verdict, passed_checks, total_checks,
-              reasons_json, results_json, duration_ms, notify_suppressed, evaluated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(run_id) DO UPDATE SET
-              tree_sha = excluded.tree_sha,
-              verdict = excluded.verdict,
-              passed_checks = excluded.passed_checks,
-              total_checks = excluded.total_checks,
-              reasons_json = excluded.reasons_json,
-              results_json = excluded.results_json,
-              duration_ms = excluded.duration_ms,
-              notify_suppressed = excluded.notify_suppressed,
-              evaluated_at = excluded.evaluated_at
-          `).run(
-            run.id,
-            task.id,
-            run.project_id,
-            finalSnap.treeSha,
-            truthEval.verdict,
-            truthEval.passedChecks,
-            truthEval.totalChecks,
-            JSON.stringify(truthEval.reasons),
-            JSON.stringify(truthEval.results),
-            truthEval.durationMs,
-            truthEval.notifySuppressed ? 1 : 0,
-            endTs,
-          );
+          upsertRunTruthVerdictInTx(storage, { ...truthEval, evaluatedAt: endTs });
         }
 
         events.emit({
@@ -864,15 +1201,52 @@ export class RunExecutor {
             ...(truthEval
               ? {
                   truthVerdict: truthEval.verdict,
+                  verdictDigest: truthEval.verdictDigest,
                   passedChecks: truthEval.passedChecks,
                   totalChecks: truthEval.totalChecks,
                   reasons: truthEval.reasons,
                   notifySuppressed: truthEval.notifySuppressed,
+                  ...(truthEval.blindReview ? { blindReviewStatus: truthEval.blindReview.status } : {}),
                 }
               : {}),
           },
         });
       });
+
+      // Bounded Tier 2 blind-review rework for standalone solo tasks (`round < maxReviewRounds`, hard cap 2; Decision D5).
+      if (
+        !goalNodeTruthMeta
+        && !isEvalReplay
+        && !isGoalResolverRun
+        && !run.experiment_group_id
+        && truthEval?.blindReview
+        && (truthEval.blindReview.status === 'failed_p0' || truthEval.blindReview.status === 'failed_p1')
+        && effectiveBlindPolicy
+        && priorBlindReworks < effectiveBlindPolicy.maxReviewRounds
+        && this.deps.scheduleBlindReviewRework
+      ) {
+        const note = await buildGroundedReworkNote({
+          headline: `Tier 2 blind review round ${truthEval.blindReview.round} reported ${truthEval.blindReview.p0Count} P0 / ${truthEval.blindReview.p1Count} P1 finding(s). Address all findings directly.`,
+          failureDetail: truthEval.blindReview.summary,
+          checkResults: truthEval.results,
+          blindReview: truthEval.blindReview,
+          ledger,
+          workspaceRoot: project.workspace_root,
+          treeSha: finalSnap.treeSha,
+        });
+        await this.deps.scheduleBlindReviewRework({
+          taskId: task.id,
+          parentRunId: run.id,
+          harnessId: run.harness_id,
+          agentId: session.agent_id ?? undefined,
+          agentVersion: session.agent_version ?? undefined,
+          acceptanceKind: task.acceptance_kind,
+          paths: soloScopePaths,
+          baseSha: run.run_base,
+          instruction: `${task.description}\n\n${note}`,
+          round: priorBlindReworks + 1,
+        });
+      }
     } catch (error) {
       if (error instanceof CoreError && error.denial) {
         audit.denied('runtime', 'execute_run', error.denial, { runId: run.id });

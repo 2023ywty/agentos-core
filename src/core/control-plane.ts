@@ -170,11 +170,34 @@ export class ControlPlane {
       lockLeaseMs: this.lockLeaseMs,
       getTask: (id) => this.getTask(id),
       onRunSettled: (runId) => this.goals.onRunSettled(runId),
+      scheduleBlindReviewRework: async (params) => {
+        const created = await this.appendRunToTask(params.taskId, {
+          harnessId: params.harnessId,
+          instruction: params.instruction,
+          agentId: params.agentId,
+          agentVersion: params.agentVersion,
+          parentRunId: params.parentRunId,
+          acceptanceKind: params.acceptanceKind,
+          paths: params.paths,
+          baseSha: params.baseSha,
+        });
+        const taskRow = this.getTask(params.taskId);
+        this.events.emit({
+          type: 'run.blind_review_rework',
+          projectId: taskRow.project_id,
+          taskId: params.taskId,
+          runId: created.runId,
+          payload: { parentRunId: params.parentRunId, round: params.round },
+        });
+      },
       eventWriterOptions: options.eventWriter,
     });
     this.truth = new TruthGateService({
       storage: this.storage,
       projects: this.projects,
+      harnesses: this.harnesses,
+      adapters: this.adapters,
+      blobs: this.blobs,
       ledger: this.ledger,
       events: this.events,
       now: this.now,
@@ -960,7 +983,14 @@ export class ControlPlane {
     runId: string,
     decidedBy: string,
     feedbackTag?: string,
-    options?: { suppressNotify?: boolean; skipGoalSync?: boolean },
+    options?: {
+      suppressNotify?: boolean;
+      skipGoalSync?: boolean;
+      adjudication?: import('../domain/types.js').AdjudicationInput;
+      skipAdjudication?: boolean;
+      goalId?: string | null;
+      nodeId?: string | null;
+    },
   ) {
     const res = this.delivery.acceptDelivery(taskId, runId, decidedBy, feedbackTag, options);
     if (!options?.skipGoalSync) {
@@ -987,6 +1017,31 @@ export class ControlPlane {
 
   verifyRunTruth(runId: string): Promise<RunTruthVerdictSummary> {
     return this.truth.verifyRunTruth(runId);
+  }
+
+  runBlindReviewForRun(runId: string, reviewerHarnessId?: string | null): Promise<RunTruthVerdictSummary> {
+    return this.truth.runManualBlindReview(runId, reviewerHarnessId);
+  }
+
+  recordRunAdjudication(
+    runId: string,
+    input: import('../domain/types.js').AdjudicationInput & {
+      decidedBy?: string;
+      feedbackTag?: string;
+      action?: import('../domain/types.js').AdjudicationAction;
+      goalId?: string | null;
+      nodeId?: string | null;
+    },
+  ) {
+    return this.truth.recordRunAdjudication(runId, input);
+  }
+
+  listRunAdjudications(runId: string) {
+    return this.truth.listRunAdjudications(runId);
+  }
+
+  listGoalAdjudications(goalId: string) {
+    return this.truth.listGoalAdjudications(goalId);
   }
 
   batchAcceptGreen(options: {
@@ -1101,7 +1156,8 @@ export class ControlPlane {
     for (const row of verdictRows) {
       truthVerdicts[row.run_id] = mapTruthVerdictRow(row);
     }
-    return { task, project, scopePaths, runs, approvals, experimentGroups, artifacts, truthVerdicts };
+    const adjudications = this.truth.listTaskAdjudications(task.id);
+    return { task, project, scopePaths, runs, approvals, experimentGroups, artifacts, truthVerdicts, adjudications };
   }
 
   listProjectSkills(projectId: string) {

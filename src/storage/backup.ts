@@ -88,11 +88,43 @@ function escapeSqlStringLiteral(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function queryReferencedBlobShas(db: DatabaseSync): string[] {
-  const rows = db
-    .prepare('SELECT DISTINCT blob_sha FROM task_run_events WHERE blob_sha IS NOT NULL ORDER BY blob_sha ASC')
+export function queryReferencedBlobShas(db: DatabaseSync): string[] {
+  const shas = new Set<string>();
+  const addSha = (val: unknown) => {
+    if (typeof val === 'string' && BLOB_SHA256_RE.test(val)) shas.add(val);
+  };
+  const evRows = db
+    .prepare('SELECT DISTINCT blob_sha FROM task_run_events WHERE blob_sha IS NOT NULL')
     .all() as Array<{ blob_sha: string }>;
-  return rows.map((r) => r.blob_sha);
+  for (const r of evRows) addSha(r.blob_sha);
+
+  // Include Tier 2 blind-review prompt & raw response audit blobs (v2.0-b).
+  const brRows = db
+    .prepare('SELECT blind_review_json FROM run_truth_verdicts WHERE blind_review_json IS NOT NULL')
+    .all() as Array<{ blind_review_json: string }>;
+  for (const r of brRows) {
+    try {
+      const br = JSON.parse(r.blind_review_json) as { promptBlobSha?: unknown; rawResponseBlobSha?: unknown };
+      addSha(br.promptBlobSha);
+      addSha(br.rawResponseBlobSha);
+    } catch { /* ignore malformed historical JSON */ }
+  }
+
+  const maRows = db
+    .prepare('SELECT detail FROM goal_merge_attempts WHERE detail IS NOT NULL')
+    .all() as Array<{ detail: string }>;
+  for (const r of maRows) {
+    if (!r.detail.includes('BlobSha')) continue;
+    try {
+      const pd = JSON.parse(r.detail) as {
+        totalTruth?: { blindReview?: { promptBlobSha?: unknown; rawResponseBlobSha?: unknown } };
+      };
+      addSha(pd.totalTruth?.blindReview?.promptBlobSha);
+      addSha(pd.totalTruth?.blindReview?.rawResponseBlobSha);
+    } catch { /* ignore */ }
+  }
+
+  return [...shas].sort();
 }
 
 function readManifestFile(snapshotDir: string): BackupManifest {

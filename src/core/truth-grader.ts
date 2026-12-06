@@ -1,14 +1,23 @@
+import { canonicalDigest } from '../domain/canonical-json.js';
 import { CoreError } from '../domain/errors.js';
 import type {
+  BlindReviewPolicy,
+  BlindReviewRecord,
   EvalCheckResult,
   EvalCheckSpec,
   ProjectTruthProfile,
+  TruthNegativeScope,
   TruthVerdictLevel,
   WriteEnforcementMode,
 } from '../domain/types.js';
 import { buildChildEnv, killProcessTree, spawnSupervised } from '../runtime/process-supervisor.js';
 import type { GitLedger } from '../workspace/git-ledger.js';
 import { isPathWithinScope, normalizeObservedRepoPath, validateScopedPaths } from '../workspace/scope-guard.js';
+import {
+  verifyArtifactMinStructure,
+  verifyArtifactPathsExist,
+  verifyArtifactQuotesMatch,
+} from './artifact-verifier.js';
 
 export const MAX_COMMAND_TIMEOUT_MS = 600_000; // 10 minutes for real build/test suites
 
@@ -38,6 +47,145 @@ export function findUnexemptedIgnoredTouched(
       const base = pref.replace(/\/+$/, '');
       return norm === pref || norm === base || norm.startsWith(`${base}/`);
     });
+  });
+}
+
+function wildcardToRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+/**
+ * Matches a normalized repo-relative path against `protectedTestPaths` patterns:
+ * - Directory prefix (`test/`, `__tests__/`) matches at repo root OR nested `pkg/test/...`
+ * - Basename glob without `/` (`*.test.*`, `*.spec.*`) matches file basename anywhere in repo
+ * - Path glob with `/` (`packages/a/*.test.ts`) matches full repo path
+ * - Exact path (`scripts/verify.mjs`) matches exact file or subtree
+ */
+export function matchesProtectedTestPath(relPath: string, patterns: readonly string[]): boolean {
+  const norm = normalizeObservedRepoPath(relPath);
+  if (!norm || patterns.length === 0) return false;
+  const slashIdx = norm.lastIndexOf('/');
+  const baseName = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+
+  for (const raw of patterns) {
+    const p = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim();
+    if (!p) continue;
+    if (p.endsWith('/')) {
+      if (norm.startsWith(p) || norm.includes(`/${p}`)) return true;
+    } else if (p.includes('*')) {
+      if (p.includes('/')) {
+        if (wildcardToRegex(p).test(norm)) return true;
+      } else if (wildcardToRegex(p).test(baseName)) {
+        return true;
+      }
+    } else if (norm === p || norm.startsWith(`${p}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns existing protected test files that were modified, deleted, or type-changed (`status !== 'A'`).
+ * Newly added (`A`) test files are intentionally permitted without false alarms (Decision D6).
+ */
+export function findModifiedProtectedTests(
+  changedWithStatus: readonly { path: string; status: 'A' | 'M' | 'D' | 'T' | 'U' }[],
+  patterns: readonly string[],
+): string[] {
+  if (patterns.length === 0 || changedWithStatus.length === 0) return [];
+  const hit = new Set<string>();
+  for (const item of changedWithStatus) {
+    if (item.status === 'A') continue;
+    if (matchesProtectedTestPath(item.path, patterns)) {
+      hit.add(normalizeObservedRepoPath(item.path));
+    }
+  }
+  return [...hit].sort();
+}
+
+export function collectProtectedTestBaseOids(
+  baseEntries: ReadonlyMap<string, string>,
+  patterns: readonly string[],
+): Array<[string, string]> {
+  if (patterns.length === 0 || baseEntries.size === 0) return [];
+  const locked: Array<[string, string]> = [];
+  for (const [relPath, oid] of baseEntries.entries()) {
+    if (matchesProtectedTestPath(relPath, patterns)) {
+      locked.push([relPath, oid]);
+    }
+  }
+  locked.sort((a, b) => a[0].localeCompare(b[0]));
+  return locked;
+}
+
+export function computeContractDigest(input: {
+  kind: 'task' | 'goal';
+  title: string;
+  description: string;
+  acceptance?: string;
+  acceptanceKind?: string;
+  scopePaths?: readonly string[];
+  baseSha: string;
+}): string {
+  return canonicalDigest({
+    v: 1,
+    kind: input.kind,
+    title: input.title,
+    description: input.description,
+    acceptance: input.acceptance ?? '',
+    acceptanceKind: input.acceptanceKind ?? null,
+    scopePaths: [...(input.scopePaths ?? [])].sort(),
+    baseSha: input.baseSha,
+  });
+}
+
+export function computeEvaluatorDigest(input: {
+  checks: readonly EvalCheckSpec[];
+  sensitivePaths: readonly string[];
+  protectedTestPaths: readonly string[];
+  protectedTestBaseOids: readonly (readonly [string, string])[];
+  blindReview?: BlindReviewPolicy | null;
+  allowBypassGreen: boolean;
+}): string {
+  return canonicalDigest({
+    v: 1,
+    checks: input.checks,
+    sensitivePaths: [...input.sensitivePaths].sort(),
+    protectedTestPaths: [...input.protectedTestPaths].sort(),
+    protectedTestBaseOids: input.protectedTestBaseOids,
+    blindReview: input.blindReview ?? null,
+    allowBypassGreen: input.allowBypassGreen,
+  });
+}
+
+export function computeVerdictDigest(input: {
+  targetId: string;
+  treeSha: string;
+  verdict: TruthVerdictLevel;
+  passedChecks: number;
+  totalChecks: number;
+  reasons: readonly string[];
+  results: readonly EvalCheckResult[];
+  contractDigest: string;
+  evaluatorDigest: string;
+  negativeScope: TruthNegativeScope;
+  blindReview?: BlindReviewRecord | null;
+}): string {
+  return canonicalDigest({
+    v: 1,
+    targetId: input.targetId,
+    treeSha: input.treeSha,
+    verdict: input.verdict,
+    passedChecks: input.passedChecks,
+    totalChecks: input.totalChecks,
+    reasons: input.reasons,
+    results: input.results,
+    contractDigest: input.contractDigest,
+    evaluatorDigest: input.evaluatorDigest,
+    negativeScope: input.negativeScope,
+    blindReview: input.blindReview ?? null,
   });
 }
 
@@ -143,6 +291,10 @@ export interface EvaluateChecksParams {
   checks: readonly EvalCheckSpec[];
   fallbackScopePaths: readonly string[];
   allowUnscopedPathsPass?: boolean;
+  /** Markdown report text inspected by `artifact_*` checks (for Goal `artifact` nodes & `reportOnly` runs). */
+  artifactText?: string;
+  /** Optional pre-fetched `listTreeEntries(workspaceRoot, resultTreeSha)` map to avoid repeated git ls-tree calls. */
+  treeEntries?: ReadonlyMap<string, string>;
   signal?: AbortSignal;
   shouldStop?: () => boolean;
   onAfterCheck?: () => void;
@@ -158,12 +310,14 @@ export async function evaluateChecksAgainstSnapshot(params: EvaluateChecksParams
     checks,
     fallbackScopePaths,
     allowUnscopedPathsPass = false,
+    artifactText = '',
     signal,
     shouldStop,
     onAfterCheck,
   } = params;
 
   const changedSet = new Set(diff.changedFiles.map(normalizeObservedRepoPath));
+  let cachedTreeEntries: ReadonlyMap<string, string> | null = params.treeEntries ?? null;
   const results: EvalCheckResult[] = [];
 
   for (const check of checks) {
@@ -284,6 +438,15 @@ export async function evaluateChecksAgainstSnapshot(params: EvaluateChecksParams
             evidenceSource: 'client-executed',
           });
         }
+      } else if (check.kind === 'artifact_min_structure') {
+        results.push(verifyArtifactMinStructure(artifactText, check));
+      } else if (check.kind === 'artifact_paths_exist') {
+        if (!cachedTreeEntries) {
+          cachedTreeEntries = await ledger.listTreeEntries(workspaceRoot, resultTreeSha);
+        }
+        results.push(verifyArtifactPathsExist(artifactText, cachedTreeEntries, check));
+      } else if (check.kind === 'artifact_quotes_match') {
+        results.push(await verifyArtifactQuotesMatch(artifactText, ledger, workspaceRoot, resultTreeSha, check));
       }
     } catch (err) {
       results.push({
@@ -307,6 +470,12 @@ export interface ComputeTruthVerdictInput {
   auditDenialCount: number;
   writeEnforcement: WriteEnforcementMode | null;
   aborted?: boolean;
+  /** Existing protected test files modified or deleted (`status !== 'A'`). */
+  modifiedProtectedTests?: readonly string[];
+  /** Number of baseline protected test files locked inside `evaluatorDigest`. */
+  protectedTestsLocked?: number;
+  /** Optional Tier 2 heterogeneous blind review result (`Write-BlindReview`). */
+  blindReview?: BlindReviewRecord | null;
 }
 
 export interface ComputedTruthVerdict {
@@ -314,12 +483,13 @@ export interface ComputedTruthVerdict {
   passedChecks: number;
   totalChecks: number;
   reasons: string[];
+  negativeScope: TruthNegativeScope;
   notifySuppressed: boolean;
 }
 
 /**
- * Pure deterministic truth-verdict classifier for everyday `evidence-review` runs.
- * Priority: red > amber > green (zero LLM judgment; fail-closed when unconfigured or bypassed).
+ * Pure deterministic truth-verdict classifier for `evidence-review` runs & Goals (Decisions D4/D5/D6).
+ * Priority: red > amber > green (fail-closed: zero independent checks AND no passing Tier 2 blind review => amber `unverified_no_checks`).
  */
 export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTruthVerdict {
   const {
@@ -330,11 +500,21 @@ export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTr
     auditDenialCount,
     writeEnforcement,
     aborted = false,
+    modifiedProtectedTests = [],
+    protectedTestsLocked = 0,
+    blindReview = null,
   } = input;
 
   const totalChecks = profile.checks.length;
   const passedChecks = results.filter((r) => r.passed).length;
   const failedResults = results.filter((r) => !r.passed);
+  const blindPassed = Boolean(
+    blindReview
+    && blindReview.status === 'passed'
+    && blindReview.approved
+    && blindReview.p0Count === 0
+    && blindReview.mechanicalCheckPassed,
+  );
 
   const redReasons: string[] = [];
   const amberReasons: string[] = [];
@@ -349,8 +529,14 @@ export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTr
   if (aborted || results.length < totalChecks) {
     amberReasons.push('grading_aborted');
   }
-  if (totalChecks === 0) {
-    amberReasons.push('no_truth_checks_configured');
+  if (totalChecks === 0 && !blindPassed) {
+    amberReasons.push('unverified_no_checks');
+  }
+
+  if (modifiedProtectedTests.length > 0) {
+    for (const file of modifiedProtectedTests.slice(0, 5)) {
+      amberReasons.push(`test_files_modified:${normalizeObservedRepoPath(file)}`);
+    }
   }
 
   if (profile.sensitivePaths.length > 0 && changedFiles.length > 0) {
@@ -373,6 +559,35 @@ export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTr
     amberReasons.push('write_fence_bypassed');
   }
 
+  if (blindReview) {
+    if (blindReview.status === 'failed_p0') {
+      redReasons.push(`blind_review_p0:${blindReview.p0Count}`);
+    } else if (blindReview.status === 'failed_p1') {
+      amberReasons.push(`blind_review_p1:${blindReview.p1Count}`);
+    } else if (blindReview.status === 'same_model_family') {
+      amberReasons.push('same_model_family');
+    } else if (blindReview.status === 'rejected_invalid_verdict') {
+      amberReasons.push('blind_review_invalid_verdict');
+    } else if (blindReview.status === 'error') {
+      amberReasons.push('blind_review_error');
+    }
+  }
+
+  const quoteCheckPartial = results.some(
+    (r) => (r.kind === 'artifact_quotes_match' || r.kind === 'artifact_paths_exist') && r.meta?.partial === true,
+  );
+  const commandsExecuted = results.some((r) => r.kind === 'command');
+  const negativeScope: TruthNegativeScope = {
+    commandsExecuted,
+    binaryInspected: Boolean(blindReview?.negativeScopeFlags.binaryInspected),
+    fullRepoRead: Boolean(blindReview?.negativeScopeFlags.fullRepoRead),
+    blindReviewRun: Boolean(blindReview && blindReview.status !== 'same_model_family'),
+    quoteCheckPartial,
+    protectedTestsLocked,
+    modifiedProtectedTestCount: modifiedProtectedTests.length,
+    ...(blindReview?.negativeScopeFlags.diffTruncated ? { diffTruncated: true } : {}),
+  };
+
   let verdict: TruthVerdictLevel;
   let reasons: string[];
   if (redReasons.length > 0) {
@@ -383,7 +598,9 @@ export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTr
     reasons = [...new Set(amberReasons)];
   } else {
     verdict = 'green';
-    reasons = ['all_checks_passed'];
+    reasons = totalChecks > 0
+      ? (blindPassed ? ['all_checks_passed', 'blind_review_passed'] : ['all_checks_passed'])
+      : ['blind_review_passed'];
   }
 
   const notifySuppressed = verdict === 'green' && profile.notifyMode === 'exception_only';
@@ -392,6 +609,7 @@ export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTr
     passedChecks,
     totalChecks,
     reasons,
+    negativeScope,
     notifySuppressed,
   };
 }

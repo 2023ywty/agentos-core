@@ -43,6 +43,9 @@ export function renderHarnessesView() {
             class: 'badge badge-neutral mono',
             text: `静默: ${h.policy?.idleTimeoutMs === 0 ? '不限' : h.policy?.idleTimeoutMs ? `${Math.round(h.policy.idleTimeoutMs / 1000)}s` : '默认'}`,
           }),
+          h.policy?.modelFamily
+            ? el('span', { class: 'badge badge-info mono', text: `family: ${h.policy.modelFamily}` })
+            : el('span', { class: 'badge badge-warn mono', text: 'family: 未声明' }),
           h.policy?.stream ? el('span', { class: 'badge badge-ok mono', text: 'SSE流式' }) : null,
           h.policy?.maxUpstreamChars ? el('span', { class: 'badge badge-neutral mono', text: `上游≤${h.policy.maxUpstreamChars}字` }) : null,
           (h.policy?.inputUsdPer1M || h.policy?.outputUsdPer1M)
@@ -200,6 +203,10 @@ export function openHarnessModal(existing) {
     el('option', { value: 'free', text: 'free（免费云端）' }),
     el('option', { value: 'paid', text: 'paid（付费 API）' }),
   ]);
+  const familyInput = el('input', {
+    type: 'text',
+    placeholder: '如 qwen / hunyuan / deepseek / claude / openai',
+  });
   const idleSecInput = el('input', { type: 'number', min: '0', placeholder: '默认 180 (0=不限)' });
   const wallSecInput = el('input', { type: 'number', min: '0', placeholder: '默认 1800 (0=不限)' });
   const inPriceInput = el('input', { type: 'number', min: '0', step: '0.001', placeholder: '0' });
@@ -209,6 +216,7 @@ export function openHarnessModal(existing) {
 
   const loadQuickFromPolicy = (p) => {
     tierSel.value = p?.pricingTier ?? '';
+    familyInput.value = typeof p?.modelFamily === 'string' ? p.modelFamily : '';
     idleSecInput.value = p?.idleTimeoutMs === 0 ? '0' : (typeof p?.idleTimeoutMs === 'number' ? String(Math.round(p.idleTimeoutMs / 1000)) : '');
     wallSecInput.value = p?.timeoutMs === 0 ? '0' : (typeof p?.timeoutMs === 'number' ? String(Math.round(p.timeoutMs / 1000)) : '');
     inPriceInput.value = typeof p?.inputUsdPer1M === 'number' ? String(p.inputUsdPer1M) : '';
@@ -231,6 +239,11 @@ export function openHarnessModal(existing) {
   tierSel.addEventListener('change', () => patchPolicyJson((o) => {
     if (tierSel.value) o.pricingTier = tierSel.value;
     else delete o.pricingTier;
+  }));
+  familyInput.addEventListener('input', () => patchPolicyJson((o) => {
+    const v = familyInput.value.trim().toLowerCase();
+    if (v) o.modelFamily = v;
+    else delete o.modelFamily;
   }));
   idleSecInput.addEventListener('input', () => patchPolicyJson((o) => {
     if (idleSecInput.value === '') delete o.idleTimeoutMs;
@@ -343,6 +356,7 @@ export function openHarnessModal(existing) {
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '环境变量名 (envRefs)' }), envInput]),
     ]),
     el('div', { class: 'harness-quick-grid' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '模型族系 (modelFamily · 异构盲审)' }), familyInput]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '计费档位' }), tierSel]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '静默超时 (秒, 0不限)' }), idleSecInput]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '硬墙钟上限 (秒, 0不限)' }), wallSecInput]),

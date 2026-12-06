@@ -626,6 +626,8 @@ export function renderGoalDeliverySection(detail) {
   const changedCount = (detail.mergedChangedFiles || totalTruth?.changedFiles || []).length;
   const panelTone = goal.verdict === 'green' ? 'is-green' : goal.verdict === 'red' ? 'is-conflict' : goal.verdict === 'amber' ? 'is-amber' : '';
 
+  const ns = totalTruth?.negativeScope ?? null;
+  const br = totalTruth?.blindReview ?? null;
   const truthBlock = totalTruth
     ? el('div', { class: 'stack-xs' }, [
         el('div', { class: 'row-inline' }, [
@@ -633,13 +635,64 @@ export function renderGoalDeliverySection(detail) {
           truthVerdictBadge(totalTruth.verdict, totalTruth.passedChecks, totalTruth.totalChecks),
           el('span', { class: 'text-sm muted mono', text: `耗时 ${formatDuration(totalTruth.durationMs)}` }),
           totalTruth.reasons.length > 0
-            ? el('span', { class: 'text-sm muted', text: totalTruth.reasons.join(' · ') })
+            ? el('span', { class: 'text-sm muted mono', text: totalTruth.reasons.join(' · ') })
             : null,
         ]),
+        (totalTruth.contractDigest || totalTruth.evaluatorDigest || ns)
+          ? el('div', { class: 'row-inline text-sm' }, [
+              totalTruth.contractDigest ? el('span', { class: 'badge badge-neutral mono', title: totalTruth.contractDigest, text: `contract:${shortSha(totalTruth.contractDigest)}` }) : null,
+              totalTruth.evaluatorDigest ? el('span', { class: 'badge badge-neutral mono', title: totalTruth.evaluatorDigest, text: `eval:${shortSha(totalTruth.evaluatorDigest)}` }) : null,
+              totalTruth.verdictDigest ? el('span', { class: 'badge badge-neutral mono', title: totalTruth.verdictDigest, text: `verdict:${shortSha(totalTruth.verdictDigest)}` }) : null,
+              ns ? el('span', { class: 'badge badge-neutral mono', text: `commands:${ns.commandsExecuted ? 'yes' : 'false'}` }) : null,
+              ns?.protectedTestsLocked > 0 ? el('span', { class: 'badge badge-info mono', text: `锁定测试:${ns.protectedTestsLocked}` }) : null,
+              ns?.modifiedProtectedTestCount > 0 ? el('span', { class: 'badge badge-warn mono', text: `⚠ 改动既有测试:${ns.modifiedProtectedTestCount}` }) : null,
+              ns?.quoteCheckPartial ? el('span', { class: 'badge badge-warn mono', text: 'partial:截断风险' }) : null,
+            ])
+          : null,
         ...totalTruth.results.map((r) =>
           el('div', { class: `goal-truth-check-item ${r.passed ? 'is-pass' : 'is-fail'}` }, [
             el('strong', { class: 'mono', text: `[${r.passed ? 'PASS' : 'FAIL'}] ${r.kind}` }),
             el('span', { class: 'muted', text: ` — ${r.detail}` }),
+          ]),
+        ),
+        br
+          ? el('div', { class: 'blind-review-box stack-xs', dataset: { panel: 'goal-blind-review' } }, [
+              el('div', { class: 'row-between' }, [
+                el('div', { class: 'row-inline' }, [
+                  el('strong', { class: 'text-sm', text: '🔍 合后 Tier 2 异构盲审（失败停在 review_required）' }),
+                  el('span', { class: `badge mono ${br.status === 'passed' ? 'badge-ok' : br.status === 'failed_p0' ? 'badge-danger' : 'badge-warn'}`, text: br.status }),
+                  el('span', { class: 'badge badge-neutral mono', text: `${br.reviewerHarnessId ?? '—'} (${br.reviewerModelFamily ?? '未声明'})` }),
+                  el('span', { class: 'badge badge-neutral mono', text: `P0=${br.p0Count} · P1=${br.p1Count}` }),
+                  el('span', { class: `badge mono ${br.mechanicalCheckPassed ? 'badge-ok' : 'badge-danger'}`, text: br.mechanicalCheckPassed ? '机械强检通过' : '机械强检拒收' }),
+                ]),
+                el('span', { class: 'text-sm muted mono', text: formatDuration(br.durationMs) }),
+              ]),
+              br.summary ? el('div', { class: 'text-sm', text: br.summary }) : null,
+              br.mechanicalError ? el('div', { class: 'text-sm mono muted', text: `mechanicalError: ${br.mechanicalError}` }) : null,
+              ...((br.findings ?? []).slice(0, 8).map((f) =>
+                el('div', { class: 'text-sm mono', text: `[${f.severity}] ${f.location ? `${f.location} ` : ''}${f.title}: ${f.detail}` }),
+              )),
+            ])
+          : null,
+      ])
+    : null;
+
+  const adjudications = detail.adjudications ?? [];
+  const adjudicationBlock = adjudications.length > 0
+    ? el('div', { class: 'adjudication-box stack-xs', dataset: { panel: 'goal-adjudications' } }, [
+        el('strong', { class: 'text-sm', text: `⚖️ 不可变人工裁决记录 (${adjudications.length}) — 原真值未被篡改` }),
+        ...adjudications.map((a) =>
+          el('div', { class: 'adjudication-item text-sm' }, [
+            el('div', { class: 'row-between' }, [
+              el('span', { class: 'row-inline' }, [
+                el('span', { class: 'badge badge-info mono', text: a.category }),
+                el('span', { class: 'badge badge-neutral mono', text: `${a.action} · 原:${a.targetVerdict}` }),
+                el('span', { class: 'badge badge-neutral mono', text: `anchor:${shortSha(a.targetVerdictDigest)}` }),
+              ]),
+              el('span', { class: 'muted mono', text: `${a.decidedBy} · ${formatTime(a.decidedAt)}` }),
+            ]),
+            a.knownLimits ? el('div', { class: 'muted', text: `已知局限：${a.knownLimits}` }) : null,
+            a.rationale ? el('div', { text: `理由：${a.rationale}` }) : null,
           ]),
         ),
       ])
@@ -673,7 +726,7 @@ export function renderGoalDeliverySection(detail) {
           onClick: () => openGoalApplyBranchModal(goal, changedCount),
         })
       : null,
-    goal.merged_tree_sha
+    (goal.merged_tree_sha || totalTruth)
       ? el('button', {
           type: 'button',
           class: 'btn btn-ghost btn-sm',
@@ -686,6 +739,25 @@ export function renderGoalDeliverySection(detail) {
               await Promise.all([loadGoalDetail(goal.id), loadOverview({ quiet: true })]);
             } catch (err) {
               toast(`重新验真失败: ${err.message}`, 'danger');
+            }
+          },
+        })
+      : null,
+    ['review_required', 'completed'].includes(goal.state) && (goal.merged_tree_sha || totalTruth)
+      ? el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          dataset: { action: 'goal-blind-review' },
+          text: '合后异构盲审',
+          onClick: async () => {
+            try {
+              toast('正在执行合后 Tier 2 异构盲审（blind-diff-only）…', 'ok');
+              const updated = await api(`/api/v1/goals/${encodeURIComponent(goal.id)}/blind-review`, { method: 'POST', body: {} });
+              const st = updated.totalTruth?.blindReview?.status ?? 'done';
+              toast(`合后盲审完成：${st}`, st === 'failed_p0' ? 'danger' : 'ok');
+              await Promise.all([loadGoalDetail(goal.id), loadOverview({ quiet: true })]);
+            } catch (err) {
+              toast(`合后盲审失败: ${err.message}`, 'danger');
             }
           },
         })
@@ -713,7 +785,7 @@ export function renderGoalDeliverySection(detail) {
   return wrapWithHandoff(el('div', { class: `goal-delivery-panel ${panelTone}`, dataset: { panel: 'goal-delivery' } }, [
     el('div', { class: 'row-between' }, [
       el('div', { class: 'row-inline' }, [
-        el('strong', { text: '整合代码交付与总真值' }),
+        el('strong', { text: goal.merged_tree_sha ? '整合代码交付与总真值' : '目标总真值与交付审计' }),
         goal.merged_tree_sha
           ? el('span', { class: 'badge badge-ok mono', text: `tree ${shortSha(goal.merged_tree_sha)}` })
           : el('span', { class: 'badge badge-neutral', text: '无代码改动' }),
@@ -740,6 +812,7 @@ export function renderGoalDeliverySection(detail) {
         })
       : null,
     truthBlock,
+    adjudicationBlock,
     deliveryActions,
     renderMergeRoundsTimeline(attempts),
   ]));

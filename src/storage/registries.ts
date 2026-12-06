@@ -114,9 +114,66 @@ export class ProjectRegistry {
   }
 }
 
+export const DEFAULT_PROTECTED_TEST_PATHS: readonly string[] = [
+  'test/',
+  'tests/',
+  '__tests__/',
+  '*.test.*',
+  '*.spec.*',
+];
+
+export const MAX_BLIND_REVIEW_ROUNDS = 2;
+
+export function normalizeBlindReviewPolicy(
+  raw: unknown,
+): NonNullable<ProjectTruthProfile['blindReview']> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const enabled = obj.enabled === true;
+  const trigger =
+    obj.trigger === 'always' || obj.trigger === 'goal_only' || obj.trigger === 'sensitive_or_goal'
+      ? obj.trigger
+      : 'sensitive_or_goal';
+  const reviewerHarnessId =
+    typeof obj.reviewerHarnessId === 'string' && obj.reviewerHarnessId.trim().length > 0
+      ? obj.reviewerHarnessId.trim()
+      : null;
+  const rawRounds = typeof obj.maxReviewRounds === 'number' && Number.isFinite(obj.maxReviewRounds)
+    ? Math.trunc(obj.maxReviewRounds)
+    : 1;
+  const maxReviewRounds = Math.max(0, Math.min(MAX_BLIND_REVIEW_ROUNDS, rawRounds));
+  return {
+    enabled,
+    trigger,
+    ...(reviewerHarnessId ? { reviewerHarnessId } : { reviewerHarnessId: null }),
+    maxReviewRounds,
+  };
+}
+
+export function normalizeProtectedTestPaths(raw: unknown): string[] {
+  if (raw === undefined) return [...DEFAULT_PROTECTED_TEST_PATHS];
+  if (!Array.isArray(raw)) return [...DEFAULT_PROTECTED_TEST_PATHS];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const norm = item.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim();
+    if (!norm || norm.includes('..') || norm.includes('\0') || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
 export function parseProjectTruthProfile(raw?: string | null): ProjectTruthProfile {
   if (!raw) {
-    return { checks: [], sensitivePaths: [], notifyMode: 'exception_only', allowBypassGreen: false };
+    return {
+      checks: [],
+      sensitivePaths: [],
+      protectedTestPaths: [...DEFAULT_PROTECTED_TEST_PATHS],
+      notifyMode: 'exception_only',
+      allowBypassGreen: false,
+    };
   }
   try {
     const parsed = JSON.parse(raw) as Partial<ProjectTruthProfile> | null;
@@ -124,11 +181,26 @@ export function parseProjectTruthProfile(raw?: string | null): ProjectTruthProfi
     const sensitivePaths = Array.isArray(parsed?.sensitivePaths)
       ? parsed.sensitivePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
       : [];
+    const protectedTestPaths = normalizeProtectedTestPaths(parsed?.protectedTestPaths);
     const notifyMode = parsed?.notifyMode === 'all' ? 'all' : 'exception_only';
     const allowBypassGreen = Boolean(parsed?.allowBypassGreen);
-    return { checks, sensitivePaths, notifyMode, allowBypassGreen };
+    const blindReview = normalizeBlindReviewPolicy(parsed?.blindReview);
+    return {
+      checks,
+      sensitivePaths,
+      protectedTestPaths,
+      notifyMode,
+      allowBypassGreen,
+      ...(blindReview ? { blindReview } : {}),
+    };
   } catch {
-    return { checks: [], sensitivePaths: [], notifyMode: 'exception_only', allowBypassGreen: false };
+    return {
+      checks: [],
+      sensitivePaths: [],
+      protectedTestPaths: [...DEFAULT_PROTECTED_TEST_PATHS],
+      notifyMode: 'exception_only',
+      allowBypassGreen: false,
+    };
   }
 }
 

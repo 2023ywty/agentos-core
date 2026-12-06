@@ -103,6 +103,8 @@ export interface HarnessPolicy {
   maxOutputBytes?: number;
   sandboxMode?: 'worktree' | 'container' | 'readonly';
   model?: string;
+  /** Canonical model family slug (e.g. 'qwen', 'hunyuan', 'deepseek', 'claude', 'openai') used to enforce Tier 2 heterogeneous blind review. */
+  modelFamily?: string;
   autoApproveInWorktree?: boolean;
   externalEffectDefault?: 'deny' | 'ask';
   verificationCommand?: string[];
@@ -310,6 +312,27 @@ export type EvalCheckSpec =
       prepare?: { command: string; args?: string[]; timeoutMs?: number };
       /** Timeout in milliseconds (up to 600_000 ms = 10 min for real build/test suites). */
       timeoutMs?: number;
+    }
+  | {
+      /** Lightweight Markdown structure gate (auto-enabled on Goal `artifact` nodes & `reportOnly` runs). */
+      kind: 'artifact_min_structure';
+      minChars?: number;
+      minHeadings?: number;
+      requireClosedFences?: boolean;
+    }
+  | {
+      /** Verifies every repo-relative path cited in a Markdown artifact exists in the frozen Git tree (auto-enabled on `artifact` nodes). */
+      kind: 'artifact_paths_exist';
+      maxPaths?: number;
+      ignorePatterns?: string[];
+      requireAtLeastOnePath?: boolean;
+    }
+  | {
+      /** Verbatim `quote in sourceText` check on source-attributed code/quote blocks with `(i-1, i, i+1)` neighbor readback on mismatch. */
+      kind: 'artifact_quotes_match';
+      maxQuotes?: number;
+      contextRadius?: number;
+      maxSourceBytes?: number;
     };
 
 export interface EvalVariantSpec {
@@ -377,12 +400,94 @@ export interface EvalBatchItemRow {
 
 export type TruthVerdictLevel = 'green' | 'amber' | 'red';
 export type ProjectNotifyMode = 'exception_only' | 'all';
+export type BlindReviewTrigger = 'always' | 'sensitive_or_goal' | 'goal_only';
+export type BlindReviewSeverity = 'P0' | 'P1' | 'P2' | 'info';
+export type BlindReviewStatus =
+  | 'passed'
+  | 'failed_p0'
+  | 'failed_p1'
+  | 'same_model_family'
+  | 'rejected_invalid_verdict'
+  | 'error';
+
+export interface BlindReviewPolicy {
+  enabled: boolean;
+  /** When enabled: 'sensitive_or_goal' (recommended), 'goal_only', or 'always'. */
+  trigger: BlindReviewTrigger;
+  /** Optional pinned reviewer harness ID; if omitted, auto-picks an enabled heterogeneous harness preferring local/free. */
+  reviewerHarnessId?: string | null;
+  /** Auto-rework round limit for solo tasks & Goal child nodes (default 1, hard cap 2). Ignored for post-merge Goal (always parks in review_required). */
+  maxReviewRounds: number;
+}
+
+export interface BlindReviewFinding {
+  severity: BlindReviewSeverity;
+  location: string;
+  title: string;
+  detail: string;
+  suggestion?: string;
+}
+
+export interface BlindReviewNegativeScope {
+  commandsExecuted: boolean;
+  binaryInspected: boolean;
+  fullRepoRead: boolean;
+  runtimeTested?: boolean;
+  diffTruncated?: boolean;
+  notes?: string[];
+}
+
+export interface BlindReviewRecord {
+  status: BlindReviewStatus;
+  reviewerHarnessId: string | null;
+  reviewerModelFamily: string | null;
+  authorModelFamilies: Array<string | null>;
+  round: number;
+  approved: boolean;
+  p0Count: number;
+  p1Count: number;
+  mechanicalCheckPassed: boolean;
+  mechanicalError?: string | null;
+  summary: string;
+  findings: BlindReviewFinding[];
+  negativeScopeFlags: BlindReviewNegativeScope;
+  promptBlobSha?: string | null;
+  rawResponseBlobSha?: string | null;
+  durationMs: number;
+  evaluatedAt: number;
+  tokenIn?: number | null;
+  tokenOut?: number | null;
+  tokenSource?: TokenUsageSource | null;
+  costMicroUsd?: number | null;
+}
+
+export interface TruthNegativeScope {
+  commandsExecuted: boolean;
+  binaryInspected: boolean;
+  fullRepoRead: boolean;
+  blindReviewRun: boolean;
+  quoteCheckPartial: boolean;
+  protectedTestsLocked: number;
+  modifiedProtectedTestCount: number;
+  diffTruncated?: boolean;
+}
+
+export interface ArtifactQuoteMismatch {
+  path: string;
+  lineHint?: number | null;
+  quotePreview: string;
+  reason: 'file_missing' | 'quote_not_found' | 'file_truncated_not_found';
+  neighborLines?: Array<{ line: number; text: string }>;
+}
 
 export interface ProjectTruthProfile {
   checks: EvalCheckSpec[];
   sensitivePaths: string[];
+  /** Existing test paths watched for modifications/deletions (`M`/`D` -> amber `test_files_modified`; newly added `A` files allowed). */
+  protectedTestPaths: string[];
   notifyMode: ProjectNotifyMode;
   allowBypassGreen: boolean;
+  blindReview?: BlindReviewPolicy;
 }
 
 export interface EvalCheckResult {
@@ -390,6 +495,13 @@ export interface EvalCheckResult {
   passed: boolean;
   detail: string;
   evidenceSource: 'client-executed';
+  meta?: {
+    partial?: boolean;
+    citedPathsCount?: number;
+    missingPaths?: string[];
+    mismatches?: ArtifactQuoteMismatch[];
+    checkedQuotesCount?: number;
+  };
 }
 
 export interface RunTruthVerdictRow {
@@ -402,6 +514,11 @@ export interface RunTruthVerdictRow {
   total_checks: number;
   reasons_json: string;
   results_json: string;
+  verdict_digest: string;
+  contract_digest: string;
+  evaluator_digest: string;
+  negative_scope_json: string;
+  blind_review_json: string | null;
   duration_ms: number;
   notify_suppressed: number;
   evaluated_at: number;
@@ -417,9 +534,91 @@ export interface RunTruthVerdictSummary {
   totalChecks: number;
   reasons: string[];
   results: EvalCheckResult[];
+  verdictDigest: string;
+  contractDigest: string;
+  evaluatorDigest: string;
+  negativeScope: TruthNegativeScope;
+  blindReview: BlindReviewRecord | null;
   durationMs: number;
   notifySuppressed: boolean;
   evaluatedAt: number;
+}
+
+export type AdjudicationCategory = 'process_violation' | 'business_defect' | 'accepted_risk';
+export type AdjudicationAction = 'accept_delivery' | 'confirm_node_artifact' | 'accept_goal' | 'manual_waiver';
+export type AdjudicationDispositionStatus = 'waived' | 'deferred' | 'false_positive' | 'acknowledged';
+
+export interface AdjudicationDisposition {
+  ref: string;
+  status: AdjudicationDispositionStatus;
+  note?: string;
+}
+
+export interface AdjudicationInput {
+  category?: AdjudicationCategory;
+  dispositions?: AdjudicationDisposition[];
+  knownLimits?: string;
+  rationale?: string;
+}
+
+export interface RunAdjudicationRow {
+  id: string;
+  project_id: string;
+  target_kind: 'run' | 'goal';
+  run_id: string | null;
+  task_id: string | null;
+  goal_id: string | null;
+  node_id: string | null;
+  target_verdict: TruthVerdictLevel | 'unverified';
+  target_verdict_digest: string;
+  action: AdjudicationAction;
+  category: AdjudicationCategory;
+  dispositions_json: string;
+  known_limits: string;
+  rationale: string;
+  feedback_tag: string | null;
+  decided_by: string;
+  decided_at: number;
+}
+
+export interface RunAdjudicationRecord {
+  id: string;
+  projectId: string;
+  targetKind: 'run' | 'goal';
+  runId: string | null;
+  taskId: string | null;
+  goalId: string | null;
+  nodeId: string | null;
+  targetVerdict: TruthVerdictLevel | 'unverified';
+  targetVerdictDigest: string;
+  action: AdjudicationAction;
+  category: AdjudicationCategory;
+  dispositions: AdjudicationDisposition[];
+  knownLimits: string;
+  rationale: string;
+  feedbackTag: string | null;
+  decidedBy: string;
+  decidedAt: number;
+}
+
+export interface BlueprintWarning {
+  code: 'critical_all_optional_upstream' | 'blind_diff_same_model_family';
+  severity: 'amber';
+  nodeKey: string;
+  message: string;
+  relatedNodeKeys: string[];
+}
+
+export interface ProblemFrameSuggestion {
+  code: 'short_objective' | 'missing_acceptance' | 'missing_scope' | 'vague_verb';
+  label: string;
+  promptHint: string;
+}
+
+export interface ProblemFrameResult {
+  ready: boolean;
+  score: 'clear' | 'needs_detail';
+  suggestions: ProblemFrameSuggestion[];
 }
 
 export interface AttentionDigestItem {
@@ -550,6 +749,8 @@ export interface GoalBudgetEnvelope {
   maxTransientRetries: number;
   maxReworkAttempts: number;
   maxConflictResolveRounds: number;
+  /** Optional Goal-level override for Tier 2 heterogeneous blind review. */
+  blindReview?: Partial<BlindReviewPolicy>;
 }
 
 export interface GoalBlueprintNodeInput {
@@ -655,6 +856,11 @@ export interface GoalTotalTruthSummary {
   changedFiles: string[];
   ignoredTouched: string[];
   writeEnforcement: WriteEnforcementMode;
+  verdictDigest?: string;
+  contractDigest?: string;
+  evaluatorDigest?: string;
+  negativeScope?: TruthNegativeScope;
+  blindReview?: BlindReviewRecord | null;
   durationMs: number;
   evaluatedAt: number;
 }

@@ -296,19 +296,61 @@ export function openResumeModal(task, run) {
   openModal('恢复中断运行 (L1 / L2)', form);
 }
 
-export function openAcceptModal(task, run) {
+export function openAcceptModal(task, run, verdict = null) {
   const tagSel = el('select', {}, FEEDBACK_TAGS.map((t) => el('option', { value: t.value, text: t.label })));
+  const needsAdjudication = Boolean(verdict && (verdict.verdict === 'amber' || verdict.verdict === 'red'));
+  const catSel = el('select', {}, [
+    el('option', { value: 'process_violation', text: 'process_violation（流程违规：如未配检查/同源降级但产物有效）' }),
+    el('option', { value: 'accepted_risk', text: 'accepted_risk（风险已评估并接受）' }),
+    el('option', { value: 'business_defect', text: 'business_defect（已知业务缺陷·带限放行）' }),
+  ]);
+  if (verdict?.verdict === 'red') catSel.value = 'accepted_risk';
+  const limitsInput = el('textarea', {
+    rows: '2',
+    placeholder: '可选：已知局限 / 后续补救项（knownLimits）...',
+  });
+  const rationaleInput = el('textarea', {
+    rows: '2',
+    placeholder: '可选：人工放行理由（rationale）...',
+  });
+
+  const adjudicationBlock = needsAdjudication
+    ? el('div', { class: 'adjudication-box stack-sm', dataset: { block: 'adjudication-form' } }, [
+        el('div', { class: 'row-inline' }, [
+          el('strong', { text: `⚖️ 非破坏性人工裁决（原始真值：${verdict.verdict.toUpperCase()}）` }),
+          verdict.verdictDigest
+            ? el('span', { class: 'badge badge-neutral mono', text: `anchor ${shortSha(verdict.verdictDigest)}` })
+            : null,
+        ]),
+        el('p', {
+          class: 'text-sm muted',
+          text: '放行后将在只追加表 run_adjudications 新增不可变裁决票据，绝不原地篡改原始 run_truth_verdicts.verdict。',
+        }),
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '裁决分类 (category)' }), catSel]),
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '已知局限 (knownLimits)' }), limitsInput]),
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '放行理由 (rationale)' }), rationaleInput]),
+      ])
+    : null;
+
   const form = el('form', {
     class: 'stack-md',
     onSubmit: async (evt) => {
       evt.preventDefault();
       try {
+        const body = { runId: run.id, decidedBy: 'owner', feedbackTag: tagSel.value || undefined };
+        if (needsAdjudication) {
+          body.adjudication = {
+            category: catSel.value,
+            knownLimits: limitsInput.value.trim() || undefined,
+            rationale: rationaleInput.value.trim() || undefined,
+          };
+        }
         await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/accept`, {
           method: 'POST',
-          body: { runId: run.id, decidedBy: 'owner', feedbackTag: tagSel.value || undefined },
+          body,
         });
         closeModal();
-        toast('已验收该交付快照', 'ok');
+        toast(needsAdjudication ? '已验收交付并追加不可变裁决票据（原真值保持不变）' : '已验收该交付快照', 'ok');
         await loadOverview({ quiet: true });
         await loadTaskDetail(task.id, { keepRun: true });
       } catch (err) {
@@ -317,10 +359,11 @@ export function openAcceptModal(task, run) {
     },
   }, [
     el('p', { text: `确认将 Run #${run.attempt_no} (${run.harness_id}, tree ${shortSha(run.result_tree_sha)}) 标记为最终验收交付？` }),
+    adjudicationBlock,
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '反馈标签（可选）' }), tagSel]),
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
-      el('button', { type: 'submit', class: 'btn btn-ok', text: '确认验收' }),
+      el('button', { type: 'submit', class: 'btn btn-ok', text: needsAdjudication ? '记录裁决并确认验收' : '确认验收' }),
     ]),
   ]);
   openModal('验收任务交付', form);

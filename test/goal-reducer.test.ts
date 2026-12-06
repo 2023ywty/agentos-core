@@ -55,7 +55,7 @@ describe('v1.2-a: Goal Team Reduce Merge, Conflict Resolution, Total Truth & Fei
         steps: [{ op: 'write_file', path: 'c.mjs', content: 'export const c = 3;\n' }],
       });
       fake.setHarnessScript('h-doc', {
-        summary: 'Read-only overview report',
+        summary: '# Overview Report\n\nRead-only overview report summarizing parallel workspace modules cleanly.',
         steps: [{ op: 'message', text: 'Analyzed all files cleanly.' }],
       });
       const adapters = new RuntimeAdapterRegistry();
@@ -594,7 +594,7 @@ describe('v1.2-a: Goal Team Reduce Merge, Conflict Resolution, Total Truth & Fei
       const storage = openStorage(join(root, 'data'));
       const fake = new FakeDeterministicAdapter();
       fake.setHarnessScript('h-ok', {
-        summary: 'Clean report',
+        summary: '# Feishu Goal Report\n\nClean report verified against repository baseline without issues.',
         steps: [{ op: 'message', text: 'all good' }],
       });
       const adapters = new RuntimeAdapterRegistry();
@@ -851,12 +851,18 @@ describe('v1.2-a: Goal Team Reduce Merge, Conflict Resolution, Total Truth & Fei
         assert.equal(failedFix.state, 'failed');
         assert.equal(failedFix.parsedDetail?.phase, 'semantic_fix');
 
-        // Regression: excluding all workspace nodes clears merged_tree_sha AND stale totalTruth / mergedChangedFiles
+        // Regression: excluding all workspace nodes clears merged_tree_sha, stale merged totalTruth, and mergedChangedFiles;
+        // under v2.0-b honest green gate (Decision D4), zero-change Goal records an amber `unverified_no_checks` totalTruth on base tree.
         const afterExcludeAll = await core.goals.reduceGoal(created.goal.id, {
           excludeNodeIds: settled.nodes.map((n) => n.id),
         });
         assert.equal(afterExcludeAll.goal.merged_tree_sha, null);
-        assert.equal(afterExcludeAll.totalTruth, null);
+        assert.equal(afterExcludeAll.goal.verdict, 'amber');
+        assert.equal(afterExcludeAll.totalTruth?.verdict, 'amber');
+        assert.notEqual(afterExcludeAll.totalTruth?.treeSha, prevTree);
+        assert.ok(
+          afterExcludeAll.totalTruth?.reasons.some((r) => r === 'unverified_no_checks' || r === 'critical_node_skipped' || r === 'node_degraded'),
+        );
         assert.deepEqual(afterExcludeAll.mergedChangedFiles, []);
         const diffView = await core.goals.getGoalDiff(created.goal.id);
         assert.equal(diffView.totalTruth, null);

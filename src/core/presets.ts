@@ -62,9 +62,10 @@ export function buildDomesticPresets(toolsRoot = process.cwd()): DomesticPresetS
         envRefs: ['LOCAL_OLLAMA_API_KEY'],
         policy: {
           model: process.env.LOCAL_OLLAMA_MODEL?.trim() || 'qwen3.5-4b-q6',
+          modelFamily: 'qwen',
           sandboxMode: 'readonly',
           timeoutMs: 0,
-          idleTimeoutMs: 300_000,
+          idleTimeoutMs: 480_000,
           stream: true,
           pricingTier: 'local',
           inputUsdPer1M: 0,
@@ -88,6 +89,7 @@ export function buildDomesticPresets(toolsRoot = process.cwd()): DomesticPresetS
         envRefs: [],
         policy: {
           model: 'hy4flash-free',
+          modelFamily: 'hunyuan',
           timeoutMs: 1_800_000,
           idleTimeoutMs: 180_000,
           autoApproveInWorktree: true,
@@ -114,6 +116,7 @@ export function buildDomesticPresets(toolsRoot = process.cwd()): DomesticPresetS
         envRefs: ['DEEPSEEK_API_KEY'],
         policy: {
           model: 'deepseek-flash',
+          modelFamily: 'deepseek',
           timeoutMs: 1_800_000,
           idleTimeoutMs: 180_000,
           autoApproveInWorktree: true,
@@ -139,6 +142,7 @@ export function buildDomesticPresets(toolsRoot = process.cwd()): DomesticPresetS
         envRefs: ['DEEPSEEK_API_KEY'],
         policy: {
           model: 'deepseek-flash',
+          modelFamily: 'deepseek',
           sandboxMode: 'readonly',
           timeoutMs: 180_000,
           idleTimeoutMs: 180_000,

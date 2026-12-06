@@ -211,7 +211,7 @@ export function buildReviewRequiredCard(input: {
       : '';
     warnings.push(`🟢 **自动真值全绿${score}**：全部项目检查已通过。`);
   } else if (input.truthVerdict === 'amber' && reasons.length > 0) {
-    const nonDefault = reasons.filter((r) => r !== 'no_truth_checks_configured');
+    const nonDefault = reasons.filter((r) => r !== 'unverified_no_checks' && r !== 'no_truth_checks_configured');
     if (nonDefault.length > 0) {
       warnings.push(`🟡 **真值待复核**：${nonDefault.map((r) => `\`${r}\``).join(', ')}`);
     } else if (typeof input.totalChecks === 'number' && input.totalChecks === 0) {

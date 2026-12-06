@@ -1,5 +1,6 @@
 import { CoreError } from '../../domain/errors.js';
 import type {
+  BlueprintWarning,
   GoalBlueprintNodeInput,
   GoalContextMode,
   GoalCriticality,
@@ -83,12 +84,6 @@ export function validateBlueprintNodes(
 
     const outputMode: GoalOutputMode = raw.outputMode === 'artifact' ? 'artifact' : 'workspace';
     const criticality: GoalCriticality = raw.criticality === 'optional' ? 'optional' : 'critical';
-    const contextMode: GoalContextMode =
-      raw.contextMode === 'upstream-summary' || raw.contextMode === 'blind-diff'
-        ? raw.contextMode
-        : 'isolated';
-    const acceptanceKind = raw.acceptanceKind === 'byte-review' ? 'byte-review' : 'evidence-review';
-
     const rawDeps = Array.isArray(raw.dependsOn) ? raw.dependsOn : [];
     const depSet = new Set<string>();
     for (const d of rawDeps) {
@@ -99,6 +94,15 @@ export function validateBlueprintNodes(
     if (dependsOn.includes(nodeKey)) {
       throw new CoreError(422, `Node "${nodeKey}" cannot depend on itself`);
     }
+
+    // Anti-anchoring rule (v2.0-b): root exploration nodes (`dependsOn.length === 0`) always run `isolated`.
+    const contextMode: GoalContextMode =
+      dependsOn.length === 0
+        ? 'isolated'
+        : raw.contextMode === 'upstream-summary' || raw.contextMode === 'blind-diff'
+          ? raw.contextMode
+          : 'isolated';
+    const acceptanceKind = raw.acceptanceKind === 'byte-review' ? 'byte-review' : 'evidence-review';
 
     const scopeHints = raw.scopeHints && raw.scopeHints.length > 0
       ? validateScopedPaths(raw.scopeHints, true)
@@ -308,4 +312,62 @@ export function collectDownstreamIds(
     }
   }
   return [...visited];
+}
+
+/**
+ * Deterministic anti-anchoring & structural blueprint warnings shown as amber banners before execution:
+ * 1. `critical_all_optional_upstream`: a `critical` node depends ONLY on `optional` upstream nodes.
+ * 2. `blind_diff_same_model_family`: a `blind-diff` node shares `modelFamily` (or lacks explicit family) with an upstream author.
+ */
+export function computeBlueprintWarnings(
+  nodes: readonly Pick<GoalNodeRow, 'id' | 'node_key' | 'criticality' | 'context_mode' | 'harness_id'>[],
+  edges: readonly Pick<GoalNodeEdgeRow, 'from_node_id' | 'to_node_id'>[],
+  harnessFamilyById: ReadonlyMap<string, string | null>,
+): BlueprintWarning[] {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const depsById = new Map<string, string[]>();
+  for (const n of nodes) depsById.set(n.id, []);
+  for (const e of edges) {
+    if (byId.has(e.from_node_id) && depsById.has(e.to_node_id)) {
+      depsById.get(e.to_node_id)!.push(e.from_node_id);
+    }
+  }
+
+  const warnings: BlueprintWarning[] = [];
+  for (const node of nodes) {
+    const ups = (depsById.get(node.id) ?? [])
+      .map((id) => byId.get(id))
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    if (ups.length === 0) continue;
+
+    if (node.criticality === 'critical' && ups.every((u) => u.criticality === 'optional')) {
+      const keys = ups.map((u) => u.node_key);
+      warnings.push({
+        code: 'critical_all_optional_upstream',
+        severity: 'amber',
+        nodeKey: node.node_key,
+        relatedNodeKeys: keys,
+        message: `主线节点 [${node.node_key}] 的全部上游依赖（${keys.join(', ')}）均为 optional 支线；若支线失败，主线仍会在缺失上游产物的情况下启动。`,
+      });
+    }
+
+    if (node.context_mode === 'blind-diff') {
+      const reviewerFam = harnessFamilyById.get(node.harness_id) ?? null;
+      const sameFamUps = ups.filter((u) => {
+        const upFam = harnessFamilyById.get(u.harness_id) ?? null;
+        return !reviewerFam || !upFam || reviewerFam === upFam;
+      });
+      if (sameFamUps.length > 0) {
+        const keys = sameFamUps.map((u) => u.node_key);
+        warnings.push({
+          code: 'blind_diff_same_model_family',
+          severity: 'amber',
+          nodeKey: node.node_key,
+          relatedNodeKeys: keys,
+          message: `盲审节点 [${node.node_key}]（${node.harness_id}: ${reviewerFam ?? '未声明 modelFamily'}）与上游（${keys.join(', ')}）同源或缺少 modelFamily，无法保证异构盲审。`,
+        });
+      }
+    }
+  }
+  return warnings;
 }

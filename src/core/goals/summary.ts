@@ -42,7 +42,11 @@ export async function buildNodeInstruction(
     sections.push(
       '',
       '## Execution Mode: Read-Only Artifact Report',
-      'Do NOT modify repository files. Return a clear, structured Markdown report in your final summary.',
+      'Do NOT modify repository files. Return a structured Markdown report in your final summary:',
+      '- Include at least one `#` Markdown heading and ensure all fenced code blocks are closed.',
+      '- Cite exact repo-relative file paths (backticked, e.g. `src/core/foo.ts`) — the host runs deterministic `artifact_paths_exist` checks against the frozen Git tree.',
+      '- When quoting code verbatim, attribute the source file right on the fence (e.g. ```ts src/core/foo.ts:10-20) so quotes can be verified against source.',
+      '- Preserve key constraint ranges, trade-offs, and open alternatives instead of collapsing prematurely to a single point estimate.',
     );
   }
 
@@ -85,20 +89,33 @@ export async function buildNodeInstruction(
           diff ? `Changed files: ${diff.changedFiles.join(', ') || '(none)'}\n\`\`\`diff\n${diffBody}\n\`\`\`` : '(diff unavailable)',
         ].join('\n'));
       } else {
+        const verdict = up.latest_run_id ? core.getRunTruthVerdict(up.latest_run_id) : null;
         const full = up.artifact_text ?? '';
         const body = full
           ? (full.length > perUpstreamLimit
               ? `${full.slice(0, perUpstreamLimit)}\n\n…[已按 Harness 上下文预算 ${perUpstreamLimit} 字截断，原文共 ${full.length} 字]`
               : full)
           : (up.failure_detail ?? '(no summary)');
+        const pointerLine = [
+          `runId=${up.latest_run_id ?? 'none'}`,
+          `treeSha=${up.result_tree_sha ? up.result_tree_sha.slice(0, 12) : `base:${goal.base_sha.slice(0, 12)}`}`,
+          `criticality=${up.criticality}`,
+          verdict
+            ? `hostTruth=${verdict.verdict} (${verdict.passedChecks}/${verdict.totalChecks})`
+            : 'hostTruth=unverified',
+        ].join(' | ');
         upstreamBlocks.push([
-          `### Upstream [${up.node_key}] ${up.title} (state=${up.state})`,
+          `### Upstream [${up.node_key}] ${up.title} (state=${up.state} · UNVERIFIED HYPOTHESIS)`,
+          `- Immutable Pointers: \`${pointerLine}\``,
           body,
         ].join('\n'));
       }
     }
     if (upstreamBlocks.length > 0) {
-      sections.push('', '## Upstream Context', ...upstreamBlocks);
+      const framingNote = node.context_mode === 'blind-diff'
+        ? 'Blind-diff mode: author narrative has been stripped. Evaluate strictly from raw diffs, host truth outputs, and original repo files.'
+        : 'Anti-anchoring notice: upstream summaries below are **UNVERIFIED HYPOTHESES, NOT primary evidence**. Preserve key constraint ranges and open alternatives instead of collapsing to a single point estimate; re-read original files before relying on quoted claims or paths.';
+      sections.push('', '## Upstream Context', framingNote, ...upstreamBlocks);
     }
   }
 
@@ -112,7 +129,13 @@ export function extractLatestTotalTruth(
   attempts: readonly GoalMergeAttemptView[],
   mergedTreeSha?: string | null,
 ): GoalTotalTruthSummary | null {
-  if (mergedTreeSha === null) return null;
+  if (mergedTreeSha === null) {
+    for (let i = attempts.length - 1; i >= 0; i -= 1) {
+      const pd = attempts[i]?.parsedDetail;
+      if (pd?.phase === 'total_truth' && pd.totalTruth) return pd.totalTruth;
+    }
+    return null;
+  }
   for (let i = attempts.length - 1; i >= 0; i -= 1) {
     const tt = attempts[i]?.parsedDetail?.totalTruth;
     if (!tt) continue;
@@ -163,6 +186,18 @@ export function buildSummaryMarkdown(
       );
       if (totalTruth.reasons.length > 0) {
         lines.push(`- 判定说明：${totalTruth.reasons.join('、')}`);
+      }
+      if (totalTruth.contractDigest || totalTruth.evaluatorDigest || totalTruth.verdictDigest) {
+        lines.push(
+          `- 摘要锁：contract=\`${(totalTruth.contractDigest ?? '').slice(0, 12)}\` · evaluator=\`${(totalTruth.evaluatorDigest ?? '').slice(0, 12)}\` · verdict=\`${(totalTruth.verdictDigest ?? '').slice(0, 12)}\``,
+        );
+      }
+      if (totalTruth.blindReview) {
+        const br = totalTruth.blindReview;
+        lines.push(
+          `- Tier 2 异构盲审：**\`${br.status}\`**（审校：\`${br.reviewerHarnessId ?? '—'}\` / \`${br.reviewerModelFamily ?? '—'}\`，P0=${br.p0Count}，P1=${br.p1Count}，机械校验=${br.mechanicalCheckPassed ? '通过' : '拒收'}）`,
+        );
+        if (br.summary) lines.push(`  - 摘要：${br.summary.slice(0, 300)}`);
       }
       for (const r of totalTruth.results) {
         lines.push(`  - [${r.passed ? 'PASS' : 'FAIL'}] \`${r.kind}\`：${r.detail.slice(0, 240)}`);

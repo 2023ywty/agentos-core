@@ -22,7 +22,8 @@ export function renderProjectsView() {
         const parsed = p.truth_profile_json ? JSON.parse(p.truth_profile_json) : {};
         const checkCount = Array.isArray(parsed.checks) ? parsed.checks.length : 0;
         const modeText = parsed.notifyMode === 'all' ? '全量推送' : '仅异常推送';
-        profileSummary = checkCount > 0 ? `真值 ${checkCount} 项 · ${modeText}` : `未配真值 · ${modeText}`;
+        const brText = parsed.blindReview?.enabled ? ` · 盲审:${parsed.blindReview.trigger || 'sensitive_or_goal'}` : '';
+        profileSummary = checkCount > 0 ? `真值 ${checkCount} 项 · ${modeText}${brText}` : `未配真值 · ${modeText}${brText}`;
       } catch {
         // Ignore malformed profile string
       }
@@ -313,10 +314,41 @@ async function openTruthProfileModal(project) {
   });
   sensitiveInput.value = (profile.sensitivePaths ?? []).join('\n');
 
+  const protectedTestsInput = el('textarea', {
+    rows: '2',
+    placeholder: '默认：test/, tests/, __tests__/, *.test.*, *.spec.*（留空表示关闭；仅修改/删除既有测试标黄，新增测试不误报）',
+  });
+  protectedTestsInput.value = (profile.protectedTestPaths ?? ['test/', 'tests/', '__tests__/', '*.test.*', '*.spec.*']).join('\n');
+
+  const br = profile.blindReview ?? { enabled: false, trigger: 'sensitive_or_goal', reviewerHarnessId: null, maxReviewRounds: 1 };
+  const brEnabledChk = el('input', { type: 'checkbox' });
+  brEnabledChk.checked = Boolean(br.enabled);
+  const brTriggerSel = el('select', {}, [
+    el('option', { value: 'sensitive_or_goal', text: 'sensitive_or_goal（推荐：敏感/测试改动 & Goal 合后）' }),
+    el('option', { value: 'goal_only', text: 'goal_only（仅 Goal 合后总交付）' }),
+    el('option', { value: 'always', text: 'always（所有任务与 Goal）' }),
+  ]);
+  brTriggerSel.value = br.trigger || 'sensitive_or_goal';
+  const enabledHarnesses = (state.overview?.harnesses ?? []).filter((h) => h.enabled);
+  const brReviewerSel = el('select', {}, [
+    el('option', { value: '', text: '自动优选异构 Harness（优先 local / free）' }),
+    ...enabledHarnesses.map((h) => el('option', {
+      value: h.harnessId,
+      text: `${h.name} (${h.harnessId} · family:${h.policy?.modelFamily || '未声明'})`,
+    })),
+  ]);
+  brReviewerSel.value = br.reviewerHarnessId || '';
+  const brRoundsSel = el('select', {}, [
+    el('option', { value: '0', text: '0 轮（仅报告不自动返工）' }),
+    el('option', { value: '1', text: '1 轮（推荐默认）' }),
+    el('option', { value: '2', text: '2 轮（硬上限）' }),
+  ]);
+  brRoundsSel.value = String(typeof br.maxReviewRounds === 'number' ? br.maxReviewRounds : 1);
+
   const checksInput = el('textarea', {
-    rows: '8',
+    rows: '7',
     class: 'mono',
-    placeholder: '[{"kind":"no_ignored_touched","allowPrefixes":["dist/"]},{"kind":"paths_within_scope"}]',
+    placeholder: '[{"kind":"no_ignored_touched","allowPrefixes":["dist/"]},{"kind":"artifact_quotes_match"}]',
   });
   checksInput.value = JSON.stringify(profile.checks ?? [], null, 2);
 
@@ -340,6 +372,13 @@ async function openTruthProfileModal(project) {
             notifyMode: notifySel.value,
             allowBypassGreen: allowBypassChk.checked,
             sensitivePaths: parseLinesOrComma(sensitiveInput.value),
+            protectedTestPaths: parseLinesOrComma(protectedTestsInput.value),
+            blindReview: {
+              enabled: brEnabledChk.checked,
+              trigger: brTriggerSel.value,
+              reviewerHarnessId: brReviewerSel.value || null,
+              maxReviewRounds: Number(brRoundsSel.value),
+            },
             checks,
           },
         });
@@ -351,14 +390,31 @@ async function openTruthProfileModal(project) {
       }
     },
   }, [
-    el('p', { class: 'muted text-sm', text: `项目：${latestProject.name} (v${latestProject.version})。日常 evidence-review 任务完成后将自动在独立临时检出目录执行以下检查。` }),
+    el('p', { class: 'muted text-sm', text: `项目：${latestProject.name} (v${latestProject.version})。无独立检查且无通过的异构盲审时，最高评 🟡 amber (unverified_no_checks)。` }),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '飞书通知分流模式' }), notifySel]),
     el('label', { class: 'checkbox-row' }, [
       allowBypassChk,
       el('span', { text: '允许绕过写围栏的 Harness（如 dsh）在全检通过时进入绿灯静默池（默认关闭 / fail-closed）' }),
     ]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '敏感路径列表（触碰即降级为 🟡 待复核）' }), sensitiveInput]),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '默认真值检查（JSON 数组，与 Eval Bench checks 语法完全一致）' }), checksInput]),
+    el('label', { class: 'field' }, [
+      el('span', { class: 'field-label', text: '受保护既有测试路径（修改/删除既有测试标 🟡 test_files_modified，绝不自动覆盖；新增测试不误报）' }),
+      protectedTestsInput,
+    ]),
+    el('div', { class: 'entity-card stack-sm' }, [
+      el('strong', { class: 'text-sm', text: 'Tier 2 异构交叉盲审（Write-BlindReview · blind-diff-only）' }),
+      el('label', { class: 'checkbox-row' }, [
+        brEnabledChk,
+        el('span', { text: '启用 Tier 2 异构盲审（硬校验 reviewer.modelFamily ≠ author.modelFamily，剥离作者自述）' }),
+      ]),
+      el('div', { class: 'form-grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '触发条件' }), brTriggerSel]),
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '单任务/子节点自动返工上限' }), brRoundsSel]),
+      ]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '指定审校 Harness（可选）' }), brReviewerSel]),
+      el('span', { class: 'field-hint', text: 'Goal 合后总盲审失败一律停在 review_required 交人工决策，绝不自动改全仓。' }),
+    ]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '默认真值检查（JSON 数组；支持 artifact_min_structure / artifact_paths_exist / artifact_quotes_match）' }), checksInput]),
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: '保存策略' }),

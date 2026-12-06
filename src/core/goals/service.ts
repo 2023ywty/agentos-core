@@ -1,15 +1,24 @@
 import { randomUUID } from 'node:crypto';
+import { canonicalDigest } from '../../domain/canonical-json.js';
 import { CoreError } from '../../domain/errors.js';
 import type {
+  AdjudicationInput,
+  EvalCheckResult,
   EvalCheckSpec,
   GoalNodeRow,
   GoalRow,
+  RunAdjudicationRecord,
   TaskRunRow,
   TruthVerdictLevel,
 } from '../../domain/types.js';
 import { sanitizeErrorForAgent } from '../../runtime/log-rotator.js';
+import { buildDefaultArtifactChecks, buildGroundedReworkNote } from '../artifact-verifier.js';
+import { mergeBlindReviewPolicy } from '../blind-reviewer.js';
 import type { ControlPlane, ForkVariantInput } from '../control-plane.js';
 import { evaluateChecksAgainstSnapshot } from '../truth-grader.js';
+import { defaultAdjudicationCategory, insertAdjudicationInTx } from '../truth-service.js';
+import { evaluateNonWorkspaceGoalTruth } from './delivery.js';
+import { insertMergeAttempt } from './resolver-runner.js';
 import { GoalBlueprintManager } from './blueprint.js';
 import { collectDownstreamIds, computeReadyNodeIds, isNodeTerminal } from './dag.js';
 import { classifyNodeFailure, decideNodeFailureAction } from './failure-policy.js';
@@ -251,17 +260,24 @@ export class GoalTeamService {
       const nodeChecks = JSON.parse(node.checks_json) as EvalCheckSpec[];
       let truthVerdict: TruthVerdictLevel | null = null;
       let truthFailureDetail: string | null = null;
+      let checkResultsForRework: EvalCheckResult[] = [];
+      let blindReviewForRework: NonNullable<ReturnType<ControlPlane['getRunTruthVerdict']>>['blindReview'] = null;
+      let blindP1NeedsRework = false;
 
       if (run.state === 'succeeded') {
         const existingVerdict = this.core.getRunTruthVerdict(run.id);
-        if (nodeChecks.length > 0 && run.result_tree_sha && (!existingVerdict || existingVerdict.totalChecks === 0)) {
+        const targetChecks = node.output_mode === 'artifact' ? buildDefaultArtifactChecks(nodeChecks) : nodeChecks;
+        if (targetChecks.length > 0 && (!existingVerdict || existingVerdict.totalChecks === 0)) {
+          const checkTree = run.result_tree_sha ?? await this.core.ledger.treeShaForCommit(project.workspace_root, run.run_base);
           const diff = await this.core.getRunDiff(run.id);
           const scopeHints = JSON.parse(node.scope_hints_json) as string[];
           const results = await evaluateChecksAgainstSnapshot({
             ledger: this.core.ledger, workspaceRoot: project.workspace_root,
-            runBase: run.run_base, resultTreeSha: run.result_tree_sha,
-            diff, checks: nodeChecks, fallbackScopePaths: scopeHints, allowUnscopedPathsPass: true,
+            runBase: run.run_base, resultTreeSha: checkTree,
+            diff, checks: targetChecks, fallbackScopePaths: scopeHints, allowUnscopedPathsPass: true,
+            artifactText: run.summary ?? '',
           });
+          checkResultsForRework = results;
           const failed = results.filter((r) => !r.passed);
           if (failed.length > 0) {
             truthVerdict = 'red';
@@ -271,9 +287,23 @@ export class GoalTeamService {
           }
         } else if (existingVerdict) {
           truthVerdict = existingVerdict.verdict;
+          checkResultsForRework = existingVerdict.results;
+          blindReviewForRework = existingVerdict.blindReview;
           if (existingVerdict.verdict === 'red') {
             const failedText = existingVerdict.results.filter((r) => !r.passed).map((r) => `${r.kind}: ${r.detail}`).join('; ');
-            truthFailureDetail = (failedText || existingVerdict.reasons.join(', ')).slice(0, 600);
+            const blindText = existingVerdict.blindReview?.status === 'failed_p0'
+              ? `blind_review P0(${existingVerdict.blindReview.p0Count}): ${existingVerdict.blindReview.summary}`
+              : '';
+            truthFailureDetail = ([failedText, blindText].filter(Boolean).join('; ') || existingVerdict.reasons.join(', ')).slice(0, 600);
+          } else if (existingVerdict.blindReview?.status === 'failed_p1') {
+            const { profile } = this.core.projects.getTruthProfile(goal.project_id);
+            const effBlind = mergeBlindReviewPolicy(profile.blindReview, budget.blindReview);
+            const maxBlindRounds = Math.min(effBlind?.maxReviewRounds ?? 1, budget.maxReworkAttempts, 2);
+            if (node.rework_count < maxBlindRounds) {
+              blindP1NeedsRework = true;
+              truthVerdict = 'red';
+              truthFailureDetail = `blind_review P1(${existingVerdict.blindReview.p1Count}): ${existingVerdict.blindReview.summary}`.slice(0, 600);
+            }
           }
         }
       }
@@ -342,13 +372,25 @@ export class GoalTeamService {
           });
         });
         const safeDetail = sanitizeErrorForAgent(detail, 360);
+        const reworkNote = decision.kind === 'rework'
+          ? await buildGroundedReworkNote({
+              headline: blindP1NeedsRework
+                ? 'Previous attempt hit Tier 2 blind review P1 finding(s). Address findings directly.'
+                : 'Previous attempt failed independent truth checks or blind review. Fix defects directly.',
+              failureDetail: safeDetail,
+              checkResults: checkResultsForRework,
+              blindReview: blindReviewForRework,
+              ledger: this.core.ledger,
+              workspaceRoot: project.workspace_root,
+              treeSha: run.result_tree_sha ?? goal.base_sha,
+              priorDraft: node.output_mode === 'artifact' ? run.summary : null,
+            })
+          : preferResumeRunId
+            ? `Previous attempt timed out (${safeDetail}). Resume from captured progress and finish the remaining work without repeating completed steps.`
+            : `Previous attempt failed with transient error (${safeDetail}). Complete the sub-goal cleanly.`;
         retryQueue.push({
           nodeId: node.id, harnessId: nextHarness, isRework: decision.kind === 'rework', preferResumeRunId,
-          reworkNote: decision.kind === 'rework'
-            ? `Previous attempt failed deterministic truth checks (${safeDetail}). Fix the issues directly.`
-            : preferResumeRunId
-              ? `Previous attempt timed out (${safeDetail}). Resume from captured progress and finish the remaining work without repeating completed steps.`
-              : `Previous attempt failed with transient error (${safeDetail}). Complete the sub-goal cleanly.`,
+          reworkNote,
         });
         continue;
       }
@@ -556,8 +598,20 @@ export class GoalTeamService {
     const { profile } = this.core.projects.getTruthProfile(goal.project_id);
     const hasDegraded = nodes.some((n) => n.state === 'degraded' || n.state === 'blocked_safety');
     const hasSkippedCritical = nodes.some((n) => n.state === 'skipped' && n.criticality === 'critical');
-    const nextVerdict: TruthVerdictLevel = hasDegraded || hasSkippedCritical ? 'amber' : 'green';
-    const summaryMd = buildSummaryMarkdown({ ...goal, state: 'review_required', verdict: nextVerdict }, nodes, readGoalMergeAttempts(this.core, goalId));
+    const totalTruth = await evaluateNonWorkspaceGoalTruth(this.core, this.now, goal, nodes, {
+      skipBlindReview: Boolean(options.budgetExhausted),
+    });
+    const nextVerdict: TruthVerdictLevel = totalTruth.verdict === 'red'
+      ? 'red'
+      : totalTruth.verdict === 'amber' || hasDegraded || hasSkippedCritical
+        ? 'amber'
+        : 'green';
+    insertMergeAttempt(this.core, this.now, goalId, 'deterministic', 'succeeded', [], totalTruth.treeSha, {
+      phase: 'total_truth', mergedNodeIds: [], mergedNodeKeys: [], excludedNodeIds: [],
+      writeEnforcement: totalTruth.writeEnforcement, totalTruth,
+      message: `Artifact/non-workspace Goal truth gate: ${nextVerdict} (${totalTruth.passedChecks}/${totalTruth.totalChecks}) · ${totalTruth.reasons.join(', ')}`,
+    });
+    const summaryMd = buildSummaryMarkdown({ ...goal, state: 'review_required', verdict: nextVerdict }, nodes, readGoalMergeAttempts(this.core, goalId), totalTruth);
 
     this.core.storage.transaction(() => {
       this.core.storage.db.prepare(
@@ -567,6 +621,9 @@ export class GoalTeamService {
         type: 'goal.review_required', projectId: goal.project_id,
         payload: {
           goalId, state: 'review_required', verdict: nextVerdict,
+          verdictDigest: totalTruth.verdictDigest ?? null,
+          truthPassed: totalTruth.passedChecks, truthTotal: totalTruth.totalChecks,
+          truthReasons: totalTruth.reasons,
           notifySuppressed: nextVerdict === 'green' && profile.notifyMode === 'exception_only',
           succeeded: nodes.filter((n) => n.state === 'succeeded').length, total: nodes.length,
           changedFilesCount: 0, aiRounds: 0,
@@ -626,7 +683,7 @@ export class GoalTeamService {
   retryNode(goalId: string, nodeId: string, options: { harnessId?: string; instruction?: string } = {}) {
     return this.recovery.retryNode(goalId, nodeId, options);
   }
-  confirmNodeArtifact(goalId: string, nodeId: string, options: { runId?: string; artifactText?: string; markAs?: 'succeeded' | 'degraded'; decidedBy?: string; feedbackTag?: string } = {}) {
+  confirmNodeArtifact(goalId: string, nodeId: string, options: { runId?: string; artifactText?: string; markAs?: 'succeeded' | 'degraded'; decidedBy?: string; feedbackTag?: string; adjudication?: AdjudicationInput } = {}) {
     return this.recovery.confirmNodeArtifact(goalId, nodeId, options);
   }
   resumeNode(goalId: string, nodeId: string, options: { runId?: string; instruction?: string } = {}) {
@@ -705,11 +762,33 @@ export class GoalTeamService {
     return this.getGoalDetail(goalId);
   }
 
+  runGoalBlindReview(goalId: string, reviewerHarnessId?: string | null) {
+    return this.reducer.runGoalBlindReview(goalId, reviewerHarnessId);
+  }
+
+  recordGoalAdjudication(
+    goalId: string,
+    input: AdjudicationInput & { decidedBy?: string; feedbackTag?: string; action?: 'accept_goal' | 'manual_waiver' },
+  ): RunAdjudicationRecord {
+    const goal = this.getGoal(goalId);
+    const tt = this.getGoalDetail(goalId).totalTruth;
+    const targetVerdict = goal.verdict ?? tt?.verdict ?? 'unverified';
+    const targetVerdictDigest = tt?.verdictDigest
+      ?? canonicalDigest({ goalId: goal.id, treeSha: goal.merged_tree_sha, verdict: targetVerdict });
+    return this.core.storage.transaction(() => insertAdjudicationInTx(this.core.storage, this.core.events, this.now, {
+      projectId: goal.project_id, targetKind: 'goal', goalId: goal.id,
+      targetVerdict, targetVerdictDigest, action: input.action ?? 'manual_waiver',
+      category: input.category ?? defaultAdjudicationCategory(tt?.reasons ?? []),
+      dispositions: input.dispositions ?? [], knownLimits: input.knownLimits ?? '',
+      rationale: input.rationale ?? '', feedbackTag: input.feedbackTag ?? null, decidedBy: input.decidedBy ?? 'owner',
+    }));
+  }
+
   /**
-   * Decision #6 (v1.2-a): Cascades delivery acceptance (`completed`, `suppressNotify: true`)
-   * to all `succeeded` child tasks lingering in `review_required`.
+   * Decision #6 (v1.2-a) + v2.0-b Non-Destructive Adjudication: cascades child completion and
+   * appends an immutable `run_adjudications` receipt for `amber`/`red` Goals without mutating verdicts.
    */
-  acceptGoal(goalId: string, decidedBy = 'owner'): GoalDetailView {
+  acceptGoal(goalId: string, decidedBy = 'owner', options: { adjudication?: AdjudicationInput; feedbackTag?: string } = {}): GoalDetailView {
     const goal = this.getGoal(goalId);
     if (!['review_required', 'partial_failed'].includes(goal.state)) {
       throw new CoreError(409, `Cannot accept goal in state: ${goal.state}`);
@@ -720,11 +799,26 @@ export class GoalTeamService {
       const taskRow = this.core.storage.db.prepare('SELECT id, state FROM tasks WHERE id = ?').get(n.task_id) as { id: string; state: string } | undefined;
       const runRow = this.core.storage.db.prepare('SELECT id, state FROM task_runs WHERE id = ?').get(n.latest_run_id) as { id: string; state: string } | undefined;
       if (taskRow?.state === 'review_required' && runRow?.state === 'succeeded') {
-        this.core.acceptDelivery(taskRow.id, runRow.id, decidedBy, undefined, { suppressNotify: true, skipGoalSync: true });
+        this.core.acceptDelivery(taskRow.id, runRow.id, decidedBy, undefined, { suppressNotify: true, skipGoalSync: true, skipAdjudication: true });
         cascadedChildTasks += 1;
       }
     }
+    const latestTruth = this.getGoalDetail(goalId).totalTruth;
     this.core.storage.transaction(() => {
+      if (goal.verdict === 'amber' || goal.verdict === 'red' || options.adjudication) {
+        const targetVerdict = goal.verdict ?? latestTruth?.verdict ?? 'unverified';
+        const targetVerdictDigest = latestTruth?.verdictDigest
+          ?? canonicalDigest({ goalId: goal.id, treeSha: goal.merged_tree_sha, verdict: targetVerdict });
+        insertAdjudicationInTx(this.core.storage, this.core.events, this.now, {
+          projectId: goal.project_id, targetKind: 'goal', goalId: goal.id,
+          targetVerdict, targetVerdictDigest, action: 'accept_goal',
+          category: options.adjudication?.category ?? defaultAdjudicationCategory(latestTruth?.reasons ?? []),
+          dispositions: options.adjudication?.dispositions ?? [],
+          knownLimits: options.adjudication?.knownLimits ?? '',
+          rationale: options.adjudication?.rationale ?? '',
+          feedbackTag: options.feedbackTag ?? null, decidedBy,
+        });
+      }
       this.core.storage.db.prepare(
         "UPDATE goals SET state = 'completed', ended_at = COALESCE(ended_at, ?), version = version + 1 WHERE id = ?",
       ).run(this.now(), goalId);
