@@ -2,18 +2,23 @@ import { randomUUID } from 'node:crypto';
 import { CoreError } from '../../domain/errors.js';
 import type { GoalNodeRow, GoalRow, TaskRunRow } from '../../domain/types.js';
 import type { ControlPlane, ForkVariantInput } from '../control-plane.js';
+import { isNodeTerminal } from './dag.js';
+import { collectGoalStopHandoff, computeGoalBudgetStatus } from './handoff.js';
 import {
   ACTIVE_NODE_STATES,
   RECOVERABLE_GOAL_STATES,
+  parseBudget,
   readGoalEdges,
+  readGoalMergeAttempts,
   readGoalNodes,
   readGoalOrThrow,
   type GoalDetailView,
 } from './shared.js';
-import { buildNodeInstruction } from './summary.js';
+import { buildNodeInstruction, buildSummaryMarkdown } from './summary.js';
 
 export interface GoalRecoveryDeps {
   core: ControlPlane;
+  maxConcurrentRuns: number;
   now: () => number;
   getGoalDetail: (goalId: string) => GoalDetailView;
   advanceGoal: (goalId: string) => Promise<void>;
@@ -87,6 +92,24 @@ export function hasActiveCriticalSafetyBlock(core: ControlPlane, goalId: string)
 export class GoalRecoveryCoordinator {
   constructor(private readonly deps: GoalRecoveryDeps) {}
 
+  private assertBudgetAllowsDispatch(goal: GoalRow, actionLabel: string): void {
+    const budget = parseBudget(goal.budget_json, this.deps.maxConcurrentRuns);
+    const status = computeGoalBudgetStatus(this.deps.core, goal, budget, this.deps.now());
+    if (goal.state === 'halted_budget' || status.exhausted) {
+      throw new CoreError(
+        409,
+        `Goal budget is exhausted; cannot ${actionLabel} directly (${status.reason ?? goal.error ?? 'budget limit reached'}). Verify/confirm preserved checkpoints, export summary, or create a new Goal with a higher budget.`,
+      );
+    }
+  }
+
+  private latestCheckpointTreeForRun(runId: string): string | null {
+    const row = this.deps.core.storage.db.prepare(
+      "SELECT tree_sha FROM task_run_events WHERE run_id = ? AND kind = 'checkpoint' AND tree_sha IS NOT NULL ORDER BY seq DESC LIMIT 1",
+    ).get(runId) as { tree_sha: string } | undefined;
+    return row?.tree_sha ?? null;
+  }
+
   private assertRecoverableNode(goalId: string, nodeId: string): { goal: GoalRow; node: GoalNodeRow } {
     const goal = readGoalOrThrow(this.deps.core, goalId);
     if (!RECOVERABLE_GOAL_STATES.has(goal.state)) {
@@ -118,6 +141,8 @@ export class GoalRecoveryCoordinator {
       .prepare('SELECT * FROM goals WHERE id = ?')
       .get(node.goal_id) as GoalRow | undefined;
     if (!goal || ['completed', 'cancelled', 'drafting', 'awaiting_approval', 'reducing'].includes(goal.state)) return;
+    const budget = parseBudget(goal.budget_json, this.deps.maxConcurrentRuns);
+    const budgetStatus = computeGoalBudgetStatus(core, goal, budget, now());
     const run = core.storage.db
       .prepare('SELECT attempt_no, harness_id FROM task_runs WHERE id = ?')
       .get(runId) as { attempt_no: number; harness_id: string } | undefined;
@@ -125,7 +150,11 @@ export class GoalRecoveryCoordinator {
 
     const ts = now();
     core.storage.transaction(() => {
-      const nextAttempt = Math.max(node.attempt_count, Number(run.attempt_no));
+      const actualRuns = Number((core.storage.db
+        .prepare('SELECT COUNT(*) AS c FROM task_runs WHERE task_id = ?')
+        .get(taskId) as { c: number }).c);
+      // Non-refundable attempt accounting: failed/crashed attempts always stay counted.
+      const nextAttempt = Math.max(node.attempt_count, Number(run.attempt_no), actualRuns);
       core.storage.db.prepare(`
         UPDATE goal_nodes
         SET latest_run_id = ?,
@@ -138,6 +167,10 @@ export class GoalRecoveryCoordinator {
             ended_at = NULL
         WHERE id = ?
       `).run(runId, run.harness_id, nextAttempt, ts, node.id);
+
+      if (goal.state === 'halted_budget' && budgetStatus.exhausted) {
+        return;
+      }
 
       reconcileBlockedDownstreamInTx(core, goal.id);
 
@@ -246,7 +279,8 @@ export class GoalRecoveryCoordinator {
     options: { harnessId?: string; instruction?: string } = {},
   ): Promise<GoalDetailView> {
     const { core, getGoalDetail, advanceGoal, dispatchNodeExecution } = this.deps;
-    const { node } = this.assertRecoverableNode(goalId, nodeId);
+    const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
+    this.assertBudgetAllowsDispatch(goal, 'retry node');
     const nextHarnessId = options.harnessId?.trim() || node.harness_id;
     const h = core.harnesses.current(nextHarnessId);
     if (!h.enabled) throw new CoreError(409, `Harness disabled: ${nextHarnessId}`, 'harness_scope');
@@ -315,7 +349,10 @@ export class GoalRecoveryCoordinator {
     const resolvedText = options.artifactText !== undefined
       ? options.artifactText.trim()
       : (targetRun?.summary ?? node.artifact_text ?? '').trim();
-    const resolvedTree = targetRun?.result_tree_sha ?? node.result_tree_sha ?? null;
+    const resolvedTree =
+      targetRun?.result_tree_sha
+      ?? node.result_tree_sha
+      ?? (targetRun ? this.latestCheckpointTreeForRun(targetRun.id) : null);
 
     if (!resolvedText && !resolvedTree) {
       throw new CoreError(
@@ -340,6 +377,10 @@ export class GoalRecoveryCoordinator {
     }
 
     const ts = now();
+    const budget = parseBudget(goal.budget_json, this.deps.maxConcurrentRuns);
+    const wasHaltedBudget = goal.state === 'halted_budget';
+    let shouldAdvance = true;
+
     core.storage.transaction(() => {
       core.storage.db.prepare(`
         UPDATE goal_nodes
@@ -361,18 +402,51 @@ export class GoalRecoveryCoordinator {
         node.id,
       );
 
-      reconcileBlockedDownstreamInTx(core, goalId);
-      const keepPaused = hasActiveCriticalSafetyBlock(core, goalId) ? 1 : 0;
-      core.storage.db.prepare(`
-        UPDATE goals
-        SET state = 'running',
-            dispatch_paused = ?,
-            merged_tree_sha = NULL,
-            ended_at = NULL,
-            error = NULL,
-            version = version + 1
-        WHERE id = ?
-      `).run(keepPaused, goalId);
+      if (wasHaltedBudget) {
+        const afterNodes = readGoalNodes(core, goalId);
+        const allReadyToFinalize = afterNodes.every((n) =>
+          n.state === 'succeeded' || n.state === 'degraded' || n.state === 'skipped',
+        );
+        if (allReadyToFinalize) {
+          // Table 10-1 protection: zero LLM calls left — allow direct zero-AI finalize/reduce!
+          core.storage.db.prepare(`
+            UPDATE goals
+            SET state = 'running',
+                dispatch_paused = 1,
+                merged_tree_sha = NULL,
+                error = NULL,
+                version = version + 1
+            WHERE id = ?
+          `).run(goalId);
+          shouldAdvance = true;
+        } else {
+          // Keep goal parked in `halted_budget` so confirming one node never spawns new LLM runs over budget.
+          const attempts = readGoalMergeAttempts(core, goalId);
+          const handoff = collectGoalStopHandoff(core, goal, afterNodes, attempts, budget, ts);
+          const summaryMd = buildSummaryMarkdown(goal, afterNodes, attempts, undefined, handoff);
+          core.storage.db.prepare(`
+            UPDATE goals
+            SET merged_tree_sha = NULL,
+                summary_markdown = ?,
+                version = version + 1
+            WHERE id = ?
+          `).run(summaryMd, goalId);
+          shouldAdvance = false;
+        }
+      } else {
+        reconcileBlockedDownstreamInTx(core, goalId);
+        const keepPaused = hasActiveCriticalSafetyBlock(core, goalId) ? 1 : 0;
+        core.storage.db.prepare(`
+          UPDATE goals
+          SET state = 'running',
+              dispatch_paused = ?,
+              merged_tree_sha = NULL,
+              ended_at = NULL,
+              error = NULL,
+              version = version + 1
+          WHERE id = ?
+        `).run(keepPaused, goalId);
+      }
 
       core.events.emit({
         type: markAs === 'degraded' ? 'goal.node_degraded' : 'goal.node_succeeded',
@@ -385,11 +459,14 @@ export class GoalRecoveryCoordinator {
           nodeKey: node.node_key,
           confirmedBy: decidedBy,
           markAs,
+          ...(resolvedTree ? { treeSha: resolvedTree } : {}),
         },
       });
     });
 
-    await advanceGoal(goalId);
+    if (shouldAdvance) {
+      await advanceGoal(goalId);
+    }
     return getGoalDetail(goalId);
   }
 
@@ -400,7 +477,8 @@ export class GoalRecoveryCoordinator {
     options: { runId?: string; instruction?: string } = {},
   ): Promise<{ detail: GoalDetailView; level: 'L1' | 'L2'; newRunId: string }> {
     const { core, getGoalDetail } = this.deps;
-    const { node } = this.assertRecoverableNode(goalId, nodeId);
+    const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
+    this.assertBudgetAllowsDispatch(goal, 'resume node');
     const targetRunId = options.runId?.trim() || node.latest_run_id;
     if (!targetRunId) {
       throw new CoreError(409, `Node "${node.node_key}" has no previous run to resume`);
@@ -424,7 +502,8 @@ export class GoalRecoveryCoordinator {
     options: { runId?: string; ckptSeq?: number; harnessId?: string; instruction?: string } = {},
   ): Promise<{ detail: GoalDetailView; runId: string; treeSha: string }> {
     const { core, getGoalDetail } = this.deps;
-    const { node } = this.assertRecoverableNode(goalId, nodeId);
+    const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
+    this.assertBudgetAllowsDispatch(goal, 'fork node from checkpoint');
     const targetRunId = options.runId?.trim() || node.latest_run_id;
     if (!targetRunId) {
       throw new CoreError(409, `Node "${node.node_key}" has no previous run with checkpoints`);
@@ -449,6 +528,7 @@ export class GoalRecoveryCoordinator {
   ): Promise<{ detail: GoalDetailView; groupId: string; runIds: string[] }> {
     const { core, now, getGoalDetail } = this.deps;
     const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
+    this.assertBudgetAllowsDispatch(goal, 'start node experiment');
     let taskId = node.task_id;
     if (!taskId) {
       const firstHarness = core.harnesses.current(options.variants[0]!.harnessId);
@@ -501,8 +581,11 @@ export class GoalRecoveryCoordinator {
   /** Recovery 6 — Skip node (critical skips downgrade Goal verdict to `amber`, never fake `green`). */
   async skipNode(goalId: string, nodeId: string): Promise<GoalDetailView> {
     const { core, now, getGoalDetail, advanceGoal } = this.deps;
-    const { node } = this.assertRecoverableNode(goalId, nodeId);
+    const { goal, node } = this.assertRecoverableNode(goalId, nodeId);
     const ts = now();
+    const wasHaltedBudget = goal.state === 'halted_budget';
+    const budget = parseBudget(goal.budget_json, this.deps.maxConcurrentRuns);
+    let shouldAdvance = true;
 
     core.storage.transaction(() => {
       core.storage.db.prepare(`
@@ -511,20 +594,51 @@ export class GoalRecoveryCoordinator {
         WHERE id = ?
       `).run(ts, node.id);
 
-      reconcileBlockedDownstreamInTx(core, goalId);
-      const keepPaused = hasActiveCriticalSafetyBlock(core, goalId) ? 1 : 0;
-      core.storage.db.prepare(`
-        UPDATE goals
-        SET state = 'running',
-            dispatch_paused = ?,
-            merged_tree_sha = NULL,
-            ended_at = NULL,
-            version = version + 1
-        WHERE id = ?
-      `).run(keepPaused, goalId);
+      if (wasHaltedBudget) {
+        const afterNodes = readGoalNodes(core, goalId);
+        const allDone = afterNodes.every((n) => isNodeTerminal(n.state) && n.state !== 'failed' && n.state !== 'blocked' && n.state !== 'blocked_safety');
+        if (allDone) {
+          core.storage.db.prepare(`
+            UPDATE goals
+            SET state = 'running',
+                dispatch_paused = 1,
+                merged_tree_sha = NULL,
+                error = NULL,
+                version = version + 1
+            WHERE id = ?
+          `).run(goalId);
+          shouldAdvance = true;
+        } else {
+          const attempts = readGoalMergeAttempts(core, goalId);
+          const handoff = collectGoalStopHandoff(core, goal, afterNodes, attempts, budget, ts);
+          const summaryMd = buildSummaryMarkdown(goal, afterNodes, attempts, undefined, handoff);
+          core.storage.db.prepare(`
+            UPDATE goals
+            SET merged_tree_sha = NULL,
+                summary_markdown = ?,
+                version = version + 1
+            WHERE id = ?
+          `).run(summaryMd, goalId);
+          shouldAdvance = false;
+        }
+      } else {
+        reconcileBlockedDownstreamInTx(core, goalId);
+        const keepPaused = hasActiveCriticalSafetyBlock(core, goalId) ? 1 : 0;
+        core.storage.db.prepare(`
+          UPDATE goals
+          SET state = 'running',
+              dispatch_paused = ?,
+              merged_tree_sha = NULL,
+              ended_at = NULL,
+              version = version + 1
+          WHERE id = ?
+        `).run(keepPaused, goalId);
+      }
     });
 
-    await advanceGoal(goalId);
+    if (shouldAdvance) {
+      await advanceGoal(goalId);
+    }
     return getGoalDetail(goalId);
   }
 }

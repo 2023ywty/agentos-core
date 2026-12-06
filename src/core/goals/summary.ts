@@ -6,7 +6,9 @@ import type {
   HarnessRevision,
 } from '../../domain/types.js';
 import type { ControlPlane } from '../control-plane.js';
+import { collectGoalStopHandoff, type GoalStopHandoff } from './handoff.js';
 import {
+  parseBudget,
   readGoalMergeAttempts,
   readGoalNodes,
   readGoalOrThrow,
@@ -45,8 +47,19 @@ export async function buildNodeInstruction(
   }
 
   if (node.context_mode !== 'isolated') {
-    const upstreamIds = edges.filter((e) => e.to_node_id === node.id).map((e) => e.from_node_id);
     const byId = new Map(allNodes.map((n) => [n.id, n]));
+    // Deterministic ordering keeps the prompt prefix byte-identical across retries for KV prefix caching.
+    const upstreamIds = edges
+      .filter((e) => e.to_node_id === node.id)
+      .map((e) => e.from_node_id)
+      .sort((a, b) => {
+        const na = byId.get(a);
+        const nb = byId.get(b);
+        if (!na && !nb) return a.localeCompare(b);
+        if (!na) return 1;
+        if (!nb) return -1;
+        return na.ordinal !== nb.ordinal ? na.ordinal - nb.ordinal : na.node_key.localeCompare(nb.node_key);
+      });
     const configuredMax = targetHarness.policy.maxUpstreamChars;
     const totalBudget =
       typeof configuredMax === 'number' && Number.isFinite(configuredMax) && configuredMax > 0
@@ -114,6 +127,7 @@ export function buildSummaryMarkdown(
   nodes: readonly GoalNodeRow[],
   mergeAttempts: readonly GoalMergeAttemptView[] = [],
   totalTruthOverride?: GoalTotalTruthSummary | null,
+  stopHandoff?: GoalStopHandoff | null,
 ): string {
   const succeeded = nodes.filter((n) => n.state === 'succeeded');
   const degraded = nodes.filter((n) => n.state === 'degraded');
@@ -130,6 +144,10 @@ export function buildSummaryMarkdown(
     `- 成功：**${succeeded.length}** ｜ 支线降级：**${degraded.length}** ｜ 失败/安全阻断：**${failed.length}** ｜ 受阻：**${blocked.length}** ｜ 跳过：**${skipped.length}**`,
     `- 冻结基线：\`${goal.base_sha.slice(0, 12)}\``,
   ];
+
+  if (stopHandoff) {
+    lines.push('', stopHandoff.markdown);
+  }
 
   if (goal.merged_tree_sha || mergeAttempts.length > 0 || totalTruth) {
     const aiRounds = mergeAttempts.filter((a) => a.strategy === 'ai_resolve').length;
@@ -178,13 +196,17 @@ export function buildSummaryMarkdown(
 export function getFullSummaryMarkdown(
   core: ControlPlane,
   goalId: string,
+  maxConcurrentRuns = 4,
+  now: () => number = Date.now,
 ): { filename: string; markdown: string } {
   const goal = readGoalOrThrow(core, goalId);
   const nodes = readGoalNodes(core, goalId);
   const attempts = readGoalMergeAttempts(core, goalId);
-  const rebuilt = buildSummaryMarkdown(goal, nodes, attempts);
+  const budget = parseBudget(goal.budget_json, maxConcurrentRuns);
+  const handoff = collectGoalStopHandoff(core, goal, nodes, attempts, budget, now());
+  const rebuilt = buildSummaryMarkdown(goal, nodes, attempts, undefined, handoff);
   const saved = goal.summary_markdown ?? '';
-  const markdown = rebuilt.length >= saved.length ? rebuilt : saved;
+  const markdown = handoff || rebuilt.length >= saved.length ? rebuilt : saved;
   return {
     filename: `agentos-goal-${goal.id.slice(0, 8)}.md`,
     markdown,

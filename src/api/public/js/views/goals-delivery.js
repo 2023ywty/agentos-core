@@ -317,6 +317,115 @@ function openGoalExcludeNodesModal(detail) {
   openModal('选择纳入合并的节点', body);
 }
 
+const STOP_CATEGORY_LABEL = {
+  budget_wall: '预算触顶（时长上限）',
+  budget_cost: '预算触顶（费用上限）',
+  node_failure: '主线节点故障',
+  safety_blocked: '安全阻断 / 派发暂停',
+  merge_conflict: '合并冲突待审',
+  reduce_interrupted: 'Reduce 中断待重试',
+};
+
+function handoffTruthBadge(status, verdict, passed, total, currentSha, checkedSha) {
+  if (status === 'not_checked') {
+    return el('span', { class: 'badge badge-neutral mono', text: '尚未检查' });
+  }
+  if (status === 'stale_snapshot_changed') {
+    return el('span', {
+      class: 'badge badge-warn mono',
+      text: `快照已变更需重查 (${shortSha(checkedSha)} → ${shortSha(currentSha)})`,
+    });
+  }
+  const score = passed !== null && total !== null ? ` ${passed}/${total}` : '';
+  if (status === 'failed') {
+    return el('span', { class: 'badge badge-danger mono', text: `检查失败 ${verdict || 'red'}${score}` });
+  }
+  if (status === 'amber') {
+    return el('span', { class: 'badge badge-warn mono', text: `琥珀待审${score}` });
+  }
+  return el('span', { class: 'badge badge-ok mono', text: `已通过${score}` });
+}
+
+function renderStopHandoffCard(handoff) {
+  if (!handoff) return null;
+  const artifacts = handoff.artifacts || [];
+  const actions = handoff.nextActions || [];
+  const mt = handoff.mergedTruth;
+
+  const artifactRows = artifacts.length === 0
+    ? [el('div', { class: 'text-sm muted', text: '（无保留的节点快照或产物文本；不含本停机交接单自身）' })]
+    : artifacts.map((a) =>
+        el('div', { class: 'goal-handoff-row' }, [
+          el('span', { class: 'row-inline' }, [
+            el('strong', { class: 'mono', text: `[${a.nodeKey}]` }),
+            el('span', { text: a.title }),
+            stateBadge(a.state),
+            a.treeSha
+              ? el('span', {
+                  class: 'badge badge-neutral mono',
+                  text: `tree ${shortSha(a.treeSha)}${a.checkpointTrigger ? ` (${a.checkpointTrigger})` : ''}`,
+                })
+              : el('span', { class: 'badge badge-neutral', text: '无文件快照' }),
+            a.hasArtifactText
+              ? el('span', { class: 'badge badge-info mono', text: `文本 ${a.artifactChars} 字` })
+              : null,
+          ]),
+          handoffTruthBadge(a.truthStatus, a.truthVerdict, a.truthPassedChecks, a.truthTotalChecks, a.treeSha, a.truthTreeSha),
+        ]),
+      );
+
+  const actionRows = actions.map((act) =>
+    el('div', { class: `goal-handoff-action${act.enabled ? '' : ' is-disabled'}` }, [
+      el('span', {
+        class: act.enabled ? 'badge badge-ok' : 'badge badge-danger',
+        text: act.enabled ? '可用' : '已禁用',
+      }),
+      el('span', { class: 'text-sm', text: act.label }),
+      !act.enabled && act.disabledReason
+        ? el('span', { class: 'text-sm muted', text: `— ${act.disabledReason}` })
+        : null,
+    ]),
+  );
+
+  return el('div', { class: 'goal-delivery-panel goal-handoff-card', dataset: { panel: 'goal-stop-handoff' } }, [
+    el('div', { class: 'row-between' }, [
+      el('div', { class: 'row-inline' }, [
+        el('strong', { text: '📋 停机交接单（纯确定性 · 零 LLM 生成）' }),
+        el('span', { class: 'badge badge-danger', text: STOP_CATEGORY_LABEL[handoff.stopCategory] || handoff.stopCategory }),
+        handoff.budgetExhausted
+          ? el('span', { class: 'badge badge-warn', text: '禁止直接续跑' })
+          : null,
+      ]),
+      el('div', { class: 'row-inline' }, [
+        handoff.unknownUsageCount > 0
+          ? el('span', { class: 'badge badge-warn mono', text: `usage unknown: ${handoff.unknownUsageCount}` })
+          : null,
+        handoff.interruptedRunCount > 0
+          ? el('span', { class: 'badge badge-neutral mono', text: `interrupted: ${handoff.interruptedRunCount}` })
+          : null,
+      ]),
+    ]),
+    el('div', { class: 'goal-handoff-section' }, [
+      el('div', { class: 'text-sm goal-handoff-title', text: '① 停机原因' }),
+      el('div', { class: 'text-sm', text: handoff.reason }),
+    ]),
+    el('div', { class: 'goal-handoff-section' }, [
+      el('div', { class: 'text-sm goal-handoff-title', text: `② 实际保留的节点快照与产物（${artifacts.length} · 不含本交接单自身） & ③ treeSha 绑定真值` }),
+      mt && (mt.mergedTreeSha || mt.checkedTreeSha)
+        ? el('div', { class: 'goal-handoff-row' }, [
+            el('span', { class: 'mono text-sm', text: `整合快照 ${mt.mergedTreeSha ? shortSha(mt.mergedTreeSha) : '（已失效）'}` }),
+            handoffTruthBadge(mt.status, mt.verdict, mt.passedChecks, mt.totalChecks, mt.mergedTreeSha, mt.checkedTreeSha),
+          ])
+        : null,
+      el('div', { class: 'stack-xs' }, artifactRows),
+    ]),
+    el('div', { class: 'goal-handoff-section' }, [
+      el('div', { class: 'text-sm goal-handoff-title', text: '④ 明确下一步人工动作' }),
+      el('div', { class: 'stack-xs' }, actionRows),
+    ]),
+  ]);
+}
+
 function renderMergeRoundsTimeline(attempts) {
   if (!attempts || attempts.length === 0) return null;
   const list = el('div', { class: 'goal-merge-round-list' });
@@ -325,6 +434,9 @@ function renderMergeRoundsTimeline(attempts) {
     const stratLabel = att.strategy === 'ai_resolve'
       ? (pd.phase === 'semantic_fix' ? 'AI 语义修复' : 'AI 解冲突')
       : (pd.phase === 'total_truth' ? '总真值复检' : pd.phase === 'manual_resolution' ? '人工选侧' : '确定性 3-way');
+    const durLabel = att.interrupted === 1
+      ? '— (已中断)'
+      : (typeof att.duration_ms === 'number' ? formatDuration(att.duration_ms) : '');
     list.appendChild(
       el('div', { class: 'goal-merge-round-item' }, [
         el('div', { class: 'row-between' }, [
@@ -332,6 +444,9 @@ function renderMergeRoundsTimeline(attempts) {
             el('strong', { class: 'mono', text: `R#${att.round}` }),
             el('span', { class: 'badge badge-neutral', text: stratLabel }),
             stateBadge(att.state),
+            att.interrupted === 1
+              ? el('span', { class: 'badge badge-warn mono', text: 'interrupted' })
+              : null,
             att.result_tree_sha
               ? el('span', { class: 'badge badge-neutral mono', text: shortSha(att.result_tree_sha) })
               : null,
@@ -342,7 +457,7 @@ function renderMergeRoundsTimeline(attempts) {
               ? el('span', { class: 'badge badge-neutral mono', text: `run ${shortSha(att.resolver_run_id)}` })
               : null,
           ]),
-          el('span', { class: 'muted mono', text: formatTime(att.created_at) }),
+          el('span', { class: 'muted mono', text: durLabel ? `${durLabel} · ${formatTime(att.created_at)}` : formatTime(att.created_at) }),
         ]),
         pd.message ? el('div', { class: 'muted', text: pd.message }) : null,
       ]),
@@ -355,8 +470,8 @@ function renderMergeRoundsTimeline(attempts) {
 }
 
 /**
- * Renders the v1.2-a Reduce / Conflict / Total Truth / Delivery section inside Goal Detail.
- * Returns `null` when Goal has no workspace changes, no merge attempts, and is still drafting/running.
+ * Renders the Stop Handoff card (v2.0-a) + Reduce / Conflict / Total Truth / Delivery section (v1.2-a).
+ * Returns `null` when Goal has no stop handoff, no workspace changes, no merge attempts, and is still drafting/running.
  */
 export function renderGoalDeliverySection(detail) {
   const goal = detail.goal;
@@ -364,10 +479,22 @@ export function renderGoalDeliverySection(detail) {
   const totalTruth = detail.totalTruth || null;
   const activeConflicts = detail.activeConflicts || null;
   const excludedIds = detail.excludedNodeIds || [];
+  const handoff = detail.stopHandoff || null;
   const hasWs = Boolean(detail.hasWorkspaceChanges || goal.merged_tree_sha || attempts.length > 0);
 
-  if (!hasWs && goal.state !== 'reducing' && goal.state !== 'conflict_escalated') {
+  if (!handoff && !hasWs && goal.state !== 'reducing' && goal.state !== 'conflict_escalated') {
     return null;
+  }
+
+  const wrapWithHandoff = (panel) => {
+    const handoffCard = renderStopHandoffCard(handoff);
+    if (!handoffCard) return panel;
+    if (!panel) return handoffCard;
+    return el('div', { class: 'stack-sm' }, [handoffCard, panel]);
+  };
+
+  if (!hasWs && goal.state !== 'reducing' && goal.state !== 'conflict_escalated') {
+    return renderStopHandoffCard(handoff);
   }
 
   // 1. Live `reducing` progress banner
@@ -475,7 +602,7 @@ export function renderGoalDeliverySection(detail) {
       }),
     ]);
 
-    return el('div', { class: 'goal-delivery-panel is-conflict', dataset: { panel: 'goal-conflict' } }, [
+    return wrapWithHandoff(el('div', { class: 'goal-delivery-panel is-conflict', dataset: { panel: 'goal-conflict' } }, [
       el('div', { class: 'row-between' }, [
         el('div', { class: 'row-inline' }, [
           el('strong', { text: `⚠️ 合并冲突待人工处理（第 #${activeConflicts?.round || attempts.length} 轮）` }),
@@ -491,7 +618,7 @@ export function renderGoalDeliverySection(detail) {
       rows.length > 0 ? el('div', { class: 'stack-xs' }, rows) : null,
       actions,
       renderMergeRoundsTimeline(attempts),
-    ]);
+    ]));
   }
 
   // 3. Merged delivery & total truth bar
@@ -583,7 +710,7 @@ export function renderGoalDeliverySection(detail) {
       : null,
   ]);
 
-  return el('div', { class: `goal-delivery-panel ${panelTone}`, dataset: { panel: 'goal-delivery' } }, [
+  return wrapWithHandoff(el('div', { class: `goal-delivery-panel ${panelTone}`, dataset: { panel: 'goal-delivery' } }, [
     el('div', { class: 'row-between' }, [
       el('div', { class: 'row-inline' }, [
         el('strong', { text: '整合代码交付与总真值' }),
@@ -615,5 +742,5 @@ export function renderGoalDeliverySection(detail) {
     truthBlock,
     deliveryActions,
     renderMergeRoundsTimeline(attempts),
-  ]);
+  ]));
 }

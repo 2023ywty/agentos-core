@@ -9,6 +9,7 @@ import type {
   TruthVerdictLevel,
   WriteEnforcementMode,
 } from '../../domain/types.js';
+import { sanitizeErrorForAgent } from '../../runtime/log-rotator.js';
 import type { ControlPlane } from '../control-plane.js';
 import { computeTruthVerdict, evaluateChecksAgainstSnapshot } from '../truth-grader.js';
 import { collectExcludedNodeIds } from './queries.js';
@@ -137,7 +138,7 @@ export async function runGoalTruthFix(params: {
   const baseMergedTree = goal.merged_tree_sha;
 
   const failedLines = prevTruth
-    ? prevTruth.results.filter((r) => !r.passed).map((r) => `- [${r.kind}] ${r.detail}`)
+    ? prevTruth.results.filter((r) => !r.passed).map((r) => `- [${r.kind}] ${sanitizeErrorForAgent(r.detail, 400)}`)
     : ['(no prior truth results recorded)'];
   const nodeLines = nodes
     .filter((n) => n.state === 'succeeded')
@@ -203,13 +204,13 @@ export async function runGoalTruthFix(params: {
 
     const curGoal = readGoalOrThrow(core, goalId);
     if (curGoal.state !== 'reducing') {
-      updateMergeAttempt(core, rec.id, 'failed', null, { ...initDetail, message: 'Goal stopped during semantic truth-fix' });
+      updateMergeAttempt(core, rec.id, 'failed', null, { ...initDetail, message: 'Goal stopped during semantic truth-fix' }, { endedAt: now(), interrupted: true });
       activeRecId = null;
       return getGoalDetail(goalId);
     }
     if (settled.state !== 'succeeded' || !settled.result_tree_sha) {
       const errMsg = settled.error ?? `Truth-fix run ended in state=${settled.state}`;
-      updateMergeAttempt(core, rec.id, 'failed', baseMergedTree, { ...initDetail, message: errMsg });
+      updateMergeAttempt(core, rec.id, 'failed', baseMergedTree, { ...initDetail, message: errMsg }, { endedAt: now() });
       activeRecId = null;
       core.storage.db.prepare(
         "UPDATE goals SET state = 'review_required', error = ?, version = version + 1 WHERE id = ? AND state = 'reducing'",
@@ -235,7 +236,7 @@ export async function runGoalTruthFix(params: {
       writeEnforcement: nextWe,
       totalTruth,
       message: `Semantic truth-fix via ${fixer.harnessId}: ${totalTruth.verdict} (${totalTruth.passedChecks}/${totalTruth.totalChecks})`,
-    });
+    }, { endedAt: now() });
     activeRecId = null;
 
     const hasDegraded = nodes.some((n) => n.state === 'degraded' || n.state === 'blocked_safety');
@@ -283,7 +284,7 @@ export async function runGoalTruthFix(params: {
       updateMergeAttempt(core, activeRecId, 'failed', baseMergedTree, {
         ...initDetail,
         message: `Truth-fix aborted: ${errMsg}`.slice(0, 500),
-      });
+      }, { endedAt: now() });
     }
     core.storage.db.prepare(
       "UPDATE goals SET state = 'review_required', error = ?, version = version + 1 WHERE id = ? AND state = 'reducing'",

@@ -24,6 +24,7 @@ import type { RuntimeAdapterRegistry } from '../runtime/adapter.js';
 import { probeHarnessRevision, type CapabilityProbeReport } from '../runtime/capability-prober.js';
 import { EventLedger, SecurityAudit } from '../storage/audit.js';
 import { BackupManager } from '../storage/backup.js';
+import { createBlobStore, type BlobStore } from '../storage/blob-store.js';
 import type { StorageDatabase } from '../storage/database.js';
 import { ResourceLockManager } from '../storage/locks.js';
 import { AgentRegistry, HarnessRegistry, ProjectRegistry } from '../storage/registries.js';
@@ -31,6 +32,7 @@ import { authorizeRepo, GitLedger } from '../workspace/git-ledger.js';
 import { validateScopedPaths } from '../workspace/scope-guard.js';
 import { DeliveryService } from './delivery-service.js';
 import { EvalBenchService } from './eval-bench.js';
+import type { RunEventWriterOptions } from './event-writer.js';
 import {
   evaluateCapabilityGate,
   evaluateTokenComparison,
@@ -63,6 +65,7 @@ export interface ControlPlaneOptions {
   lockLeaseMs?: number;
   autoStartTimer?: boolean;
   worktreeGc?: Partial<WorktreeGcConfig>;
+  eventWriter?: RunEventWriterOptions;
 }
 
 export interface SubmitTaskInput {
@@ -103,6 +106,7 @@ export class ControlPlane {
   readonly goals: GoalTeamService;
   readonly worktrees: WorktreeGcService;
   readonly backups: BackupManager;
+  readonly blobs: BlobStore;
 
   private readonly delivery: DeliveryService;
   private readonly truth: TruthGateService;
@@ -137,6 +141,7 @@ export class ControlPlane {
     this.audit = new SecurityAudit(storage, this.now);
     this.ledger = new GitLedger();
     this.policy = new SchedulingPolicy(storage);
+    this.blobs = createBlobStore(this.storage.directory, this.now);
     this.delivery = new DeliveryService({
       storage: this.storage,
       projects: this.projects,
@@ -149,6 +154,7 @@ export class ControlPlane {
     });
     this.executor = new RunExecutor({
       storage: this.storage,
+      blobs: this.blobs,
       projects: this.projects,
       harnesses: this.harnesses,
       agents: this.agents,
@@ -164,6 +170,7 @@ export class ControlPlane {
       lockLeaseMs: this.lockLeaseMs,
       getTask: (id) => this.getTask(id),
       onRunSettled: (runId) => this.goals.onRunSettled(runId),
+      eventWriterOptions: options.eventWriter,
     });
     this.truth = new TruthGateService({
       storage: this.storage,
@@ -187,6 +194,7 @@ export class ControlPlane {
     this.goals = new GoalTeamService(this, this.maxConcurrentRuns, this.now);
     this.worktrees = new WorktreeGcService({
       storage: this.storage,
+      blobs: this.blobs,
       projects: this.projects,
       locks: this.locks,
       events: this.events,
@@ -1188,6 +1196,11 @@ export class ControlPlane {
     return this.storage.db
       .prepare('SELECT * FROM task_run_events WHERE run_id = ? ORDER BY seq ASC')
       .all(runId) as unknown as TaskRunEventRow[];
+  }
+
+  readBlobText(sha256: string): { sha256: string; bytes: number; content: string } {
+    const content = this.blobs.getText(sha256);
+    return { sha256, bytes: Buffer.byteLength(content, 'utf8'), content };
   }
 
   getExperimentGroup(groupId: string): { group: ExperimentGroupRow; runs: TaskRunRow[] } {

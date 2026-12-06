@@ -60,6 +60,8 @@ export interface EvalVariantScoreboardRow {
   tokenSource: TokenUsageSource | null;
   bypassCount: number;
   ignoredTouchedCount: number;
+  unknownUsageCount: number;
+  interruptedCount: number;
   feedbackTags: Record<string, number>;
 }
 
@@ -710,7 +712,8 @@ export class EvalBenchService {
     const items = this.core.storage.db.prepare(`
       SELECT i.*,
              r.state AS run_state, r.harness_id, r.harness_version, r.harness_bin_version,
-             r.duration_ms, r.token_in, r.token_out, r.token_source, r.write_enforcement,
+             r.interrupted, r.started_at, r.duration_ms, r.token_in, r.token_out, r.token_source,
+             r.cost_micro_usd, r.write_enforcement,
              r.result_tree_sha, r.error AS run_error
       FROM eval_batch_items i
       JOIN task_runs r ON r.id = i.run_id
@@ -722,10 +725,13 @@ export class EvalBenchService {
         harness_id: string;
         harness_version: number;
         harness_bin_version: string;
+        interrupted: number;
+        started_at: number | null;
         duration_ms: number | null;
         token_in: number | null;
         token_out: number | null;
         token_source: TokenUsageSource | null;
+        cost_micro_usd: number | null;
         write_enforcement: WriteEnforcementMode | null;
         result_tree_sha: string | null;
         run_error: string | null;
@@ -767,7 +773,11 @@ export class EvalBenchService {
       const errorCases = vItems.filter((it) => it.grade_state === 'error').length;
       const pendingCases = vItems.filter((it) => it.grade_state === 'pending').length;
       const gradedTotal = passedCases + failedCases + errorCases;
-      const durations = vItems.map((it) => it.duration_ms).filter((d): d is number => typeof d === 'number');
+      // Exclude permanently interrupted runs from latency averages/medians so crash/timeout gaps never pollute timing.
+      const durations = vItems
+        .filter((it) => it.interrupted === 0)
+        .map((it) => it.duration_ms)
+        .filter((d): d is number => typeof d === 'number');
       const avgDurationMs = durations.length > 0
         ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
         : null;
@@ -783,9 +793,20 @@ export class EvalBenchService {
       const feedbackTags: Record<string, number> = {};
       let bypassCount = 0;
       let ignoredTouchedCount = 0;
+      let unknownUsageCount = 0;
+      let interruptedCount = 0;
       for (const it of vItems) {
         if (it.write_enforcement === 'worktree-only-unverified') bypassCount += 1;
         if ((ignoredByRun.get(it.run_id) ?? 0) > 0) ignoredTouchedCount += 1;
+        if (it.interrupted === 1) interruptedCount += 1;
+        if (
+          ['succeeded', 'failed', 'interrupted', 'cancelled'].includes(it.run_state)
+          && it.started_at !== null
+          && it.token_source === null
+          && it.cost_micro_usd === null
+        ) {
+          unknownUsageCount += 1;
+        }
         for (const tag of tagsByRun.get(it.run_id) ?? []) {
           feedbackTags[tag] = (feedbackTags[tag] ?? 0) + 1;
         }
@@ -810,6 +831,8 @@ export class EvalBenchService {
         tokenSource: vTokCmp.source ?? (vTokCmp.sources.length > 1 ? 'mixed' : null),
         bypassCount,
         ignoredTouchedCount,
+        unknownUsageCount,
+        interruptedCount,
         feedbackTags,
       };
     });

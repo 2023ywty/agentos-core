@@ -15,9 +15,10 @@ import {
   type WriteEnforcementMode,
 } from '../../domain/types.js';
 import type { ProposedEdit } from '../../runtime/adapter.js';
+import { redactLogSecrets, sanitizeErrorForAgent } from '../../runtime/log-rotator.js';
 import type { ControlPlane } from '../control-plane.js';
 import { evaluateCapabilityGate } from '../gates.js';
-import { computeRunCostMicroUsd } from '../run-executor.js';
+import { addNullableInt, computeRunCostMicroUsd } from '../run-accounting.js';
 import { pickDefaultResolverHarness } from './shared.js';
 
 const CONFLICT_MARKER_RE = /^(?:<{7}(?: .*)?|={7}|>{7}(?: .*)?|\|{7}(?: .*)?)\r?$/m;
@@ -92,10 +93,26 @@ export function updateMergeAttempt(
   state: 'succeeded' | 'conflict' | 'failed',
   resultTreeSha: string | null,
   detail: GoalMergeAttemptDetail,
+  options: { endedAt?: number; interrupted?: boolean } = {},
 ): void {
-  core.storage.db.prepare(
-    'UPDATE goal_merge_attempts SET state = ?, result_tree_sha = ?, detail = ? WHERE id = ?',
-  ).run(state, resultTreeSha, JSON.stringify(detail), attemptId);
+  const existing = core.storage.db
+    .prepare('SELECT created_at, interrupted FROM goal_merge_attempts WHERE id = ?')
+    .get(attemptId) as { created_at: number; interrupted: number } | undefined;
+  const interrupted = options.interrupted || existing?.interrupted === 1 ? 1 : 0;
+  const endedAt = options.endedAt ?? null;
+  const durationMs = interrupted === 1 || endedAt === null || !existing
+    ? null
+    : Math.max(0, endedAt - Number(existing.created_at));
+  core.storage.db.prepare(`
+    UPDATE goal_merge_attempts
+    SET state = ?,
+        result_tree_sha = ?,
+        detail = ?,
+        interrupted = ?,
+        ended_at = COALESCE(?, ended_at),
+        duration_ms = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, duration_ms) END
+    WHERE id = ?
+  `).run(state, resultTreeSha, JSON.stringify(detail), interrupted, endedAt, interrupted, durationMs, attemptId);
 }
 
 export function pickResolverHarness(core: ControlPlane, goal: GoalRow, explicitId?: string): HarnessRevision | null {
@@ -140,7 +157,7 @@ export function buildConflictInstruction(
     `Objective: ${conflictingNode.objective.slice(0, 1500)}`,
     conflictingNode.deliverable ? `Expected deliverable: ${conflictingNode.deliverable.slice(0, 600)}` : '',
   ];
-  if (prevFailure) lines.push('', '## Previous Resolution Attempt Rejected', prevFailure);
+  if (prevFailure) lines.push('', '## Previous Resolution Attempt Rejected', sanitizeErrorForAgent(prevFailure, 400));
   if (userInstruction?.trim()) lines.push('', '## Additional Owner Guidance', userInstruction.trim());
   return lines.filter(Boolean).join('\n');
 }
@@ -158,18 +175,24 @@ function finishSyntheticRun(
   tokenIn: number,
   tokenOut: number,
   tokenSource: 'provider-usage' | 'context-delta' | null,
-  costMicroUsd: number,
+  costMicroUsd: number | null,
+  cache: { hit: number | null; miss: number | null; write: number | null },
 ): void {
   const ts = now();
+  const safeError = error ? redactLogSecrets(error).slice(0, 500) : null;
   core.storage.transaction(() => {
     core.storage.db.prepare(`
       UPDATE task_runs
       SET state = ?, result_tree_sha = ?, summary = ?, error = ?, duration_ms = ?,
-          token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?, ended_at = ?
+          token_in = ?, token_out = ?, token_source = ?,
+          prompt_cache_hit_tokens = ?, prompt_cache_miss_tokens = ?, cache_write_tokens = ?,
+          cost_micro_usd = ?, ended_at = ?
       WHERE id = ?
     `).run(
-      state, treeSha, summary, error, Math.max(0, Math.round(durationMs)),
-      tokenSource ? tokenIn : null, tokenSource ? tokenOut : null, tokenSource, costMicroUsd, ts, runId,
+      state, treeSha, summary, safeError, Math.max(0, Math.round(durationMs)),
+      tokenSource ? tokenIn : null, tokenSource ? tokenOut : null, tokenSource,
+      cache.hit, cache.miss, cache.write,
+      costMicroUsd, ts, runId,
     );
     const taskState = state === 'succeeded' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'failed';
     core.storage.db.prepare('UPDATE tasks SET state = ?, version = version + 1 WHERE id = ?').run(taskState, taskId);
@@ -239,7 +262,10 @@ export async function runProposalConflictResolver(params: {
   let tokenIn = 0;
   let tokenOut = 0;
   let tokenSource: 'provider-usage' | 'context-delta' | null = null;
-  let reportedCost = 0;
+  let reportedCost: number | null = null;
+  let cacheHit: number | null = null;
+  let cacheMiss: number | null = null;
+  let cacheWrite: number | null = null;
   let capturedEdits: ProposedEdit[] = [];
   const startMs = now();
 
@@ -257,7 +283,10 @@ export async function runProposalConflictResolver(params: {
       onEvent: (ev) => {
         if (ev.kind === 'usage') {
           tokenIn += ev.tokenIn; tokenOut += ev.tokenOut; tokenSource = ev.source;
-          if (typeof ev.costMicroUsd === 'number') reportedCost += ev.costMicroUsd;
+          if (typeof ev.costMicroUsd === 'number') reportedCost = (reportedCost ?? 0) + ev.costMicroUsd;
+          cacheHit = addNullableInt(cacheHit, ev.promptCacheHitTokens);
+          cacheMiss = addNullableInt(cacheMiss, ev.promptCacheMissTokens);
+          cacheWrite = addNullableInt(cacheWrite, ev.cacheWriteTokens);
         } else if (ev.kind === 'proposal') {
           capturedEdits = ev.edits;
         }
@@ -265,6 +294,7 @@ export async function runProposalConflictResolver(params: {
       signal: ac.signal,
     });
 
+    const cache = { hit: cacheHit, miss: cacheMiss, write: cacheWrite };
     const edits = out.proposedEdits && out.proposedEdits.length > 0 ? out.proposedEdits : capturedEdits;
     const costMicroUsd = computeRunCostMicroUsd({ tokenIn, tokenOut, tokenSource }, resolver.policy, reportedCost);
     const allowedSet = new Set(conflictPaths);
@@ -272,18 +302,18 @@ export async function runProposalConflictResolver(params: {
 
     if (outOfScopeFiles.length > 0) {
       const msg = `Proposal resolver edited out-of-scope files: ${outOfScopeFiles.join(', ')}`;
-      finishSyntheticRun(core, now, taskId, runId, 'failed', null, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd);
+      finishSyntheticRun(core, now, taskId, runId, 'failed', null, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd, cache);
       return { runId, ok: false, resolvedTreeSha: null, writeEnforcement: gate.writeEnforcement, outOfScopeFiles, residualMarkerFiles: [], error: msg };
     }
     if (edits.length === 0) {
       const msg = 'Proposal resolver returned zero file edits';
-      finishSyntheticRun(core, now, taskId, runId, 'failed', null, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd);
+      finishSyntheticRun(core, now, taskId, runId, 'failed', null, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd, cache);
       return { runId, ok: false, resolvedTreeSha: null, writeEnforcement: gate.writeEnforcement, outOfScopeFiles: [], residualMarkerFiles: [...conflictPaths], error: msg };
     }
     const inlineResiduals = edits.filter((e) => CONFLICT_MARKER_RE.test(e.content)).map((e) => e.path);
     if (inlineResiduals.length > 0) {
       const msg = `Residual conflict markers in proposed edits: ${inlineResiduals.join(', ')}`;
-      finishSyntheticRun(core, now, taskId, runId, 'failed', null, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd);
+      finishSyntheticRun(core, now, taskId, runId, 'failed', null, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd, cache);
       return { runId, ok: false, resolvedTreeSha: null, writeEnforcement: gate.writeEnforcement, outOfScopeFiles: [], residualMarkerFiles: inlineResiduals, error: msg };
     }
 
@@ -293,16 +323,16 @@ export async function runProposalConflictResolver(params: {
     const residualMarkerFiles = await core.ledger.hasConflictMarkersInTree(workspaceRoot, resolvedTreeSha, conflictPaths);
     if (residualMarkerFiles.length > 0) {
       const msg = `Unresolved conflict markers remain in: ${residualMarkerFiles.join(', ')}`;
-      finishSyntheticRun(core, now, taskId, runId, 'failed', resolvedTreeSha, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd);
+      finishSyntheticRun(core, now, taskId, runId, 'failed', resolvedTreeSha, out.summary, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd, cache);
       return { runId, ok: false, resolvedTreeSha: null, writeEnforcement: gate.writeEnforcement, outOfScopeFiles: [], residualMarkerFiles, error: msg };
     }
 
-    finishSyntheticRun(core, now, taskId, runId, 'succeeded', resolvedTreeSha, out.summary, null, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd);
+    finishSyntheticRun(core, now, taskId, runId, 'succeeded', resolvedTreeSha, out.summary, null, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd, cache);
     return { runId, ok: true, resolvedTreeSha, writeEnforcement: gate.writeEnforcement, outOfScopeFiles: [], residualMarkerFiles: [], error: null };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = redactLogSecrets(err instanceof Error ? err.message : String(err));
     const costMicroUsd = computeRunCostMicroUsd({ tokenIn, tokenOut, tokenSource }, resolver.policy, reportedCost);
-    finishSyntheticRun(core, now, taskId, runId, ac.signal.aborted ? 'cancelled' : 'failed', null, null, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd);
+    finishSyntheticRun(core, now, taskId, runId, ac.signal.aborted ? 'cancelled' : 'failed', null, null, msg, now() - startMs, tokenIn, tokenOut, tokenSource, costMicroUsd, { hit: cacheHit, miss: cacheMiss, write: cacheWrite });
     return { runId, ok: false, resolvedTreeSha: null, writeEnforcement: gate.writeEnforcement, outOfScopeFiles: [], residualMarkerFiles: [], error: msg };
   } finally {
     if (proposalAborts.get(goal.id) === ac) proposalAborts.delete(goal.id);

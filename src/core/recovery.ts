@@ -1,4 +1,5 @@
 import type { EvidenceSource, TaskRunEventRow, TaskRunRow } from '../domain/types.js';
+import { sanitizeErrorForAgent } from '../runtime/log-rotator.js';
 import type { EventLedger } from '../storage/audit.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ResourceLockManager } from '../storage/locks.js';
@@ -112,7 +113,7 @@ export function buildDeterministicRunSummary(
     );
   }
   if (errors.length) {
-    lines.push(`- Last recorded error: ${errors[errors.length - 1]}`);
+    lines.push(`- Last recorded error: ${sanitizeErrorForAgent(errors[errors.length - 1]!, 320)}`);
   }
   lines.push('- Continue from the restored worktree state without redoing completed edits.');
 
@@ -151,9 +152,10 @@ export function reconcileOnBoot(
     const ts = now();
 
     for (const run of orphans) {
+      // Never backfill `duration_ms` with restart wall time (downtime must not pollute latency metrics).
       storage.db.prepare(`
         UPDATE task_runs
-        SET state = 'interrupted', ended_at = ?, error = ?
+        SET state = 'interrupted', interrupted = 1, ended_at = ?, duration_ms = NULL, error = ?
         WHERE id = ?
       `).run(ts, 'Core restarted while run was in-flight; ready for L1/L2 continuation.', run.id);
 
@@ -260,8 +262,8 @@ export function reconcileOnBoot(
         }
       }
       storage.db.prepare(
-        "UPDATE goal_merge_attempts SET state = 'failed', detail = ? WHERE id = ? AND state = 'running'",
-      ).run(JSON.stringify(nextDetail), att.id);
+        "UPDATE goal_merge_attempts SET state = 'failed', interrupted = 1, ended_at = ?, duration_ms = NULL, detail = ? WHERE id = ? AND state = 'running'",
+      ).run(ts, JSON.stringify(nextDetail), att.id);
     }
 
     const reducingGoals = storage.db

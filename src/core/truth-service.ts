@@ -109,8 +109,15 @@ export class TruthGateService {
   async verifyRunTruth(runId: string): Promise<RunTruthVerdictSummary> {
     const { storage, projects, ledger, events, now, getRun, getTask, getRunDiff } = this.deps;
     const run = getRun(runId);
-    if (!run.result_tree_sha) {
-      throw new CoreError(409, `Run ${runId} has no snapshot tree_sha to verify`);
+    let targetTreeSha = run.result_tree_sha;
+    if (!targetTreeSha) {
+      const ckptRow = storage.db.prepare(
+        "SELECT tree_sha FROM task_run_events WHERE run_id = ? AND kind = 'checkpoint' AND tree_sha IS NOT NULL ORDER BY seq DESC LIMIT 1",
+      ).get(runId) as { tree_sha: string } | undefined;
+      targetTreeSha = ckptRow?.tree_sha ?? null;
+    }
+    if (!targetTreeSha) {
+      throw new CoreError(409, `Run ${runId} has no snapshot or checkpoint tree_sha to verify`);
     }
     const task = getTask(run.task_id);
     const { project, profile } = projects.getTruthProfile(run.project_id);
@@ -120,13 +127,20 @@ export class TruthGateService {
     const taskScopePaths = scopeRow ? (JSON.parse(scopeRow.paths_json) as string[]) : [];
 
     const startTs = now();
-    const diff = await getRunDiff(run.id);
+    const baseDiff = await getRunDiff(run.id);
+    const diff = targetTreeSha === run.result_tree_sha
+      ? baseDiff
+      : {
+          diff: await ledger.diffFromRunBase(project.workspace_root, run.run_base, targetTreeSha),
+          changedFiles: await ledger.listChangedFiles(project.workspace_root, run.run_base, targetTreeSha),
+          ignoredTouched: baseDiff.ignoredTouched,
+        };
     const results = profile.checks.length > 0
       ? await evaluateChecksAgainstSnapshot({
           ledger,
           workspaceRoot: project.workspace_root,
           runBase: run.run_base,
-          resultTreeSha: run.result_tree_sha,
+          resultTreeSha: targetTreeSha,
           diff,
           checks: profile.checks,
           fallbackScopePaths: taskScopePaths,
@@ -167,7 +181,7 @@ export class TruthGateService {
         run.id,
         task.id,
         run.project_id,
-        run.result_tree_sha,
+        targetTreeSha,
         computed.verdict,
         computed.passedChecks,
         computed.totalChecks,
@@ -309,6 +323,16 @@ export class TruthGateService {
       WHERE notify_suppressed = 1 AND (? IS NULL OR project_id = ?)
     `).get(projectId ?? null, projectId ?? null) as { c: number };
 
+    const unknownUsageRow = this.deps.storage.db.prepare(`
+      SELECT COUNT(*) AS c FROM task_runs r
+      WHERE r.state IN ('succeeded', 'failed', 'interrupted', 'cancelled')
+        AND r.started_at IS NOT NULL
+        AND r.token_source IS NULL
+        AND r.cost_micro_usd IS NULL
+        AND (? IS NULL OR r.project_id = ?)
+        AND NOT EXISTS (SELECT 1 FROM eval_batch_items ebi WHERE ebi.run_id = r.id)
+    `).get(projectId ?? null, projectId ?? null) as { c: number };
+
     const toItem = (row: (typeof taskRows)[number]): AttentionDigestItem => ({
       taskId: row.id,
       runId: row.latest_run_id,
@@ -427,6 +451,7 @@ export class TruthGateService {
         failedTasks,
         interruptedTasks,
         suppressedNotifications: Number(suppressedRow.c),
+        unknownUsageCount: Number(unknownUsageRow.c),
       },
       pendingApprovals: todos.slice(0, 15).map((a) => ({
         approvalId: a.id,

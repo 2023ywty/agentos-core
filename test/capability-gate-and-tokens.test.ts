@@ -8,7 +8,7 @@ import { ControlPlane, evaluateCapabilityGate, evaluateTokenComparison } from '.
 import { AcpAdapter } from '../src/runtime/acp-adapter.js';
 import { RuntimeAdapterRegistry, type RuntimeStreamEvent } from '../src/runtime/adapter.js';
 import { openStorage } from '../src/storage/database.js';
-import { APPLICATION_ID, assertStorageSchema, migrateSchema, migrations } from '../src/storage/schema.js';
+import { APPLICATION_ID, assertStorageSchema, migrateSchema, SCHEMA_VERSION } from '../src/storage/schema.js';
 import { runGit } from '../src/workspace/safe-git.js';
 
 /**
@@ -69,25 +69,31 @@ rl.on('line', (line) => {
 });
 `;
 
-describe('Capability Gate Enforcement, Schema v1->v2 Migration & Token Source Accounting', () => {
-  it('migrates legacy v1 SQLite databases cleanly to v2 with fail-closed direct_disk_write_bypass=1 default', () => {
+describe('Capability Gate Enforcement, Schema v200 Defaults & Token Source Accounting', () => {
+  it('initializes clean v200 schema with fail-closed direct_disk_write_bypass=1 default and rejects legacy v1 DBs', () => {
+    const legacy = new DatabaseSync(':memory:');
+    try {
+      legacy.exec(`PRAGMA user_version = 1; PRAGMA application_id = ${APPLICATION_ID};`);
+      assert.throws(() => migrateSchema(legacy), /Legacy AgentOS v1\.x/i);
+    } finally {
+      legacy.close();
+    }
+
     const db = new DatabaseSync(':memory:');
     try {
       db.exec('PRAGMA foreign_keys = ON;');
-      db.exec(migrations[0]!);
-      db.exec(`PRAGMA user_version = 1; PRAGMA application_id = ${APPLICATION_ID};`);
+      migrateSchema(db);
+      assert.equal(assertStorageSchema(db), SCHEMA_VERSION);
       const ts = Date.now();
-      db.prepare("INSERT INTO harnesses VALUES ('legacy-h', 'acp', 1, 1, ?)").run(ts);
+      db.prepare("INSERT INTO harnesses VALUES ('h-default', 'acp', 1, 1, ?)").run(ts);
       db.prepare(
-        "INSERT INTO harness_capabilities (harness_id, version_id, env, fs_delegate, terminal_delegate, session_load, session_resume, measured_at, evidence_ref) VALUES ('legacy-h', '1.0.0', 'win32', 0, 0, 0, 1, ?, 'legacy')",
+        "INSERT INTO harness_capabilities (harness_id, version_id, env, fs_delegate, terminal_delegate, session_load, session_resume, measured_at, evidence_ref) VALUES ('h-default', '1.0.0', 'win32', 0, 0, 0, 1, ?, 'default-check')",
       ).run(ts);
 
-      migrateSchema(db);
-      assert.equal(assertStorageSchema(db), 6);
       const row = db
-        .prepare("SELECT direct_disk_write_bypass FROM harness_capabilities WHERE harness_id = 'legacy-h'")
+        .prepare("SELECT direct_disk_write_bypass FROM harness_capabilities WHERE harness_id = 'h-default'")
         .get() as { direct_disk_write_bypass: number };
-      assert.equal(row.direct_disk_write_bypass, 1, 'Legacy rows must default fail-closed to direct_disk_write_bypass=1');
+      assert.equal(row.direct_disk_write_bypass, 1, 'Capabilities must default fail-closed to direct_disk_write_bypass=1');
     } finally {
       db.close();
     }

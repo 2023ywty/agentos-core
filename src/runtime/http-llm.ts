@@ -2,6 +2,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { CoreError } from '../domain/errors.js';
 import { createTimeoutError } from './adapter.js';
+import { sanitizeErrorForAgent } from './log-rotator.js';
 
 export const DEFAULT_HTTP_LLM_TIMEOUT_MS = 3 * 60_000;
 export const DEFAULT_HTTP_LLM_IDLE_MS = 3 * 60_000;
@@ -68,6 +69,9 @@ export function extractTextFromLlmJson(payload: Record<string, unknown>): string
 export interface HttpLlmUsage {
   tokenIn: number;
   tokenOut: number;
+  promptCacheHitTokens: number | null;
+  promptCacheMissTokens: number | null;
+  cacheWriteTokens: number | null;
 }
 
 export interface HttpLlmRequestOptions {
@@ -95,21 +99,95 @@ export interface HttpLlmResponse {
   streamed: boolean;
 }
 
-function extractUsage(obj: unknown): HttpLlmUsage | null {
+function optNonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+}
+
+/**
+ * Extracts normalized token & prefix-cache usage from OpenAI / DeepSeek / compatible JSON objects.
+ * Unreported cache fields stay strictly `null` (NEVER coerced to `0`, NEVER equating `miss` to `write`).
+ */
+export function extractUsage(obj: unknown): HttpLlmUsage | null {
   if (!obj || typeof obj !== 'object') return null;
   const u = obj as {
     input_tokens?: unknown;
     output_tokens?: unknown;
     prompt_tokens?: unknown;
     completion_tokens?: unknown;
+    prompt_cache_hit_tokens?: unknown;
+    prompt_cache_miss_tokens?: unknown;
+    cache_read_input_tokens?: unknown;
+    cache_creation_input_tokens?: unknown;
+    cache_write_tokens?: unknown;
+    prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown } | null;
+    input_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown } | null;
   };
   const rawIn = u.input_tokens ?? u.prompt_tokens;
   const rawOut = u.output_tokens ?? u.completion_tokens;
   if (rawIn === undefined && rawOut === undefined) return null;
+
+  const promptCacheHitTokens =
+    optNonNegInt(u.prompt_cache_hit_tokens)
+    ?? optNonNegInt(u.prompt_tokens_details?.cached_tokens)
+    ?? optNonNegInt(u.input_tokens_details?.cached_tokens)
+    ?? optNonNegInt(u.cache_read_input_tokens);
+  const promptCacheMissTokens = optNonNegInt(u.prompt_cache_miss_tokens);
+  const cacheWriteTokens =
+    optNonNegInt(u.cache_creation_input_tokens)
+    ?? optNonNegInt(u.cache_write_tokens)
+    ?? optNonNegInt(u.prompt_tokens_details?.cache_write_tokens)
+    ?? optNonNegInt(u.input_tokens_details?.cache_write_tokens);
+
   return {
     tokenIn: Number(rawIn ?? 0) || 0,
     tokenOut: Number(rawOut ?? 0) || 0,
+    promptCacheHitTokens,
+    promptCacheMissTokens,
+    cacheWriteTokens,
   };
+}
+
+/**
+ * Produces a redacted, header-safe error summary from an HTTP LLM failure response.
+ * Drops raw non-JSON response bodies completely so upstream proxies echoing `Authorization` / `Cookie`
+ * headers or HTML dumps can never leak into SQLite or Agent retry prompts.
+ */
+export function sanitizeHttpErrorSummary(label: string, status: number, rawErrorText?: string): string {
+  const raw = rawErrorText ?? '';
+  const bytes = Buffer.byteLength(raw, 'utf8');
+  if (bytes === 0) {
+    return `${label} HTTP ${status}: empty error response`;
+  }
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: string | { code?: unknown; type?: unknown; message?: unknown };
+      message?: unknown;
+      code?: unknown;
+      type?: unknown;
+    };
+    const errObj = parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object'
+      ? parsed.error
+      : null;
+    const parts: string[] = [];
+    const code = errObj?.code ?? parsed?.code;
+    const type = errObj?.type ?? parsed?.type;
+    const msg = typeof parsed?.error === 'string'
+      ? parsed.error
+      : (errObj?.message ?? parsed?.message);
+    if (typeof type === 'string' && type.trim()) parts.push(type.trim());
+    if ((typeof code === 'string' || typeof code === 'number') && String(code).trim()) {
+      parts.push(`code=${String(code).trim()}`);
+    }
+    if (typeof msg === 'string' && msg.trim()) {
+      parts.push(msg.trim());
+    }
+    if (parts.length > 0) {
+      return `${label} HTTP ${status}: ${sanitizeErrorForAgent(parts.join(' | '), 240)}`;
+    }
+    return `${label} HTTP ${status}: upstream returned JSON error body (${bytes} bytes redacted)`;
+  } catch {
+    return `${label} HTTP ${status}: upstream returned non-JSON error body (${bytes} bytes redacted)`;
+  }
 }
 
 function executeSingleHttpLlm(
@@ -270,7 +348,7 @@ function executeSingleHttpLlm(
           try {
             parsedJson = JSON.parse(rawBody) as Record<string, unknown>;
           } catch {
-            fail(new CoreError(502, `${opts.label} returned invalid JSON: ${rawBody.slice(0, 240)}`));
+            fail(new CoreError(502, `${opts.label} returned invalid JSON (${Buffer.byteLength(rawBody, 'utf8')} bytes redacted)`));
             return;
           }
           try {
@@ -407,7 +485,7 @@ export async function callHttpLlm(opts: HttpLlmRequestOptions): Promise<HttpLlmR
   }
 
   if (attempt.status < 200 || attempt.status >= 300 || !attempt.response) {
-    throw new CoreError(502, `${label} HTTP ${attempt.status}: ${(attempt.rawErrorText ?? '').slice(0, 300)}`);
+    throw new CoreError(502, sanitizeHttpErrorSummary(label, attempt.status, attempt.rawErrorText));
   }
   return attempt.response;
 }

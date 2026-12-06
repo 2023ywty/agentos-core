@@ -11,6 +11,7 @@ import type {
 } from '../../domain/types.js';
 import type { ControlPlane } from '../control-plane.js';
 import { computeNodeLayers } from './dag.js';
+import { collectGoalStopHandoff, computeGoalBudgetStatus } from './handoff.js';
 import {
   applyGoalMergedBranch,
   evaluateGoalTotalTruth,
@@ -166,10 +167,13 @@ export class GoalReducer {
     round: number,
     message: string,
   ): void {
-    const { core, now } = this.deps;
+    const { core, maxConcurrentRuns, now } = this.deps;
     const attempts = readGoalMergeAttempts(core, goal.id);
-    const summaryMd = buildSummaryMarkdown({ ...goal, state: 'conflict_escalated', merged_tree_sha: null, verdict: 'red' }, nodes, attempts, null);
     const ts = now();
+    const budget = parseBudget(goal.budget_json, maxConcurrentRuns);
+    const escalatedGoal: GoalRow = { ...goal, state: 'conflict_escalated', merged_tree_sha: null, verdict: 'red', error: message.slice(0, 600), ended_at: ts };
+    const handoff = collectGoalStopHandoff(core, escalatedGoal, nodes, attempts, budget, ts);
+    const summaryMd = buildSummaryMarkdown(escalatedGoal, nodes, attempts, null, handoff);
 
     core.storage.transaction(() => {
       const res = core.storage.db.prepare(`
@@ -206,7 +210,7 @@ export class GoalReducer {
 
     const goal = readGoalOrThrow(core, goalId);
     const allowedStates = options.manual
-      ? ['conflict_escalated', 'review_required', 'partial_failed']
+      ? ['conflict_escalated', 'review_required', 'partial_failed', 'halted_budget']
       : ['running', 'conflict_escalated', 'review_required'];
     if (!allowedStates.includes(goal.state)) {
       throw new CoreError(409, `Cannot reduce goal in state: ${goal.state}`);
@@ -238,7 +242,7 @@ export class GoalReducer {
           UPDATE goals
           SET state = 'review_required', merged_tree_sha = NULL, verdict = ?, error = NULL,
               summary_markdown = ?, ended_at = ?, version = version + 1
-          WHERE id = ? AND state IN ('running','conflict_escalated','review_required','partial_failed')
+          WHERE id = ? AND state IN ('running','conflict_escalated','review_required','partial_failed','halted_budget')
         `).run(verdict, summaryMd, now(), goalId);
         core.events.emit({
           type: 'goal.review_required',
@@ -257,7 +261,7 @@ export class GoalReducer {
     const entered = core.storage.transaction(() => {
       const res = core.storage.db.prepare(`
         UPDATE goals SET state = 'reducing', error = NULL, version = version + 1
-        WHERE id = ? AND state IN ('running','conflict_escalated','review_required','partial_failed')
+        WHERE id = ? AND state IN ('running','conflict_escalated','review_required','partial_failed','halted_budget')
       `).run(goalId);
       if (Number(res.changes) !== 1) return false;
       core.events.emit({ type: 'goal.reducing', projectId: goal.project_id, payload: { goalId, workspaceNodeCount: changedWorkspaceNodes.length } });
@@ -364,13 +368,20 @@ export class GoalReducer {
           this.escalateConflict(goal, nodes, node, unresolved, detRec.round, err instanceof Error ? err.message : String(err));
           return getGoalDetail(goalId);
         }
-        const roundLimit = options.manual
-          ? Math.max(1, options.resolverHarnessId ? 1 : Math.min(1, budget.maxConflictResolveRounds))
-          : budget.maxConflictResolveRounds;
+        const budgetExhausted = Boolean(options.skipAiResolve)
+          || goal.state === 'halted_budget'
+          || computeGoalBudgetStatus(core, goal, budget, now()).exhausted;
+        const roundLimit = budgetExhausted
+          ? 0
+          : options.manual
+            ? Math.max(1, options.resolverHarnessId ? 1 : Math.min(1, budget.maxConflictResolveRounds))
+            : budget.maxConflictResolveRounds;
         if (!resolver || roundLimit <= 0) {
-          const reason = !resolver
-            ? 'No enabled Harness available to resolve merge conflicts'
-            : `Auto AI conflict resolution disabled (maxConflictResolveRounds=${budget.maxConflictResolveRounds})`;
+          const reason = budgetExhausted
+            ? 'Goal budget exhausted — skipped AI conflict resolution (choose ours/theirs or exclude node for zero-LLM merge)'
+            : !resolver
+              ? 'No enabled Harness available to resolve merge conflicts'
+              : `Auto AI conflict resolution disabled (maxConflictResolveRounds=${budget.maxConflictResolveRounds})`;
           this.escalateConflict(goal, nodes, node, unresolved, detRec.round, reason);
           return getGoalDetail(goalId);
         }
@@ -409,7 +420,7 @@ export class GoalReducer {
 
           resolverRunIds.push(outcome.runId);
           if (readGoalOrThrow(core, goalId).state !== 'reducing') {
-            updateMergeAttempt(core, aiRec.id, 'failed', null, { ...aiInitDetail, message: 'Goal stopped during AI conflict resolution' });
+            updateMergeAttempt(core, aiRec.id, 'failed', null, { ...aiInitDetail, message: 'Goal stopped during AI conflict resolution' }, { endedAt: now(), interrupted: true });
             activeAttempt = null;
             return getGoalDetail(goalId);
           }
@@ -423,7 +434,7 @@ export class GoalReducer {
               writeEnforcement,
               message: `Resolved ${conflictPaths.length} conflict file(s) via ${resolver.harnessId} (round ${aiTry}/${roundLimit})`,
             };
-            updateMergeAttempt(core, aiRec.id, 'succeeded', outcome.resolvedTreeSha, okDetail);
+            updateMergeAttempt(core, aiRec.id, 'succeeded', outcome.resolvedTreeSha, okDetail, { endedAt: now() });
             activeAttempt = null;
             const pin = await core.ledger.createSyntheticCommit(project.workspace_root, outcome.resolvedTreeSha, goal.base_sha, `agentos: ai resolve r${aiRec.round}`);
             await core.ledger.pinRef(project.workspace_root, `refs/agentos/goals/${goalId}/r${aiRec.round}`, pin);
@@ -440,7 +451,7 @@ export class GoalReducer {
             outOfScopeFiles: outcome.outOfScopeFiles,
             residualMarkerFiles: outcome.residualMarkerFiles,
             message: prevFailure,
-          });
+          }, { endedAt: now() });
           activeAttempt = null;
         }
 
@@ -521,7 +532,7 @@ export class GoalReducer {
         updateMergeAttempt(core, activeAttempt.id, 'failed', activeAttempt.detail.conflictedTreeSha ?? null, {
           ...activeAttempt.detail,
           message: `Reduce failed: ${msg}`.slice(0, 500),
-        });
+        }, { endedAt: now() });
       }
       const cur = core.storage.db.prepare('SELECT state FROM goals WHERE id = ?').get(goalId) as { state: string } | undefined;
       if (cur?.state === 'reducing') {
@@ -529,14 +540,17 @@ export class GoalReducer {
           this.escalateConflict(goal, nodes, activeAttempt.node, activeAttempt.conflicts, activeAttempt.round, `Reduce failed: ${msg}`);
         } else {
           const attempts = readGoalMergeAttempts(core, goalId);
-          const summaryMd = buildSummaryMarkdown({ ...goal, state: 'conflict_escalated', merged_tree_sha: null, verdict: 'red' }, nodes, attempts, null);
+          const errTs = now();
+          const errGoal: GoalRow = { ...goal, state: 'conflict_escalated', merged_tree_sha: null, verdict: 'red', error: `Reduce failed: ${msg}`.slice(0, 600), ended_at: errTs };
+          const handoff = collectGoalStopHandoff(core, errGoal, nodes, attempts, budget, errTs);
+          const summaryMd = buildSummaryMarkdown(errGoal, nodes, attempts, null, handoff);
           core.storage.transaction(() => {
             const res = core.storage.db.prepare(`
               UPDATE goals
               SET state = 'conflict_escalated', merged_tree_sha = NULL, verdict = 'red',
                   error = ?, summary_markdown = ?, ended_at = ?, version = version + 1
               WHERE id = ? AND state = 'reducing'
-            `).run(`Reduce failed: ${msg}`.slice(0, 600), summaryMd, now(), goalId);
+            `).run(`Reduce failed: ${msg}`.slice(0, 600), summaryMd, errTs, goalId);
             if (Number(res.changes) === 0) return;
             core.events.emit({
               type: 'goal.conflict_escalated',

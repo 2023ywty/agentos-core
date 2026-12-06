@@ -7,12 +7,14 @@ import type {
   TaskRunRow,
   TruthVerdictLevel,
 } from '../../domain/types.js';
+import { sanitizeErrorForAgent } from '../../runtime/log-rotator.js';
 import type { ControlPlane, ForkVariantInput } from '../control-plane.js';
 import { evaluateChecksAgainstSnapshot } from '../truth-grader.js';
 import { GoalBlueprintManager } from './blueprint.js';
 import { collectDownstreamIds, computeReadyNodeIds, isNodeTerminal } from './dag.js';
 import { classifyNodeFailure, decideNodeFailureAction } from './failure-policy.js';
-import { computeGoalTotalCostMicroUsd, queryGoalDetail, queryGoalList } from './queries.js';
+import { collectGoalStopHandoff, computeGoalBudgetStatus } from './handoff.js';
+import { queryGoalDetail, queryGoalList } from './queries.js';
 import { GoalRecoveryCoordinator } from './recovery.js';
 import { GoalReducer } from './reducer.js';
 import {
@@ -86,6 +88,7 @@ export class GoalTeamService {
     });
     this.recovery = new GoalRecoveryCoordinator({
       core,
+      maxConcurrentRuns,
       now,
       getGoalDetail: (id) => this.getGoalDetail(id),
       advanceGoal: (id) => this.advanceGoal(id),
@@ -132,9 +135,38 @@ export class GoalTeamService {
   onRunSettled(runId: string): void {
     this.reducer.notifyRunSettled(runId);
     const row = this.core.storage.db.prepare(`
-      SELECT n.goal_id FROM task_runs r JOIN goal_nodes n ON n.task_id = r.task_id WHERE r.id = ? LIMIT 1
-    `).get(runId) as { goal_id: string } | undefined;
+      SELECT n.id AS node_id, n.goal_id, g.state AS goal_state
+      FROM task_runs r
+      JOIN goal_nodes n ON n.task_id = r.task_id
+      JOIN goals g ON g.id = n.goal_id
+      WHERE r.id = ?
+      LIMIT 1
+    `).get(runId) as { node_id: string; goal_id: string; goal_state: string } | undefined;
     if (!row) return;
+    if (row.goal_state === 'halted_budget') {
+      // Preserve abort/timeout checkpoint tree_sha & partial summary captured asynchronously after budget halt.
+      const settled = this.core.storage.db
+        .prepare('SELECT result_tree_sha, summary FROM task_runs WHERE id = ?')
+        .get(runId) as { result_tree_sha: string | null; summary: string | null } | undefined;
+      if (settled && (settled.result_tree_sha || settled.summary)) {
+        const goal = this.getGoal(row.goal_id);
+        this.core.storage.transaction(() => {
+          this.core.storage.db.prepare(`
+            UPDATE goal_nodes
+            SET result_tree_sha = COALESCE(result_tree_sha, ?),
+                artifact_text = COALESCE(NULLIF(artifact_text, ''), ?)
+            WHERE id = ?
+          `).run(settled.result_tree_sha, settled.summary, row.node_id);
+          const refreshedNodes = readGoalNodes(this.core, row.goal_id);
+          const attempts = readGoalMergeAttempts(this.core, row.goal_id);
+          const budget = parseBudget(goal.budget_json, this.maxConcurrentRuns);
+          const handoff = collectGoalStopHandoff(this.core, goal, refreshedNodes, attempts, budget, this.now());
+          const summaryMd = buildSummaryMarkdown(goal, refreshedNodes, attempts, undefined, handoff);
+          this.core.storage.db.prepare('UPDATE goals SET summary_markdown = ? WHERE id = ?').run(summaryMd, row.goal_id);
+        });
+      }
+      return;
+    }
     void this.advanceGoal(row.goal_id).catch(() => {});
   }
 
@@ -170,20 +202,6 @@ export class GoalTeamService {
     if (goal.state !== 'running') return;
     const budget = parseBudget(goal.budget_json, this.maxConcurrentRuns);
     const nowTs = this.now();
-
-    const elapsedMs = goal.started_at ? Math.max(0, nowTs - goal.started_at) : 0;
-    const totalCost = computeGoalTotalCostMicroUsd(this.core, goalId);
-    const overWall = budget.maxWallMs > 0 && elapsedMs > budget.maxWallMs;
-    const overCost = budget.maxCostMicroUsd !== null && budget.maxCostMicroUsd !== undefined && totalCost > budget.maxCostMicroUsd;
-    if (overWall || overCost) {
-      this.haltGoalForBudget(
-        goalId,
-        overWall
-          ? `Goal wall-clock budget exceeded (${elapsedMs}ms > ${budget.maxWallMs}ms)`
-          : `Goal cost budget exceeded (${totalCost} > ${budget.maxCostMicroUsd} micro-USD)`,
-      );
-      return;
-    }
 
     const project = this.core.projects.get(goal.project_id);
     const nodes = readGoalNodes(this.core, goalId);
@@ -323,13 +341,14 @@ export class GoalTeamService {
             },
           });
         });
+        const safeDetail = sanitizeErrorForAgent(detail, 360);
         retryQueue.push({
           nodeId: node.id, harnessId: nextHarness, isRework: decision.kind === 'rework', preferResumeRunId,
           reworkNote: decision.kind === 'rework'
-            ? `Previous attempt failed deterministic truth checks (${detail}). Fix the issues directly.`
+            ? `Previous attempt failed deterministic truth checks (${safeDetail}). Fix the issues directly.`
             : preferResumeRunId
-              ? `Previous attempt timed out (${detail}). Resume from captured progress and finish the remaining work without repeating completed steps.`
-              : `Previous attempt failed with transient error (${detail}). Complete the sub-goal cleanly.`,
+              ? `Previous attempt timed out (${safeDetail}). Resume from captured progress and finish the remaining work without repeating completed steps.`
+              : `Previous attempt failed with transient error (${safeDetail}). Complete the sub-goal cleanly.`,
         });
         continue;
       }
@@ -369,6 +388,26 @@ export class GoalTeamService {
           return;
         }
       }
+    }
+
+    // Table 10-1 protection: if all nodes are already deliverable (`succeeded`/`degraded`/`skipped`),
+    // finalize immediately with zero extra LLM calls BEFORE checking budget exhaustion!
+    // Conversely, if any node failed/blocked while budget is exhausted (e.g. `maxTransientRetries: 0`),
+    // report `halted_budget` instead of masking it as `partial_failed`.
+    const postSyncGoal = this.getGoal(goalId);
+    if (postSyncGoal.state !== 'running') return;
+    const postSyncNodes = readGoalNodes(this.core, goalId);
+    const budgetStatus = computeGoalBudgetStatus(this.core, postSyncGoal, budget, nowTs);
+    const allDeliverable = postSyncNodes.every(
+      (n) => n.state === 'succeeded' || n.state === 'degraded' || n.state === 'skipped',
+    );
+    if (allDeliverable) {
+      await this.finalizeGoalPass(goalId, postSyncNodes, { budgetExhausted: budgetStatus.exhausted });
+      return;
+    }
+    if (budgetStatus.exhausted) {
+      this.haltGoalForBudget(goalId, budgetStatus.reason ?? 'Goal budget exhausted');
+      return;
     }
 
     for (const item of retryQueue) {
@@ -428,7 +467,11 @@ export class GoalTeamService {
     const needsFiles = !isProposalArtifact && (harness.adapterKind === 'proposal' || acceptanceKind === 'byte-review');
     const paths = scopeHints.length > 0 ? scopeHints : (needsFiles ? ['README.md'] : []);
 
-    const nextAttempt = node.attempt_count + 1;
+    const existingRunCount = node.task_id
+      ? Number((this.core.storage.db.prepare('SELECT COUNT(*) AS c FROM task_runs WHERE task_id = ?').get(node.task_id) as { c: number }).c)
+      : 0;
+    // Non-refundable attempt accounting: failed/interrupted/crashed attempts always consume quota.
+    const nextAttempt = Math.max(node.attempt_count, existingRunCount) + 1;
     const nextRework = node.rework_count + (options.isRework ? 1 : 0);
 
     const submitted = node.task_id
@@ -466,14 +509,25 @@ export class GoalTeamService {
     });
   }
 
-  private async finalizeGoalPass(goalId: string, nodes: readonly GoalNodeRow[]): Promise<void> {
+  private async finalizeGoalPass(
+    goalId: string,
+    nodes: readonly GoalNodeRow[],
+    options: { budgetExhausted?: boolean } = {},
+  ): Promise<void> {
     const goal = this.getGoal(goalId);
     if (goal.state !== 'running') return;
     const hasCriticalFailure = nodes.some(
       (n) => (n.state === 'failed' || n.state === 'blocked_safety' || n.state === 'blocked') && n.criticality === 'critical',
     );
-    if (hasCriticalFailure || goal.dispatch_paused === 1) {
-      const summaryMd = buildSummaryMarkdown({ ...goal, state: 'partial_failed' }, nodes, readGoalMergeAttempts(this.core, goalId));
+    const allCompletedOrSkipped = nodes.every(
+      (n) => n.state === 'succeeded' || n.state === 'degraded' || n.state === 'skipped',
+    );
+    if (hasCriticalFailure || (goal.dispatch_paused === 1 && !allCompletedOrSkipped)) {
+      const attempts = readGoalMergeAttempts(this.core, goalId);
+      const budget = parseBudget(goal.budget_json, this.maxConcurrentRuns);
+      const parkedGoal: GoalRow = { ...goal, state: 'partial_failed', verdict: 'red' };
+      const handoff = collectGoalStopHandoff(this.core, parkedGoal, nodes, attempts, budget, this.now());
+      const summaryMd = buildSummaryMarkdown(parkedGoal, nodes, attempts, undefined, handoff);
       const failedKeys = nodes
         .filter((n) => n.state === 'failed' || n.state === 'blocked_safety' || n.state === 'blocked')
         .map((n) => `${n.node_key}(${n.failure_category ?? n.state})`);
@@ -493,7 +547,9 @@ export class GoalTeamService {
     }
 
     if (nodes.some((n) => n.state === 'succeeded' && n.output_mode === 'workspace' && Boolean(n.result_tree_sha))) {
-      await this.reducer.runReducePass(goalId);
+      await this.reducer.runReducePass(goalId, {
+        ...(options.budgetExhausted ? { skipAiResolve: true } : {}),
+      });
       return;
     }
 
@@ -529,16 +585,35 @@ export class GoalTeamService {
       for (const n of nodes) {
         if (ACTIVE_NODE_STATES.has(n.state) && n.latest_run_id) {
           if (this.core.cancelRunInTx(n.latest_run_id, ts, 'goal:budget_halt') === 'aborting') toAbort.push(n.latest_run_id);
-          this.core.storage.db.prepare(
-            "UPDATE goal_nodes SET state = 'failed', failure_category = 'budget_or_cancelled', failure_detail = ?, ended_at = ? WHERE id = ?",
-          ).run(reason, ts, n.id);
+          const runSnap = this.core.storage.db
+            .prepare('SELECT result_tree_sha, summary FROM task_runs WHERE id = ?')
+            .get(n.latest_run_id) as { result_tree_sha: string | null; summary: string | null } | undefined;
+          const ckptSnap = this.core.storage.db
+            .prepare("SELECT tree_sha FROM task_run_events WHERE run_id = ? AND kind = 'checkpoint' AND tree_sha IS NOT NULL ORDER BY seq DESC LIMIT 1")
+            .get(n.latest_run_id) as { tree_sha: string } | undefined;
+          const preservedTree = n.result_tree_sha ?? runSnap?.result_tree_sha ?? ckptSnap?.tree_sha ?? null;
+          this.core.storage.db.prepare(`
+            UPDATE goal_nodes
+            SET state = 'failed',
+                failure_category = 'budget_or_cancelled',
+                failure_detail = ?,
+                result_tree_sha = COALESCE(result_tree_sha, ?),
+                artifact_text = COALESCE(NULLIF(artifact_text, ''), ?),
+                ended_at = ?
+            WHERE id = ?
+          `).run(reason, preservedTree, runSnap?.summary ?? null, ts, n.id);
         } else if (n.state === 'pending' || n.state === 'ready') {
           this.core.storage.db.prepare(
             "UPDATE goal_nodes SET state = 'blocked', failure_category = 'budget_or_cancelled', failure_detail = ?, ended_at = ? WHERE id = ?",
           ).run(reason, ts, n.id);
         }
       }
-      const summaryMd = buildSummaryMarkdown(goal, readGoalNodes(this.core, goalId), readGoalMergeAttempts(this.core, goalId));
+      const haltedNodes = readGoalNodes(this.core, goalId);
+      const attempts = readGoalMergeAttempts(this.core, goalId);
+      const budget = parseBudget(goal.budget_json, this.maxConcurrentRuns);
+      const haltedGoal: GoalRow = { ...goal, state: 'halted_budget', error: reason, verdict: 'red', dispatch_paused: 1, ended_at: ts };
+      const handoff = collectGoalStopHandoff(this.core, haltedGoal, haltedNodes, attempts, budget, ts);
+      const summaryMd = buildSummaryMarkdown(haltedGoal, haltedNodes, attempts, undefined, handoff);
       this.core.storage.db.prepare(
         "UPDATE goals SET state = 'halted_budget', error = ?, summary_markdown = ?, verdict = 'red', dispatch_paused = 1, ended_at = ?, version = version + 1 WHERE id = ?",
       ).run(reason, summaryMd, ts, goalId);
@@ -616,7 +691,9 @@ export class GoalTeamService {
         if (att.resolver_run_id && this.core.cancelRunInTx(att.resolver_run_id, ts, 'goal:stop') === 'aborting') {
           toAbort.push(att.resolver_run_id);
         }
-        this.core.storage.db.prepare("UPDATE goal_merge_attempts SET state = 'failed' WHERE id = ? AND state = 'running'").run(att.id);
+        this.core.storage.db.prepare(
+          "UPDATE goal_merge_attempts SET state = 'failed', interrupted = 1, ended_at = ?, duration_ms = NULL WHERE id = ? AND state = 'running'",
+        ).run(ts, att.id);
       }
       this.core.storage.db.prepare(
         "UPDATE goals SET state = 'cancelled', dispatch_paused = 1, ended_at = ?, version = version + 1 WHERE id = ?",
@@ -668,7 +745,7 @@ export class GoalTeamService {
   }
 
   getFullSummaryMarkdown(goalId: string): { filename: string; markdown: string } {
-    return buildFullSummaryExport(this.core, goalId);
+    return buildFullSummaryExport(this.core, goalId, this.maxConcurrentRuns, this.now);
   }
 
   async waitForGoalSettled(goalId: string, timeoutMs = 30_000): Promise<GoalDetailView> {

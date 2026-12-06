@@ -21,8 +21,16 @@ export class CoreError extends Error {
     readonly status: number,
     message: string,
     readonly denial?: DenialReason,
+    readonly code?: string,
   ) {
     super(message);
     this.name = 'CoreError';
+  }
+}
+
+export class BlobIntegrityError extends CoreError {
+  constructor(message: string) {
+    super(500, message.startsWith('blob_integrity_error') ? message : `blob_integrity_error: ${message}`, undefined, 'blob_integrity_error');
+    this.name = 'BlobIntegrityError';
   }
 }

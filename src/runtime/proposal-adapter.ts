@@ -134,6 +134,9 @@ export class ProposalAdapter implements RuntimeAdapter {
           tokenIn: llmRes.usage.tokenIn,
           tokenOut: llmRes.usage.tokenOut,
           source: 'provider-usage',
+          promptCacheHitTokens: llmRes.usage.promptCacheHitTokens,
+          promptCacheMissTokens: llmRes.usage.promptCacheMissTokens,
+          cacheWriteTokens: llmRes.usage.cacheWriteTokens,
         });
       }
 
@@ -189,6 +192,9 @@ export class ProposalAdapter implements RuntimeAdapter {
         tokenIn: llmRes.usage.tokenIn,
         tokenOut: llmRes.usage.tokenOut,
         source: 'provider-usage',
+        promptCacheHitTokens: llmRes.usage.promptCacheHitTokens,
+        promptCacheMissTokens: llmRes.usage.promptCacheMissTokens,
+        cacheWriteTokens: llmRes.usage.cacheWriteTokens,
       });
     }
 

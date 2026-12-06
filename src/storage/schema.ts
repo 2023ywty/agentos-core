@@ -2,17 +2,24 @@ import { DatabaseSync } from 'node:sqlite';
 
 export const APPLICATION_ID = 0x414F5333; // AOS3
 
-export const migrations: readonly string[] = [
-  `
+/**
+ * Clean single-version v2.0 SQLite STRICT schema (Decision D3).
+ * Legacy v1.x databases (`user_version` 1..6) fail closed with explicit rebuild instructions.
+ */
+export const SCHEMA_VERSION = 200;
+export const LEGACY_MAX_SCHEMA_VERSION = 6;
+
+export const SCHEMA_SQL = `
   CREATE TABLE projects (
-    id             TEXT PRIMARY KEY NOT NULL,
-    slug           TEXT NOT NULL UNIQUE,
-    name           TEXT NOT NULL,
-    workspace_root TEXT NOT NULL UNIQUE,
-    status         TEXT NOT NULL CHECK (status IN ('active', 'archived')),
-    version        INTEGER NOT NULL CHECK (version > 0),
-    created_at     INTEGER NOT NULL,
-    updated_at     INTEGER NOT NULL
+    id                 TEXT PRIMARY KEY NOT NULL,
+    slug               TEXT NOT NULL UNIQUE,
+    name               TEXT NOT NULL,
+    workspace_root     TEXT NOT NULL UNIQUE,
+    status             TEXT NOT NULL CHECK (status IN ('active', 'archived')),
+    version            INTEGER NOT NULL CHECK (version > 0),
+    truth_profile_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(truth_profile_json)),
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
   ) STRICT;
 
   CREATE TABLE harnesses (
@@ -36,15 +43,16 @@ export const migrations: readonly string[] = [
   ) STRICT;
 
   CREATE TABLE harness_capabilities (
-    harness_id        TEXT NOT NULL REFERENCES harnesses(id),
-    version_id        TEXT NOT NULL,
-    env               TEXT NOT NULL CHECK (env IN ('linux', 'win32', 'darwin')),
-    fs_delegate       INTEGER NOT NULL CHECK (fs_delegate IN (0, 1)),
-    terminal_delegate INTEGER NOT NULL CHECK (terminal_delegate IN (0, 1)),
-    session_load      INTEGER NOT NULL CHECK (session_load IN (0, 1)),
-    session_resume    INTEGER NOT NULL CHECK (session_resume IN (0, 1)),
-    measured_at       INTEGER NOT NULL,
-    evidence_ref      TEXT NOT NULL,
+    harness_id               TEXT NOT NULL REFERENCES harnesses(id),
+    version_id               TEXT NOT NULL,
+    env                      TEXT NOT NULL CHECK (env IN ('linux', 'win32', 'darwin')),
+    fs_delegate              INTEGER NOT NULL CHECK (fs_delegate IN (0, 1)),
+    direct_disk_write_bypass INTEGER NOT NULL DEFAULT 1 CHECK (direct_disk_write_bypass IN (0, 1)),
+    terminal_delegate        INTEGER NOT NULL CHECK (terminal_delegate IN (0, 1)),
+    session_load             INTEGER NOT NULL CHECK (session_load IN (0, 1)),
+    session_resume           INTEGER NOT NULL CHECK (session_resume IN (0, 1)),
+    measured_at              INTEGER NOT NULL,
+    evidence_ref             TEXT NOT NULL,
     PRIMARY KEY (harness_id, version_id, env)
   ) STRICT;
 
@@ -60,13 +68,13 @@ export const migrations: readonly string[] = [
   CREATE INDEX agents_by_project ON agents(project_id, created_at);
 
   CREATE TABLE agent_revisions (
-    agent_id            TEXT NOT NULL REFERENCES agents(id),
-    version             INTEGER NOT NULL CHECK (version >= 1),
-    name                TEXT NOT NULL,
-    default_harness_id  TEXT NOT NULL REFERENCES harnesses(id),
-    instructions        TEXT NOT NULL,
-    require_approval    INTEGER NOT NULL CHECK (require_approval IN (0, 1)),
-    created_at          INTEGER NOT NULL,
+    agent_id           TEXT NOT NULL REFERENCES agents(id),
+    version            INTEGER NOT NULL CHECK (version >= 1),
+    name               TEXT NOT NULL,
+    default_harness_id TEXT NOT NULL REFERENCES harnesses(id),
+    instructions       TEXT NOT NULL,
+    require_approval   INTEGER NOT NULL CHECK (require_approval IN (0, 1)),
+    created_at         INTEGER NOT NULL,
     PRIMARY KEY (agent_id, version)
   ) STRICT;
 
@@ -136,33 +144,39 @@ export const migrations: readonly string[] = [
   CREATE INDEX experiment_groups_by_task ON experiment_groups(task_id, created_at);
 
   CREATE TABLE task_runs (
-    id                  TEXT PRIMARY KEY NOT NULL,
-    project_id          TEXT NOT NULL,
-    task_id             TEXT NOT NULL,
-    session_id          TEXT NOT NULL,
-    attempt_no          INTEGER NOT NULL CHECK (attempt_no > 0),
-    run_base            TEXT NOT NULL,
-    parent_run_id       TEXT REFERENCES task_runs(id),
-    fork_from_tree      TEXT,
-    experiment_group_id TEXT REFERENCES experiment_groups(id),
-    harness_id          TEXT NOT NULL,
-    harness_version     INTEGER NOT NULL,
-    harness_bin_version TEXT NOT NULL,
-    state               TEXT NOT NULL CHECK (state IN (
-                          'queued','starting','running','waiting_approval',
-                          'succeeded','failed','cancelled','interrupted')),
-    instruction         TEXT NOT NULL,
-    stop_requested      INTEGER NOT NULL DEFAULT 0 CHECK (stop_requested IN (0, 1)),
-    result_tree_sha     TEXT,
-    summary             TEXT,
-    error               TEXT,
-    created_at          INTEGER NOT NULL,
-    started_at          INTEGER,
-    ended_at            INTEGER,
-    duration_ms         INTEGER,
-    token_in            INTEGER,
-    token_out           INTEGER,
-    cost_micro_usd      INTEGER,
+    id                       TEXT PRIMARY KEY NOT NULL,
+    project_id               TEXT NOT NULL,
+    task_id                  TEXT NOT NULL,
+    session_id               TEXT NOT NULL,
+    attempt_no               INTEGER NOT NULL CHECK (attempt_no > 0),
+    run_base                 TEXT NOT NULL,
+    parent_run_id            TEXT REFERENCES task_runs(id),
+    fork_from_tree           TEXT,
+    experiment_group_id      TEXT REFERENCES experiment_groups(id),
+    harness_id               TEXT NOT NULL,
+    harness_version          INTEGER NOT NULL,
+    harness_bin_version      TEXT NOT NULL,
+    state                    TEXT NOT NULL CHECK (state IN (
+                               'queued','starting','running','waiting_approval',
+                               'succeeded','failed','cancelled','interrupted')),
+    instruction              TEXT NOT NULL,
+    stop_requested           INTEGER NOT NULL DEFAULT 0 CHECK (stop_requested IN (0, 1)),
+    interrupted              INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1)),
+    result_tree_sha          TEXT,
+    summary                  TEXT,
+    error                    TEXT,
+    created_at               INTEGER NOT NULL,
+    started_at               INTEGER,
+    ended_at                 INTEGER,
+    duration_ms              INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+    token_in                 INTEGER,
+    token_out                INTEGER,
+    token_source             TEXT CHECK (token_source IS NULL OR token_source IN ('provider-usage', 'context-delta', 'mixed')),
+    prompt_cache_hit_tokens  INTEGER CHECK (prompt_cache_hit_tokens IS NULL OR prompt_cache_hit_tokens >= 0),
+    prompt_cache_miss_tokens INTEGER CHECK (prompt_cache_miss_tokens IS NULL OR prompt_cache_miss_tokens >= 0),
+    cache_write_tokens       INTEGER CHECK (cache_write_tokens IS NULL OR cache_write_tokens >= 0),
+    cost_micro_usd           INTEGER,
+    write_enforcement        TEXT CHECK (write_enforcement IS NULL OR write_enforcement IN ('client-fenced', 'worktree-only-unverified', 'readonly-proposal')),
     UNIQUE (task_id, attempt_no),
     UNIQUE (id, task_id, project_id),
     UNIQUE (id, experiment_group_id),
@@ -185,12 +199,14 @@ export const migrations: readonly string[] = [
                            'checkpoint','verification','terminal','error')),
     evidence_source      TEXT NOT NULL CHECK (evidence_source IN ('client-executed', 'agent-claimed')),
     tree_sha             TEXT,
+    blob_sha             TEXT CHECK (blob_sha IS NULL OR length(blob_sha) = 64),
     payload_json         TEXT CHECK (payload_json IS NULL OR json_valid(payload_json)),
     ignored_touched_json TEXT CHECK (ignored_touched_json IS NULL OR json_valid(ignored_touched_json)),
     created_at           INTEGER NOT NULL,
     UNIQUE (run_id, seq)
   ) STRICT;
   CREATE INDEX task_run_events_by_run ON task_run_events(run_id, seq);
+  CREATE INDEX task_run_events_by_blob ON task_run_events(blob_sha) WHERE blob_sha IS NOT NULL;
 
   CREATE TABLE resource_epochs (
     resource_key TEXT PRIMARY KEY NOT NULL,
@@ -309,21 +325,7 @@ export const migrations: readonly string[] = [
     value      TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   ) STRICT;
-  `,
-  `
-  ALTER TABLE harness_capabilities
-    ADD COLUMN direct_disk_write_bypass INTEGER NOT NULL DEFAULT 1
-    CHECK (direct_disk_write_bypass IN (0, 1));
 
-  ALTER TABLE task_runs
-    ADD COLUMN token_source TEXT
-    CHECK (token_source IS NULL OR token_source IN ('provider-usage', 'context-delta', 'mixed'));
-
-  ALTER TABLE task_runs
-    ADD COLUMN write_enforcement TEXT
-    CHECK (write_enforcement IS NULL OR write_enforcement IN ('client-fenced', 'worktree-only-unverified', 'readonly-proposal'));
-  `,
-  `
   CREATE TABLE eval_suites (
     id          TEXT PRIMARY KEY NOT NULL,
     project_id  TEXT NOT NULL REFERENCES projects(id),
@@ -379,17 +381,10 @@ export const migrations: readonly string[] = [
     total_checks        INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
     grade_json          TEXT CHECK (grade_json IS NULL OR json_valid(grade_json)),
     graded_at           INTEGER,
+    grading_claimed_at  INTEGER,
     UNIQUE (batch_id, case_id, variant_index)
   ) STRICT;
   CREATE INDEX eval_batch_items_by_batch ON eval_batch_items(batch_id, case_id, variant_index);
-  `,
-  `
-  ALTER TABLE eval_batch_items
-    ADD COLUMN grading_claimed_at INTEGER;
-  `,
-  `
-  ALTER TABLE projects
-    ADD COLUMN truth_profile_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(truth_profile_json));
 
   CREATE TABLE run_truth_verdicts (
     run_id            TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(id),
@@ -406,8 +401,7 @@ export const migrations: readonly string[] = [
     evaluated_at      INTEGER NOT NULL
   ) STRICT;
   CREATE INDEX run_truth_verdicts_by_project ON run_truth_verdicts(project_id, verdict, evaluated_at);
-  `,
-  `
+
   CREATE TABLE goals (
     id                  TEXT PRIMARY KEY NOT NULL,
     project_id          TEXT NOT NULL REFERENCES projects(id),
@@ -492,14 +486,14 @@ export const migrations: readonly string[] = [
     resolver_run_id     TEXT REFERENCES task_runs(id),
     result_tree_sha     TEXT,
     state               TEXT NOT NULL CHECK (state IN ('running','succeeded','conflict','failed')),
+    interrupted         INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1)),
     detail              TEXT,
     created_at          INTEGER NOT NULL,
+    ended_at            INTEGER,
+    duration_ms         INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
     UNIQUE (goal_id, round)
   ) STRICT;
-  `,
-];
-
-export const SCHEMA_VERSION = migrations.length;
+`;
 
 export function readSchemaVersion(db: DatabaseSync): number {
   const row = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
@@ -513,27 +507,42 @@ export function assertStorageIdentity(db: DatabaseSync): void {
   }
 }
 
+function legacyDatabaseError(version: number): Error {
+  return new Error(
+    `Legacy AgentOS v1.x SQLite database detected (schema user_version=${version}). `
+    + `AgentOS v2.0 uses a clean single-version schema (v${SCHEMA_VERSION}) without v1->v2 migration. `
+    + 'Save your project truth profile & harness pricing memo, stop the daemon, remove agentos.sqlite '
+    + '(plus agentos.sqlite-wal/-shm and old v1 backups; keep .env), and restart to initialize a fresh v2.0 database.',
+  );
+}
+
 const schemaObjectsSql =
   "SELECT name, type, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name";
-const schemaCache = new Map<number, string[]>();
+let expectedSchemaCache: string[] | null = null;
 
-export function assertStorageSchema(db: DatabaseSync): number {
-  assertStorageIdentity(db);
-  const version = readSchemaVersion(db);
-  if (!Number.isInteger(version) || version < 1 || version > SCHEMA_VERSION) {
-    throw new Error(`Unsupported SQLite schema version: ${version}`);
-  }
-  let expected = schemaCache.get(version);
-  if (!expected) {
+function getExpectedSchemaObjects(): string[] {
+  if (!expectedSchemaCache) {
     const ref = new DatabaseSync(':memory:');
     try {
-      for (const sql of migrations.slice(0, version)) ref.exec(sql);
-      expected = ref.prepare(schemaObjectsSql).all().map((row) => JSON.stringify(row));
-      schemaCache.set(version, expected);
+      ref.exec(SCHEMA_SQL);
+      expectedSchemaCache = ref.prepare(schemaObjectsSql).all().map((row) => JSON.stringify(row));
     } finally {
       ref.close();
     }
   }
+  return expectedSchemaCache;
+}
+
+export function assertStorageSchema(db: DatabaseSync): number {
+  assertStorageIdentity(db);
+  const version = readSchemaVersion(db);
+  if (Number.isInteger(version) && version >= 1 && version <= LEGACY_MAX_SCHEMA_VERSION) {
+    throw legacyDatabaseError(version);
+  }
+  if (version !== SCHEMA_VERSION) {
+    throw new Error(`Unsupported SQLite schema version: ${version} (expected ${SCHEMA_VERSION})`);
+  }
+  const expected = getExpectedSchemaObjects();
   const actual = new Set(db.prepare(schemaObjectsSql).all().map((row) => JSON.stringify(row)));
   if (expected.some((def) => !actual.has(def))) {
     throw new Error(`SQLite schema version ${version} is missing or has modified required objects`);
@@ -543,8 +552,8 @@ export function assertStorageSchema(db: DatabaseSync): number {
 
 export function migrateSchema(db: DatabaseSync): void {
   const current = readSchemaVersion(db);
-  if (!Number.isInteger(current) || current < 0 || current > SCHEMA_VERSION) {
-    throw new Error(`Unsupported SQLite schema version: ${current}`);
+  if (!Number.isInteger(current) || current < 0) {
+    throw new Error(`Unsupported SQLite schema version: ${current} (expected ${SCHEMA_VERSION})`);
   }
   if (current === 0) {
     const existing = db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
@@ -552,23 +561,18 @@ export function migrateSchema(db: DatabaseSync): void {
     if (existing || Number(idRow?.application_id ?? 0) !== 0) {
       throw new Error('Refusing to initialize a non-empty foreign SQLite database');
     }
-  } else {
-    assertStorageSchema(db);
-  }
-  if (current === SCHEMA_VERSION) return;
-
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (let v = current; v < SCHEMA_VERSION; v += 1) {
-      const sql = migrations[v];
-      if (!sql) throw new Error(`Missing migration at index ${v}`);
-      db.exec(sql);
-      db.exec(`PRAGMA user_version = ${v + 1}`);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(SCHEMA_SQL);
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      db.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
     }
-    db.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
+    return;
   }
+
+  assertStorageSchema(db);
 }

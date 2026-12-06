@@ -5,6 +5,7 @@ import { CoreError } from '../domain/errors.js';
 import { sessionResourceKey, worktreeResourceKey } from '../domain/resource-key.js';
 import type { SessionRow } from '../domain/types.js';
 import type { EventLedger } from '../storage/audit.js';
+import type { BlobStats, BlobStore } from '../storage/blob-store.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ResourceLockManager } from '../storage/locks.js';
 import type { ProjectRegistry } from '../storage/registries.js';
@@ -77,6 +78,8 @@ export interface WorktreeGcResult {
   removedPaths: string[];
   errors: Array<{ path: string; message: string }>;
   prunedProjects: number;
+  blobsRemovedCount: number;
+  blobsReclaimedBytes: number;
 }
 
 export interface StorageOverviewReport {
@@ -85,6 +88,8 @@ export interface StorageOverviewReport {
   worktreesRoot: string;
   databaseBytes: number;
   logsBytes: number;
+  blobsBytes: number;
+  blobs: BlobStats;
   totalManagedBytes: number;
   warning: boolean;
   config: WorktreeGcConfig;
@@ -118,6 +123,7 @@ export interface WorktreeGcOptions {
 
 export interface WorktreeGcDeps {
   storage: StorageDatabase;
+  blobs?: BlobStore;
   projects: ProjectRegistry;
   locks: ResourceLockManager;
   events: EventLedger;
@@ -299,6 +305,13 @@ export class WorktreeGcService {
     const logsDir = join(dir, 'logs');
     if (!existsSync(logsDir)) return 0;
     return measurePathBytes(logsDir);
+  }
+
+  private referencedBlobShas(): Set<string> {
+    const rows = this.deps.storage.db
+      .prepare('SELECT DISTINCT blob_sha FROM task_run_events WHERE blob_sha IS NOT NULL')
+      .all() as Array<{ blob_sha: string }>;
+    return new Set(rows.map((r) => r.blob_sha));
   }
 
   private classifyEntries(config: WorktreeGcConfig, ts: number): {
@@ -592,7 +605,11 @@ export class WorktreeGcService {
 
     const databaseBytes = this.measureDatabaseBytes();
     const logsBytes = this.measureLogsBytes();
-    const totalManagedBytes = totalBytes + databaseBytes + logsBytes;
+    const blobs: BlobStats = this.deps.blobs
+      ? this.deps.blobs.stats(this.referencedBlobShas())
+      : { totalCount: 0, totalBytes: 0, orphanCount: 0, orphanBytes: 0 };
+    const blobsBytes = blobs.totalBytes;
+    const totalManagedBytes = totalBytes + databaseBytes + logsBytes + blobsBytes;
     const warning = totalBytes >= config.warnDiskMb * 1024 * 1024;
 
     return {
@@ -601,6 +618,8 @@ export class WorktreeGcService {
       worktreesRoot,
       databaseBytes,
       logsBytes,
+      blobsBytes,
+      blobs,
       totalManagedBytes,
       warning,
       config,
@@ -657,7 +676,14 @@ export class WorktreeGcService {
         return false;
       });
 
+      const blobMinAgeMs = includeRetentionWindow
+        ? config.orphanCooldownMinutes * 60_000
+        : Math.max(config.retentionHours * 3_600_000, config.orphanCooldownMinutes * 60_000);
+
       if (dryRun) {
+        const blobPreview = this.deps.blobs
+          ? this.deps.blobs.gcOrphans(this.referencedBlobShas(), { minAgeMs: blobMinAgeMs, now: ts, dryRun: true })
+          : { candidateCount: 0, removedCount: 0, reclaimedBytes: 0, skippedCount: 0, errors: [] };
         return {
           ranAt: ts,
           trigger,
@@ -671,6 +697,8 @@ export class WorktreeGcService {
           removedPaths: candidates.map((c) => c.path),
           errors: [],
           prunedProjects: 0,
+          blobsRemovedCount: blobPreview.candidateCount,
+          blobsReclaimedBytes: blobPreview.reclaimedBytes,
         };
       }
 
@@ -798,6 +826,13 @@ export class WorktreeGcService {
         }
       }
 
+      const blobGc = this.deps.blobs
+        ? this.deps.blobs.gcOrphans(this.referencedBlobShas(), { minAgeMs: blobMinAgeMs, now: ts, dryRun: false })
+        : { candidateCount: 0, removedCount: 0, reclaimedBytes: 0, skippedCount: 0, errors: [] };
+      for (const bErr of blobGc.errors) {
+        errors.push({ path: `blobs/${bErr.sha256.slice(0, 2)}/${bErr.sha256}.txt`, message: bErr.message });
+      }
+
       const result: WorktreeGcResult = {
         ranAt: ts,
         trigger,
@@ -811,16 +846,20 @@ export class WorktreeGcService {
         removedPaths,
         errors,
         prunedProjects,
+        blobsRemovedCount: blobGc.removedCount,
+        blobsReclaimedBytes: blobGc.reclaimedBytes,
       };
 
       this.writeStateJson(LAST_RESULT_STATE_KEY, result);
-      if (result.removedCount > 0 || trigger === 'manual') {
+      if (result.removedCount > 0 || result.blobsRemovedCount > 0 || trigger === 'manual') {
         this.deps.events.emit({
           type: 'system.worktree_gc_completed',
           payload: {
             trigger,
             removedCount: result.removedCount,
             reclaimedBytes: result.reclaimedBytes,
+            blobsRemovedCount: result.blobsRemovedCount,
+            blobsReclaimedBytes: result.blobsReclaimedBytes,
             skippedCount: result.skippedCount,
             errorCount: result.errors.length,
           },

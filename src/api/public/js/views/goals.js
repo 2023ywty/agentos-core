@@ -774,6 +774,9 @@ function renderBlueprintEditor(detail) {
 function renderRuntimeNodes(detail) {
   const goal = detail.goal;
   const canRecover = isRetryableGoalState(goal.state);
+  const allowDirectResume = detail.stopHandoff
+    ? detail.stopHandoff.allowDirectResume
+    : !(goal.state === 'halted_budget' || detail.budgetUsage?.budgetExhausted);
   const enabledHarnessCount = getSortedHarnesses().filter((h) => h.enabled).length;
   const section = el('div', { class: 'stack-sm' }, [
     el('div', { class: 'goal-section-head' }, [
@@ -790,11 +793,35 @@ function renderRuntimeNodes(detail) {
     const hasConfirmableArtifact = Boolean(
       (node.artifact_text && node.artifact_text.trim())
       || node.result_tree_sha
-      || runs.some((r) => r.hasSummary || r.resultTreeSha),
+      || runs.some((r) => r.hasSummary || r.resultTreeSha)
+      || ckpts.length > 0,
     );
+    const verifiableRunId = node.latest_run_id && (node.result_tree_sha || runs.some((r) => r.id === node.latest_run_id && r.resultTreeSha) || ckpts.some((c) => c.runId === node.latest_run_id))
+      ? node.latest_run_id
+      : (runs.find((r) => r.resultTreeSha)?.id ?? ckpts[0]?.runId ?? null);
     const harnessObj = findHarnessObj(node.harness_id);
 
     const actions = el('div', { class: 'goal-actions-bar' });
+    if (canRecover && !active && node.state !== 'succeeded' && verifiableRunId) {
+      actions.appendChild(
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          dataset: { action: 'node-verify', nodeKey: node.node_key },
+          text: '独立验真',
+          onClick: async () => {
+            try {
+              const res = await api(`/api/v1/runs/${encodeURIComponent(verifiableRunId)}/verify`, { method: 'POST', body: {} });
+              const v = res.verdict;
+              toast(`[${node.node_key}] 验真完成：${v.verdict.toUpperCase()} (${v.passedChecks}/${v.totalChecks})`, v.verdict === 'red' ? 'danger' : 'ok');
+              await Promise.all([loadGoalDetail(goal.id), loadOverview({ quiet: true })]);
+            } catch (err) {
+              toast(err.message || '独立验真失败', 'danger');
+            }
+          },
+        }),
+      );
+    }
     if (canRecover && !active && node.state !== 'succeeded' && hasConfirmableArtifact) {
       actions.appendChild(
         el('button', {
@@ -806,7 +833,7 @@ function renderRuntimeNodes(detail) {
         }),
       );
     }
-    if (canRecover && !active && hasResumable) {
+    if (canRecover && allowDirectResume && !active && hasResumable) {
       actions.appendChild(
         el('button', {
           type: 'button',
@@ -817,7 +844,7 @@ function renderRuntimeNodes(detail) {
         }),
       );
     }
-    if (canRecover && !active && ckpts.length > 0) {
+    if (canRecover && allowDirectResume && !active && ckpts.length > 0) {
       actions.appendChild(
         el('button', {
           type: 'button',
@@ -828,7 +855,7 @@ function renderRuntimeNodes(detail) {
         }),
       );
     }
-    if (canRecover && !active && enabledHarnessCount >= 2) {
+    if (canRecover && allowDirectResume && !active && enabledHarnessCount >= 2) {
       actions.appendChild(
         el('button', {
           type: 'button',
@@ -839,7 +866,7 @@ function renderRuntimeNodes(detail) {
         }),
       );
     }
-    if (canRecover && !active) {
+    if (canRecover && allowDirectResume && !active) {
       actions.appendChild(
         el('button', {
           type: 'button',
@@ -925,6 +952,12 @@ function renderRuntimeNodes(detail) {
       tcBadge,
       tokBadge,
       truthVerdictBadge(node.truthVerdict, node.truthPassed, node.truthTotal),
+      node.unknownUsageCount > 0
+        ? el('span', { class: 'badge badge-warn mono', text: `usage unknown ×${node.unknownUsageCount}` })
+        : null,
+      node.interruptedRunCount > 0
+        ? el('span', { class: 'badge badge-neutral mono', text: `中断 ×${node.interruptedRunCount}` })
+        : null,
     ]);
 
     const metaParts = [
@@ -1241,12 +1274,18 @@ export function renderGoalDetail() {
             : totalTcs >= 60
               ? el('span', { class: 'badge badge-usage-warn mono', text: `累计 ${totalTcs} calls` })
               : null,
+          Number(usage.unknownUsageCount ?? 0) > 0
+            ? el('span', { class: 'badge badge-warn mono', text: `⚠ ${usage.unknownUsageCount} 次用量未知` })
+            : null,
         ]),
         el('div', { class: 'muted mono goal-meta-line' }, [
           `${goal.project_name} · base ${shortSha(goal.base_sha)} · 并发槽 ${usage.activeSlots}/${goal.budget.goalMaxSlots} · 节点 ${usage.nodeCount}/${goal.budget.maxNodes} · 时长上限 ${formatWallBudget(goal.budget.maxWallMs)}`,
           usage.elapsedMs > 0 ? ` · 已耗时 ${formatDuration(usage.elapsedMs)}` : '',
           totalTcs > 0 ? ` · calls ${totalTcs}` : '',
           totalIn > 0 ? ` · tok ${formatCountShort(totalIn)}/${formatCountShort(totalOut)}` : '',
+          usage.promptCacheHitTokens !== null && usage.promptCacheHitTokens !== undefined
+            ? ` · cache hit ${formatCountShort(usage.promptCacheHitTokens)}${usage.promptCacheMissTokens !== null && usage.promptCacheMissTokens !== undefined ? ` / miss ${formatCountShort(usage.promptCacheMissTokens)}` : ''}${usage.cacheWriteTokens !== null && usage.cacheWriteTokens !== undefined ? ` / write ${formatCountShort(usage.cacheWriteTokens)}` : ''}`
+            : '',
           usage.totalCostMicroUsd > 0 ? ` · 费用 ${formatCostUsd(usage.totalCostMicroUsd, usage.hasContextDeltaEstimate)}` : '',
           goal.budget.maxCostMicroUsd ? ` (上限 ${formatCostUsd(goal.budget.maxCostMicroUsd)})` : '',
           ` · 创建于 ${formatTime(goal.created_at)}`,
@@ -1262,7 +1301,9 @@ export function renderGoalDetail() {
     container.appendChild(
       el('div', {
         class: 'banner banner-warn',
-        text: '⚠️ 已触发主线失败 / 安全拒绝，派发器已暂停新节点调度。请在下方对异常节点执行「重跑」或「跳过」后继续。',
+        text: goal.state === 'halted_budget'
+          ? '⛔ 预算已耗尽（非退还语义），已禁用直接续跑/重跑。请查看下方「停机交接单」：可对已有检查点执行独立验真、确认有效产物继续或导出完整报告。'
+          : '⚠️ 已触发主线失败 / 安全拒绝，派发器已暂停新节点调度。请在下方对异常节点执行「重跑」或「跳过」后继续。',
       }),
     );
   }

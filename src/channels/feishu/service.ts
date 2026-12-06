@@ -950,6 +950,7 @@ export class FeishuChannelService {
         `- 🟡 黄灯待复核：${d.counts.amberReview}`,
         `- 🟢 绿灯静默池（可批量验收）：${d.counts.greenPool}`,
         `- ❌ 失败 / ⏸️ 中断：${d.counts.failedTasks} / ${d.counts.interruptedTasks}`,
+        `- ❓ 缺失用量 (unknown)：${d.counts.unknownUsageCount}`,
         `- 🔇 累计静默拦截绿灯推送：${d.counts.suppressedNotifications}`,
       ];
       if (d.redItems.length > 0) {

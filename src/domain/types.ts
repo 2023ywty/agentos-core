@@ -205,6 +205,7 @@ export interface TaskRunRow {
   state: RunState;
   instruction: string;
   stop_requested: number;
+  interrupted: number;
   result_tree_sha: string | null;
   summary: string | null;
   error: string | null;
@@ -215,6 +216,9 @@ export interface TaskRunRow {
   token_in: number | null;
   token_out: number | null;
   token_source: TokenUsageSource | null;
+  prompt_cache_hit_tokens: number | null;
+  prompt_cache_miss_tokens: number | null;
+  cache_write_tokens: number | null;
   cost_micro_usd: number | null;
   write_enforcement: WriteEnforcementMode | null;
 }
@@ -226,6 +230,7 @@ export interface TaskRunEventRow {
   kind: RunEventKind;
   evidence_source: EvidenceSource;
   tree_sha: string | null;
+  blob_sha: string | null;
   payload_json: string | null;
   ignored_touched_json: string | null;
   created_at: number;
@@ -465,6 +470,7 @@ export interface AttentionDigest {
     failedTasks: number;
     interruptedTasks: number;
     suppressedNotifications: number;
+    unknownUsageCount: number;
   };
   pendingApprovals: Array<{
     approvalId: string;
@@ -482,8 +488,14 @@ export interface AttentionDigest {
   goals?: GoalAttentionDigestSummary;
 }
 
+export interface BackupBlobEntry {
+  sha256: string;
+  sizeBytes: number;
+  relPath: string;
+}
+
 export interface BackupManifest {
-  formatVersion: 1;
+  formatVersion: 2;
   id: string;
   createdAt: number;
   schemaVersion: number;
@@ -491,6 +503,9 @@ export interface BackupManifest {
   dbFilename: string;
   sizeBytes: number;
   sha256: string;
+  blobCount: number;
+  blobsTotalBytes: number;
+  blobs: BackupBlobEntry[];
 }
 
 export type GoalState =
@@ -673,8 +688,11 @@ export interface GoalMergeAttemptRow {
   resolver_run_id: string | null;
   result_tree_sha: string | null;
   state: 'running' | 'succeeded' | 'conflict' | 'failed';
+  interrupted: number;
   detail: string | null;
   created_at: number;
+  ended_at: number | null;
+  duration_ms: number | null;
 }
 
 export function currentEnvPlatform(): EnvPlatform {

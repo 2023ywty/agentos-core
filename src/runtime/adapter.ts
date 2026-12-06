@@ -36,7 +36,16 @@ export type RuntimeStreamEvent =
       evidenceSource: EvidenceSource;
     }
   | { kind: 'verification'; command: string; exitCode: number; outputSummary: string; evidenceSource: EvidenceSource }
-  | { kind: 'usage'; tokenIn: number; tokenOut: number; costMicroUsd?: number; source: 'provider-usage' | 'context-delta' }
+  | {
+      kind: 'usage';
+      tokenIn: number;
+      tokenOut: number;
+      costMicroUsd?: number;
+      source: 'provider-usage' | 'context-delta';
+      promptCacheHitTokens?: number | null;
+      promptCacheMissTokens?: number | null;
+      cacheWriteTokens?: number | null;
+    }
   | { kind: 'proposal'; edits: ProposedEdit[]; summary: string }
   | {
       kind: 'policy_violation';

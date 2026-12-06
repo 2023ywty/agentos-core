@@ -840,6 +840,13 @@ export async function startServer(
         return;
       }
 
+      match = /^\/api\/v1\/blobs\/([^/]+)$/.exec(path);
+      if (method === 'GET' && match) {
+        const blob = core.readBlobText(decodeURIComponent(match[1]!));
+        sendJson(res, 200, blob, requestId);
+        return;
+      }
+
       match = /^\/api\/v1\/runs\/([^/]+)\/events$/.exec(path);
       if (method === 'GET' && match) {
         sendJson(res, 200, { events: core.listRunEvents(match[1]!) }, requestId);
@@ -1149,7 +1156,12 @@ export async function startServer(
     } catch (error) {
       if (error instanceof CoreError) {
         if (error.denial) core.audit.denied('http', path, error.denial, { requestId });
-        sendJson(res, error.status, { error: error.message, denial: error.denial, requestId }, requestId);
+        sendJson(
+          res,
+          error.status,
+          { error: error.message, denial: error.denial, ...(error.code ? { code: error.code } : {}), requestId },
+          requestId,
+        );
         return;
       }
       sendJson(res, 500, { error: error instanceof Error ? error.message : 'Internal error', requestId }, requestId);

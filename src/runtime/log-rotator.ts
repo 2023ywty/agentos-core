@@ -22,15 +22,35 @@ const DEFAULT_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB per file
 const DEFAULT_MAX_FILES = 5; // Up to ~25 MiB total retained
 
 /**
- * Redacts high-risk credential patterns defensively before persisting daemon logs to disk.
+ * Redacts high-risk credential patterns defensively before persisting daemon logs or errors.
  */
 export function redactLogSecrets(line: string): string {
   return line
     .replace(/(#access=)[A-Za-z0-9_-]{8,}/gi, '$1[REDACTED]')
     .replace(/(Access Token:\s*)[A-Za-z0-9_-]{8,}/gi, '$1[REDACTED]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]{8,}/gi, '$1[REDACTED]')
-    .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, 'sk-[REDACTED]')
-    .replace(/("?(?:token|secret|api_?key|app_?secret|encrypt_?key)"?\s*[:=]\s*"?)([^"\s,;}{]{6,})/gi, '$1[REDACTED]');
+    .replace(/(\b(?:Proxy-)?Authorization\s*[:=]\s*["']?)(?:Bearer|Basic|Token)?\s*[^\r\n"',;}{]+/gi, '$1[REDACTED]')
+    .replace(/(\b(?:X-Api-Key|Cookie|Set-Cookie)\s*[:=]\s*["']?)[^\r\n"',;}{]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, 'sk-[REDACTED]')
+    .replace(/("?(?:token|secret|api_?key|app_?secret|encrypt_?key|password|passwd)"?\s*[:=]\s*"?)([^"\s,;}{]{6,})/gi, '$1[REDACTED]');
+}
+
+/**
+ * Strips raw HTTP header lines, echoed request-header JSON blocks, and secret tokens
+ * before feeding error summaries back into retry/rework/resolver Agent prompts.
+ */
+export function sanitizeErrorForAgent(raw: string, maxLen = 400): string {
+  const withoutHeaderBlocks = raw
+    .replace(/"(?:headers|request_headers|rawHeaders)"\s*:\s*\{[^{}]*\}/gi, '"headers":"[REDACTED]"')
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(?:proxy-authorization|authorization|x-api-key|cookie|set-cookie)\s*:/i.test(line))
+    .join(' ');
+  const redacted = redactLogSecrets(withoutHeaderBlocks)
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!redacted) return '(error redacted)';
+  return redacted.length > maxLen ? `${redacted.slice(0, Math.max(0, maxLen - 1))}…` : redacted;
 }
 
 /**

@@ -10,7 +10,9 @@ import type {
   WriteEnforcementMode,
 } from '../../domain/types.js';
 import type { ControlPlane } from '../control-plane.js';
+import { addNullableInt, isUnknownUsageRun } from '../run-accounting.js';
 import { computeNodeLayers } from './dag.js';
+import { collectGoalStopHandoff, computeGoalBudgetStatus } from './handoff.js';
 import {
   ACTIVE_NODE_STATES,
   classifyRunAudits,
@@ -181,7 +183,8 @@ export function queryGoalDetail(
     SELECT n.*,
            r.state AS run_state, r.duration_ms, r.token_in, r.token_out, r.token_source,
            r.cost_micro_usd, r.write_enforcement,
-           v.verdict AS truth_verdict, v.passed_checks AS truth_passed, v.total_checks AS truth_total
+           v.verdict AS truth_verdict, v.tree_sha AS truth_tree_sha,
+           v.passed_checks AS truth_passed, v.total_checks AS truth_total
     FROM goal_nodes n
     LEFT JOIN task_runs r ON r.id = n.latest_run_id
     LEFT JOIN run_truth_verdicts v ON v.run_id = n.latest_run_id
@@ -190,7 +193,8 @@ export function queryGoalDetail(
   `).all(goalId) as unknown as Array<GoalNodeRow & {
     run_state: string | null; duration_ms: number | null; token_in: number | null; token_out: number | null;
     token_source: string | null; cost_micro_usd: number | null; write_enforcement: string | null;
-    truth_verdict: TruthVerdictLevel | null; truth_passed: number | null; truth_total: number | null;
+    truth_verdict: TruthVerdictLevel | null; truth_tree_sha: string | null;
+    truth_passed: number | null; truth_total: number | null;
   }>;
 
   const edges = readGoalEdges(core, goalId);
@@ -198,18 +202,23 @@ export function queryGoalDetail(
   const layers = computeNodeLayers(rawNodes, edges);
   const keyById = new Map(rawNodes.map((n) => [n.id, n.node_key]));
   const budget = parseBudget(goal.budget_json, maxConcurrentRuns);
+  const nowTs = now();
+  const budgetStatus = computeGoalBudgetStatus(core, goal, budget, nowTs);
 
   let goalTotalToolCalls = 0;
   let goalTotalTokenIn = 0;
   let goalTotalTokenOut = 0;
   let goalTotalCostMicroUsd = 0;
+  let goalCacheHit: number | null = null;
+  let goalCacheMiss: number | null = null;
+  let goalCacheWrite: number | null = null;
   let goalHasContextDelta = false;
 
   const nodes = rawNodes.map((n) => {
     const dependsOn = edges.filter((e) => e.to_node_id === n.id).map((e) => e.from_node_id);
     const {
       run_state, duration_ms, token_in, token_out, token_source,
-      cost_micro_usd, write_enforcement, truth_verdict, truth_passed, truth_total,
+      cost_micro_usd, write_enforcement, truth_verdict, truth_tree_sha, truth_passed, truth_total,
       ...baseNode
     } = n;
 
@@ -223,6 +232,8 @@ export function queryGoalDetail(
     let nodeTokenIn = 0;
     let nodeTokenOut = 0;
     let nodeCost = 0;
+    let nodeUnknownUsage = 0;
+    let nodeInterruptedRuns = 0;
     let nodeHasContextDelta = false;
 
     const runs: GoalNodeRunSummary[] = taskRuns.map((r) => {
@@ -231,15 +242,28 @@ export function queryGoalDetail(
         .get(r.id) as { c: number }).c);
       const audits = classifyRunAudits(core, r.id);
       const res = inspectRunResumability(core, r);
+      const unknown = isUnknownUsageRun(r);
       nodeToolCalls += tc;
       nodeTokenIn += Number(r.token_in ?? 0);
       nodeTokenOut += Number(r.token_out ?? 0);
       nodeCost += Number(r.cost_micro_usd ?? 0);
+      goalCacheHit = addNullableInt(goalCacheHit, r.prompt_cache_hit_tokens);
+      goalCacheMiss = addNullableInt(goalCacheMiss, r.prompt_cache_miss_tokens);
+      goalCacheWrite = addNullableInt(goalCacheWrite, r.cache_write_tokens);
+      if (unknown) nodeUnknownUsage += 1;
+      if (r.interrupted === 1) nodeInterruptedRuns += 1;
       if (r.token_source === 'context-delta' || r.token_source === 'mixed') nodeHasContextDelta = true;
       return {
         id: r.id, attemptNo: r.attempt_no, harnessId: r.harness_id, state: r.state,
+        interrupted: r.interrupted === 1,
         durationMs: r.duration_ms, tokenIn: r.token_in, tokenOut: r.token_out,
-        tokenSource: r.token_source, costMicroUsd: r.cost_micro_usd, toolCallCount: tc,
+        tokenSource: r.token_source,
+        promptCacheHitTokens: r.prompt_cache_hit_tokens,
+        promptCacheMissTokens: r.prompt_cache_miss_tokens,
+        cacheWriteTokens: r.cache_write_tokens,
+        costMicroUsd: r.cost_micro_usd,
+        usageUnknown: unknown,
+        toolCallCount: tc,
         hardDenialCount: audits.hardDenialCount, advisoryAuditCount: audits.advisoryAuditCount,
         hasSummary: Boolean(r.summary && r.summary.trim()), summaryLen: r.summary ? r.summary.length : 0,
         resultTreeSha: r.result_tree_sha, error: r.error, experimentGroupId: r.experiment_group_id,
@@ -299,44 +323,59 @@ export function queryGoalDetail(
       checks: JSON.parse(n.checks_json) as EvalCheckSpec[],
       runState: run_state, durationMs: duration_ms, tokenIn: token_in, tokenOut: token_out,
       tokenSource: token_source, costMicroUsd: cost_micro_usd, writeEnforcement: write_enforcement,
-      truthVerdict: truth_verdict, truthPassed: truth_passed, truthTotal: truth_total,
+      truthVerdict: truth_verdict, truthTreeSha: truth_tree_sha, truthPassed: truth_passed, truthTotal: truth_total,
       advisoryAuditOnly, auditDetails: latestAudit.details,
       pendingExperimentGroupId: pendingExpRow?.id ?? null,
       totalToolCalls: nodeToolCalls, totalTokenIn: nodeTokenIn, totalTokenOut: nodeTokenOut,
-      totalCostMicroUsd: nodeCost, hasContextDeltaEstimate: nodeHasContextDelta, runs, checkpoints,
+      totalCostMicroUsd: nodeCost, unknownUsageCount: nodeUnknownUsage, interruptedRunCount: nodeInterruptedRuns,
+      hasContextDeltaEstimate: nodeHasContextDelta, runs, checkpoints,
     };
   });
 
   for (const att of mergeAttempts) {
     if (!att.resolver_run_id) continue;
     const rr = core.storage.db
-      .prepare('SELECT token_in, token_out, token_source, cost_micro_usd FROM task_runs WHERE id = ?')
-      .get(att.resolver_run_id) as Pick<TaskRunRow, 'token_in' | 'token_out' | 'token_source' | 'cost_micro_usd'> | undefined;
+      .prepare('SELECT token_in, token_out, token_source, prompt_cache_hit_tokens, prompt_cache_miss_tokens, cache_write_tokens, cost_micro_usd FROM task_runs WHERE id = ?')
+      .get(att.resolver_run_id) as Pick<
+        TaskRunRow,
+        'token_in' | 'token_out' | 'token_source' | 'prompt_cache_hit_tokens' | 'prompt_cache_miss_tokens' | 'cache_write_tokens' | 'cost_micro_usd'
+      > | undefined;
     if (!rr) continue;
     goalTotalTokenIn += Number(rr.token_in ?? 0);
     goalTotalTokenOut += Number(rr.token_out ?? 0);
     goalTotalCostMicroUsd += Number(rr.cost_micro_usd ?? 0);
+    goalCacheHit = addNullableInt(goalCacheHit, rr.prompt_cache_hit_tokens);
+    goalCacheMiss = addNullableInt(goalCacheMiss, rr.prompt_cache_miss_tokens);
+    goalCacheWrite = addNullableInt(goalCacheWrite, rr.cache_write_tokens);
     if (rr.token_source === 'context-delta' || rr.token_source === 'mixed') goalHasContextDelta = true;
     goalTotalToolCalls += Number((core.storage.db
       .prepare("SELECT COUNT(*) AS c FROM task_run_events WHERE run_id = ? AND kind = 'tool_call'")
       .get(att.resolver_run_id) as { c: number }).c);
   }
 
-  const elapsedMs = goal.started_at ? Math.max(0, (goal.ended_at ?? now()) - goal.started_at) : 0;
+  const stopHandoff = collectGoalStopHandoff(core, goal, rawNodes, mergeAttempts, budget, nowTs, budgetStatus);
   return {
     goal: { ...goal, budget },
     nodes,
     edges,
     mergeAttempts,
     ...deriveDetailReduceFields(goal, rawNodes, mergeAttempts),
+    stopHandoff,
     budgetUsage: {
-      elapsedMs,
+      elapsedMs: budgetStatus.elapsedMs,
       maxWallMs: budget.maxWallMs,
       activeSlots: rawNodes.filter((n) => ACTIVE_NODE_STATES.has(n.state)).length,
-      totalCostMicroUsd: Math.max(computeGoalTotalCostMicroUsd(core, goalId), goalTotalCostMicroUsd),
+      totalCostMicroUsd: Math.max(budgetStatus.totalCostMicroUsd, goalTotalCostMicroUsd),
       totalToolCalls: goalTotalToolCalls,
       totalTokenIn: goalTotalTokenIn,
       totalTokenOut: goalTotalTokenOut,
+      promptCacheHitTokens: goalCacheHit,
+      promptCacheMissTokens: goalCacheMiss,
+      cacheWriteTokens: goalCacheWrite,
+      unknownUsageCount: budgetStatus.unknownUsageCount,
+      interruptedRunCount: budgetStatus.interruptedRunCount,
+      budgetExhausted: goal.state === 'halted_budget' || budgetStatus.exhausted,
+      budgetExhaustedReason: budgetStatus.reason ?? (goal.state === 'halted_budget' ? goal.error : null),
       hasContextDeltaEstimate: goalHasContextDelta,
       nodeCount: rawNodes.length,
     },

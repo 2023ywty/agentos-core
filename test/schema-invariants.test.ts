@@ -1,12 +1,26 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { canonicalDigest, canonicalJson } from '../src/domain/canonical-json.js';
 import { openMemoryStorage } from '../src/storage/database.js';
 import { HarnessRegistry, ProjectRegistry } from '../src/storage/registries.js';
-import { assertStorageSchema } from '../src/storage/schema.js';
+import { APPLICATION_ID, assertStorageSchema, migrateSchema, SCHEMA_VERSION } from '../src/storage/schema.js';
 
-describe('Schema v1 invariants & canonical digest', () => {
+describe('Schema v200 single-version invariants & canonical digest', () => {
+  it('fails closed with rebuild guidance when opening legacy v1.x (user_version 1..6) databases', () => {
+    for (const legacyVersion of [1, 4, 5, 6]) {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec(`PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${legacyVersion};`);
+        assert.throws(() => migrateSchema(db), /Legacy AgentOS v1\.x.*agentos\.sqlite/i);
+        assert.throws(() => assertStorageSchema(db), /Legacy AgentOS v1\.x.*agentos\.sqlite/i);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
   it('produces identical canonical JSON and SHA-256 regardless of nested key order', () => {
     const a = { z: 1, nested: { b: true, a: [3, { y: 'hi', x: 0 }] }, a: 'first' };
     const b = { a: 'first', nested: { a: [3, { x: 0, y: 'hi' }], b: true }, z: 1 };
@@ -17,7 +31,8 @@ describe('Schema v1 invariants & canonical digest', () => {
   it('enforces STRICT tables, partial unique indexes, lock CHECKs, composite experiment FK, and fail-closed capabilities', () => {
     const storage = openMemoryStorage();
     try {
-      assert.equal(assertStorageSchema(storage.db), 6);
+      assert.equal(assertStorageSchema(storage.db), SCHEMA_VERSION);
+      assert.equal(SCHEMA_VERSION, 200);
       const countRow = storage.db
         .prepare("SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .get() as { cnt: number };
@@ -111,18 +126,23 @@ describe('Schema v1 invariants & canonical digest', () => {
         storage.db.prepare("INSERT INTO resource_locks VALUES ('session:x', ?, 1, ?, 'free')").run(r1, ts);
       });
 
-      // task_run_events UNIQUE(run_id, seq) & evidence_source CHECK
+      // task_run_events UNIQUE(run_id, seq), evidence_source CHECK & blob_sha length CHECK
       storage.db.prepare(
-        "INSERT INTO task_run_events VALUES (?, ?, 1, 'message', 'client-executed', NULL, '{}', NULL, ?)",
+        "INSERT INTO task_run_events (id, run_id, seq, kind, evidence_source, tree_sha, blob_sha, payload_json, ignored_touched_json, created_at) VALUES (?, ?, 1, 'message', 'client-executed', NULL, NULL, '{}', NULL, ?)",
       ).run(randomUUID(), r1, ts);
       assert.throws(() => {
         storage.db.prepare(
-          "INSERT INTO task_run_events VALUES (?, ?, 1, 'message', 'client-executed', NULL, '{}', NULL, ?)",
+          "INSERT INTO task_run_events (id, run_id, seq, kind, evidence_source, tree_sha, blob_sha, payload_json, ignored_touched_json, created_at) VALUES (?, ?, 1, 'message', 'client-executed', NULL, NULL, '{}', NULL, ?)",
         ).run(randomUUID(), r1, ts);
       });
       assert.throws(() => {
         storage.db.prepare(
-          "INSERT INTO task_run_events VALUES (?, ?, 2, 'message', 'unknown-source', NULL, '{}', NULL, ?)",
+          "INSERT INTO task_run_events (id, run_id, seq, kind, evidence_source, tree_sha, blob_sha, payload_json, ignored_touched_json, created_at) VALUES (?, ?, 2, 'message', 'unknown-source', NULL, NULL, '{}', NULL, ?)",
+        ).run(randomUUID(), r1, ts);
+      });
+      assert.throws(() => {
+        storage.db.prepare(
+          "INSERT INTO task_run_events (id, run_id, seq, kind, evidence_source, tree_sha, blob_sha, payload_json, ignored_touched_json, created_at) VALUES (?, ?, 2, 'message', 'client-executed', NULL, 'too-short', '{}', NULL, ?)",
         ).run(randomUUID(), r1, ts);
       });
     } finally {

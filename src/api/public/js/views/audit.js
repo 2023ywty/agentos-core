@@ -309,7 +309,7 @@ function renderStoragePanel(storage) {
       }),
       el('span', { class: 'badge badge-ok mono', text: `可立即回收: ${wt.reclaimableCount} 个 (${formatBytes(wt.reclaimableBytes)})` }),
       el('span', { class: 'badge badge-neutral mono', text: `活跃: ${wt.activeCount} · 待验收: ${wt.reviewRequiredCount} · 保留期内: ${wt.retentionCount}` }),
-      el('span', { class: 'badge badge-neutral mono', text: `DB: ${formatBytes(storage.databaseBytes)} · 日志: ${formatBytes(storage.logsBytes)}` }),
+      el('span', { class: 'badge badge-neutral mono', text: `DB: ${formatBytes(storage.databaseBytes)} · 日志: ${formatBytes(storage.logsBytes)} · Blobs: ${formatBytes(storage.blobsBytes ?? 0)}${storage.blobs ? ` (${storage.blobs.totalCount} 个 / 孤儿 ${storage.blobs.orphanCount})` : ''}` }),
     ]),
     el('div', { class: 'row text-sm muted mono' }, [
       el('span', { text: `自动 GC: ${cfg.autoEnabled ? '开启' : '关闭'}` }),
@@ -321,7 +321,7 @@ function renderStoragePanel(storage) {
       el('span', { text: `告警阈值: ${cfg.warnDiskMb} MiB` }),
       storage.lastGc
         ? el('span', {
-          text: `· 最近清理(${storage.lastGc.trigger}): ${formatTime(storage.lastGc.ranAt)} 回收 ${storage.lastGc.removedCount} 个 (${formatBytes(storage.lastGc.reclaimedBytes)})`,
+          text: `· 最近清理(${storage.lastGc.trigger}): ${formatTime(storage.lastGc.ranAt)} 回收 ${storage.lastGc.removedCount} 个 (${formatBytes(storage.lastGc.reclaimedBytes)})${storage.lastGc.blobsRemovedCount ? ` + ${storage.lastGc.blobsRemovedCount} blob (${formatBytes(storage.lastGc.blobsReclaimedBytes ?? 0)})` : ''}`,
         })
         : el('span', { text: '· 尚未执行过 Worktree GC' }),
     ]),
@@ -522,8 +522,8 @@ function renderBackupPanel(backups) {
       el('tbody', {}, list.map((s) => el('tr', {}, [
         el('td', { class: 'mono text-sm', text: `${s.id.slice(0, 22)}…` }),
         el('td', { class: 'text-sm', text: s.createdAt ? formatTime(s.createdAt) : '—' }),
-        el('td', { class: 'mono text-sm', text: s.schemaVersion ? `v${s.schemaVersion}` : '—' }),
-        el('td', { class: 'mono text-sm', text: s.sizeBytes ? formatBytes(s.sizeBytes) : '—' }),
+        el('td', { class: 'mono text-sm', text: s.schemaVersion ? `v${s.schemaVersion}${s.formatVersion ? ` · fmt${s.formatVersion}` : ''}` : '—' }),
+        el('td', { class: 'mono text-sm', text: s.sizeBytes ? `${formatBytes(s.sizeBytes)}${typeof s.blobCount === 'number' ? ` + ${s.blobCount} blobs (${formatBytes(s.blobsTotalBytes ?? 0)})` : ''}` : '—' }),
         el('td', {}, [
           s.damaged
             ? el('span', { class: 'badge badge-danger', text: '清单损坏' })
@@ -538,7 +538,7 @@ function renderBackupPanel(backups) {
               onClick: async () => {
                 try {
                   const res = await api(`/api/v1/system/backups/${encodeURIComponent(s.id)}/verify`, { method: 'POST', body: {} });
-                  toast(`校验通过 · SHA-256 与外键一致 (${res.integrityCheck})`, 'ok');
+                  toast(`校验通过 · SHA-256 与外键一致 (${res.integrityCheck}${typeof res.verifiedBlobs === 'number' ? `, ${res.verifiedBlobs} blobs` : ''})`, 'ok');
                 } catch (err) {
                   toast(`校验失败：${err.message}`, 'danger');
                 }

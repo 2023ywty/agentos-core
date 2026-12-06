@@ -14,7 +14,7 @@ import { RuntimeAdapterRegistry } from '../src/runtime/adapter.js';
 import { FakeDeterministicAdapter } from '../src/runtime/fake-adapter.js';
 import { BackupManager } from '../src/storage/backup.js';
 import { openStorage } from '../src/storage/database.js';
-import { APPLICATION_ID, assertStorageSchema, migrateSchema, migrations, SCHEMA_VERSION } from '../src/storage/schema.js';
+import { APPLICATION_ID, assertStorageSchema, migrateSchema, SCHEMA_VERSION } from '../src/storage/schema.js';
 import { runGit } from '../src/workspace/safe-git.js';
 
 async function initTempGitRepo(root: string): Promise<string> {
@@ -32,28 +32,30 @@ async function initTempGitRepo(root: string): Promise<string> {
 }
 
 describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-Platform Backup', () => {
-  it('upgrades a live v4 SQLite database to v5 without losing existing rows', () => {
-    assert.equal(SCHEMA_VERSION, 6);
+  it('initializes clean single-version v200 schema with default truth_profile_json and rejects legacy v4 DBs', () => {
+    assert.equal(SCHEMA_VERSION, 200);
+    const legacy = new DatabaseSync(':memory:');
+    try {
+      legacy.exec(`PRAGMA user_version = 4; PRAGMA application_id = ${APPLICATION_ID};`);
+      assert.throws(() => migrateSchema(legacy), /Legacy AgentOS v1\.x/i);
+    } finally {
+      legacy.close();
+    }
+
     const db = new DatabaseSync(':memory:');
     try {
-      for (let i = 0; i < 4; i += 1) {
-        db.exec(migrations[i]!);
-        db.exec(`PRAGMA user_version = ${i + 1}`);
-      }
-      db.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+      migrateSchema(db);
+      assert.equal(assertStorageSchema(db), SCHEMA_VERSION);
       db.prepare(`
         INSERT INTO projects (id, slug, name, workspace_root, status, version, created_at, updated_at)
-        VALUES ('p1', 'p1', 'Legacy Project', '/tmp/legacy', 'active', 2, 1000, 1000)
+        VALUES ('p1', 'p1', 'Fresh Project', '/tmp/fresh', 'active', 2, 1000, 1000)
       `).run();
-
-      migrateSchema(db);
-      assert.equal(assertStorageSchema(db), 6);
       const row = db.prepare('SELECT name, version, truth_profile_json FROM projects WHERE id = ?').get('p1') as {
         name: string;
         version: number;
         truth_profile_json: string;
       };
-      assert.equal(row.name, 'Legacy Project');
+      assert.equal(row.name, 'Fresh Project');
       assert.equal(row.version, 2);
       assert.equal(row.truth_profile_json, '{}');
     } finally {
@@ -472,8 +474,12 @@ describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-
         body: JSON.stringify({}),
       });
       assert.equal(createRes.status, 201);
-      const created = (await createRes.json()) as { manifest: { id: string; schemaVersion: number; sha256: string }; path: string };
-      assert.equal(created.manifest.schemaVersion, 6);
+      const created = (await createRes.json()) as {
+        manifest: { formatVersion: number; id: string; schemaVersion: number; sha256: string; blobCount: number };
+        path: string;
+      };
+      assert.equal(created.manifest.formatVersion, 2);
+      assert.equal(created.manifest.schemaVersion, SCHEMA_VERSION);
 
       const listRes = await fetch(`${apiSrv.origin}/api/v1/system/backups`, { headers });
       const listed = (await listRes.json()) as { snapshots: Array<{ id: string; damaged: boolean }> };

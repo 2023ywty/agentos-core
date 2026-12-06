@@ -497,7 +497,7 @@ export class AcpAdapter implements RuntimeAdapter {
                     kind: 'tool_result',
                     callId,
                     exitCode: exit,
-                    outputSummary: out.slice(-2000),
+                    outputSummary: out.slice(-262_144),
                     evidenceSource: 'client-executed',
                   });
                   resExit(exit);
@@ -636,18 +636,38 @@ export class AcpAdapter implements RuntimeAdapter {
             kind: 'tool_result',
             callId: String(update.toolCallId ?? 'unknown'),
             exitCode: status === 'completed' ? 0 : 1,
-            outputSummary: summaryText.slice(0, 2000),
+            outputSummary: summaryText.slice(0, 262_144),
             evidenceSource: 'agent-claimed',
           });
         }
       } else if (kind === 'usage_update') {
-        const metaUsage = (meta?.usage ?? undefined) as { prompt_tokens?: number; completion_tokens?: number } | undefined;
+        const metaUsage = (meta?.usage ?? undefined) as {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          prompt_cache_hit_tokens?: unknown;
+          prompt_cache_miss_tokens?: unknown;
+          cache_read_input_tokens?: unknown;
+          cache_creation_input_tokens?: unknown;
+          cache_write_tokens?: unknown;
+          prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown } | null;
+        } | undefined;
         if (metaUsage && (metaUsage.prompt_tokens !== undefined || metaUsage.completion_tokens !== undefined)) {
+          const optInt = (v: unknown): number | null =>
+            typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : null;
           input.onEvent({
             kind: 'usage',
             tokenIn: Number(metaUsage.prompt_tokens ?? 0),
             tokenOut: Number(metaUsage.completion_tokens ?? 0),
             source: 'provider-usage',
+            promptCacheHitTokens:
+              optInt(metaUsage.prompt_cache_hit_tokens)
+              ?? optInt(metaUsage.prompt_tokens_details?.cached_tokens)
+              ?? optInt(metaUsage.cache_read_input_tokens),
+            promptCacheMissTokens: optInt(metaUsage.prompt_cache_miss_tokens),
+            cacheWriteTokens:
+              optInt(metaUsage.cache_creation_input_tokens)
+              ?? optInt(metaUsage.cache_write_tokens)
+              ?? optInt(metaUsage.prompt_tokens_details?.cache_write_tokens),
           });
         } else if (update.inputTokens !== undefined || update.tokenIn !== undefined) {
           const tokenIn = Number(update.inputTokens ?? update.tokenIn ?? 0);

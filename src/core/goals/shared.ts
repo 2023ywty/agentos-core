@@ -21,6 +21,7 @@ import {
 } from '../../domain/types.js';
 import type { ControlPlane } from '../control-plane.js';
 import { normalizeGoalBudget } from './failure-policy.js';
+import type { GoalStopHandoff } from './handoff.js';
 
 export interface CreateGoalInput {
   projectId: string;
@@ -72,11 +73,16 @@ export interface GoalNodeRunSummary {
   attemptNo: number;
   harnessId: string;
   state: string;
+  interrupted: boolean;
   durationMs: number | null;
   tokenIn: number | null;
   tokenOut: number | null;
   tokenSource: string | null;
+  promptCacheHitTokens: number | null;
+  promptCacheMissTokens: number | null;
+  cacheWriteTokens: number | null;
   costMicroUsd: number | null;
+  usageUnknown: boolean;
   toolCallCount: number;
   hardDenialCount: number;
   advisoryAuditCount: number;
@@ -122,6 +128,7 @@ export interface GoalDetailView {
     costMicroUsd: number | null;
     writeEnforcement: string | null;
     truthVerdict: TruthVerdictLevel | null;
+    truthTreeSha: string | null;
     truthPassed: number | null;
     truthTotal: number | null;
     advisoryAuditOnly: boolean;
@@ -131,6 +138,8 @@ export interface GoalDetailView {
     totalTokenIn: number;
     totalTokenOut: number;
     totalCostMicroUsd: number;
+    unknownUsageCount: number;
+    interruptedRunCount: number;
     hasContextDeltaEstimate: boolean;
     runs: GoalNodeRunSummary[];
     checkpoints: GoalNodeCheckpointItem[];
@@ -138,6 +147,7 @@ export interface GoalDetailView {
   edges: GoalNodeEdgeRow[];
   mergeAttempts: GoalMergeAttemptView[];
   totalTruth: GoalTotalTruthSummary | null;
+  stopHandoff: GoalStopHandoff | null;
   writeEnforcement: WriteEnforcementMode | null;
   activeConflicts: {
     nodeId: string | null;
@@ -160,6 +170,13 @@ export interface GoalDetailView {
     totalToolCalls: number;
     totalTokenIn: number;
     totalTokenOut: number;
+    promptCacheHitTokens: number | null;
+    promptCacheMissTokens: number | null;
+    cacheWriteTokens: number | null;
+    unknownUsageCount: number;
+    interruptedRunCount: number;
+    budgetExhausted: boolean;
+    budgetExhaustedReason: string | null;
     hasContextDeltaEstimate: boolean;
     nodeCount: number;
   };
@@ -172,6 +189,8 @@ export interface GoalReduceOptions {
   includeNodeIds?: string[];
   resolutions?: Array<{ path: string; choice: 'ours' | 'theirs' }>;
   manual?: boolean;
+  /** Internal flag: skip AI conflict resolution when Goal budget is already exhausted (zero-LLM merge only). */
+  skipAiResolve?: boolean;
 }
 
 export interface GoalFixTruthOptions {

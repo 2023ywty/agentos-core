@@ -294,12 +294,39 @@ export function renderTaskDetail() {
   ]);
 
   if (activeRun) {
+    const isTerminalRun = ['succeeded', 'failed', 'interrupted', 'cancelled'].includes(activeRun.state);
+    const isUnknownUsage = isTerminalRun
+      && activeRun.started_at !== null
+      && activeRun.token_source === null
+      && activeRun.cost_micro_usd === null;
+    const durText = activeRun.interrupted === 1 && activeRun.duration_ms === null
+      ? '— (已中断)'
+      : formatDuration(activeRun.duration_ms);
+    const cacheParts = [];
+    if (activeRun.prompt_cache_hit_tokens !== null && activeRun.prompt_cache_hit_tokens !== undefined) {
+      cacheParts.push(`hit ${activeRun.prompt_cache_hit_tokens}`);
+    }
+    if (activeRun.prompt_cache_miss_tokens !== null && activeRun.prompt_cache_miss_tokens !== undefined) {
+      cacheParts.push(`miss ${activeRun.prompt_cache_miss_tokens}`);
+    }
+    if (activeRun.cache_write_tokens !== null && activeRun.cache_write_tokens !== undefined) {
+      cacheParts.push(`write ${activeRun.cache_write_tokens}`);
+    }
+
     runSec.appendChild(el('div', { class: 'row text-sm muted' }, [
       el('span', { class: 'mono', text: `Run: ${activeRun.id.slice(0, 8)}` }),
       el('span', { class: 'mono', text: `Harness: ${activeRun.harness_id}@v${activeRun.harness_version} (${activeRun.harness_bin_version})` }),
-      el('span', { class: 'mono', text: `耗时: ${formatDuration(activeRun.duration_ms)}` }),
+      el('span', { class: 'mono', text: `耗时: ${durText}` }),
+      activeRun.interrupted === 1
+        ? el('span', { class: 'badge badge-warn mono', text: 'interrupted' })
+        : null,
       el('span', { class: 'mono', text: `Tokens: ${formatRunTokens(activeRun)}` }),
-      tokenSourceBadge(activeRun.token_source),
+      isUnknownUsage
+        ? el('span', { class: 'badge badge-warn mono', text: 'usage: unknown' })
+        : tokenSourceBadge(activeRun.token_source),
+      cacheParts.length > 0
+        ? el('span', { class: 'badge badge-info mono', text: `cache ${cacheParts.join(' / ')}` })
+        : null,
       writeEnforcementBadge(activeRun.write_enforcement),
       activeRun.fork_from_tree
         ? el('span', { class: 'badge badge-info', text: `分叉自 tree ${shortSha(activeRun.fork_from_tree)}` })
@@ -371,6 +398,29 @@ function renderRunActions(task, run) {
       class: 'btn btn-primary btn-sm',
       text: '恢复续跑 (L1/L2)',
       onClick: () => openResumeModal(task, run),
+    }));
+  }
+  const hasCheckpointTree = Boolean(
+    run.result_tree_sha
+    || (state.selectedRunId === run.id && state.runEvents.some((ev) => ev.kind === 'checkpoint' && ev.tree_sha)),
+  );
+  if (['interrupted', 'cancelled', 'failed'].includes(run.state) && hasCheckpointTree) {
+    buttons.push(el('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-sm',
+      dataset: { action: 'verify-checkpoint' },
+      text: '独立验真检查点',
+      onClick: async () => {
+        try {
+          const res = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/verify`, { method: 'POST', body: {} });
+          const v = res.verdict;
+          toast(`检查点验真完成：${v.verdict.toUpperCase()} (${v.passedChecks}/${v.totalChecks})`, v.verdict === 'red' ? 'danger' : 'ok');
+          await loadOverview({ quiet: true });
+          await loadTaskDetail(task.id, { keepRun: true, quiet: true });
+        } catch (err) {
+          toast(err.message || '独立验真失败', 'danger');
+        }
+      },
     }));
   }
   if (run.state === 'succeeded') {
@@ -539,14 +589,55 @@ function renderTimelineSection(run) {
   for (const ev of state.runEvents) {
     const isCkpt = ev.kind === 'checkpoint' && Boolean(ev.tree_sha);
     const ignored = ev.ignored_touched_json ? JSON.parse(ev.ignored_touched_json) : [];
+    let parsedPayload = null;
     let payloadPretty = '';
     if (ev.payload_json) {
       try {
-        payloadPretty = JSON.stringify(JSON.parse(ev.payload_json), null, 2);
+        parsedPayload = JSON.parse(ev.payload_json);
+        payloadPretty = JSON.stringify(parsedPayload, null, 2);
       } catch {
         payloadPretty = ev.payload_json;
       }
     }
+    const blobSha = (parsedPayload && parsedPayload.archived === true && typeof parsedPayload.blobSha === 'string')
+      ? parsedPayload.blobSha
+      : (ev.blob_sha || null);
+    const blobBytes = parsedPayload && typeof parsedPayload.bytes === 'number' ? parsedPayload.bytes : null;
+    const chunksMerged = parsedPayload && typeof parsedPayload.chunksMerged === 'number' ? parsedPayload.chunksMerged : null;
+    const fullBlobPre = blobSha ? el('pre', { class: 'timeline-payload hidden', dataset: { blobSha } }) : null;
+    let blobLoaded = false;
+    const expandBtn = blobSha
+      ? el('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          dataset: { action: 'expand-blob', blobSha },
+          text: '展开原文',
+          onClick: async (evt) => {
+            const btn = evt.currentTarget;
+            if (!fullBlobPre) return;
+            if (!fullBlobPre.classList.contains('hidden')) {
+              fullBlobPre.classList.add('hidden');
+              btn.textContent = '展开原文';
+              return;
+            }
+            if (!blobLoaded) {
+              btn.disabled = true;
+              try {
+                const res = await api(`/api/v1/blobs/${encodeURIComponent(blobSha)}`);
+                fullBlobPre.textContent = res.content ?? '';
+                blobLoaded = true;
+              } catch (err) {
+                toast(`读取归档原文失败：${err.message}`, 'danger');
+                return;
+              } finally {
+                btn.disabled = false;
+              }
+            }
+            fullBlobPre.classList.remove('hidden');
+            btn.textContent = '收起原文';
+          },
+        })
+      : null;
 
     const item = el('div', { class: `timeline-item${isCkpt ? ' timeline-item-checkpoint' : ''}` }, [
       el('div', { class: 'row-between' }, [
@@ -554,11 +645,21 @@ function renderTimelineSection(run) {
           el('span', { class: 'mono badge badge-neutral', text: `#${ev.seq}` }),
           el('strong', { class: 'mono', text: ev.kind }),
           evidenceBadge(ev.evidence_source),
+          chunksMerged && chunksMerged > 1
+            ? el('span', { class: 'badge badge-neutral mono', text: `合并 ×${chunksMerged}` })
+            : null,
+          blobSha
+            ? el('span', {
+                class: 'badge badge-info mono',
+                text: `archived · ${blobBytes !== null ? `${blobBytes}B · ` : ''}${shortSha(blobSha)}`,
+              })
+            : null,
           ev.tree_sha ? el('span', { class: 'badge badge-info mono', text: `tree:${shortSha(ev.tree_sha)}` }) : null,
           ignored.length > 0 ? el('span', { class: 'badge badge-danger', text: `ignored:${ignored.length}` }) : null,
         ]),
         el('div', { class: 'row' }, [
           el('span', { class: 'text-sm muted', text: formatTime(ev.created_at) }),
+          expandBtn,
           isCkpt
             ? el('button', {
                 type: 'button',
@@ -570,6 +671,7 @@ function renderTimelineSection(run) {
         ]),
       ]),
       payloadPretty ? el('pre', { class: 'timeline-payload', text: payloadPretty }) : null,
+      fullBlobPre,
     ]);
     list.appendChild(item);
   }

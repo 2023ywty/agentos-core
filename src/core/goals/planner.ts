@@ -91,7 +91,7 @@ async function gatherRepoContext(ledger: GitLedger, workspaceRoot: string, baseS
   return sections.join('\n');
 }
 
-function buildPlannerPrompt(params: GenerateGoalBlueprintParams, repoContext: string): string {
+export function buildPlannerPrompt(params: GenerateGoalBlueprintParams, repoContext: string): string {
   const tierRank = (tier?: string): number => (tier === 'local' ? 0 : tier === 'free' ? 1 : 2);
   const harnessList = [...params.availableHarnesses]
     .filter((h) => h.enabled)
@@ -136,14 +136,17 @@ function buildPlannerPrompt(params: GenerateGoalBlueprintParams, repoContext: st
     `## Goal Title\n${params.title}`,
     '',
     `## Goal Objective\n${params.objective}`,
+    '',
+    repoContext,
   );
+  // Keep dynamic blueprint drafts & user revision feedback AFTER the frozen base_sha repo context
+  // so iterative replanning maximizes provider KV prefix-cache hits.
   if (params.existingNodes && params.existingNodes.length > 0) {
     lines.push('', '## Previous Blueprint Draft', JSON.stringify(params.existingNodes, null, 2));
   }
   if (params.feedback && params.feedback.trim()) {
     lines.push('', `## User Revision Feedback\n${params.feedback.trim()}`);
   }
-  lines.push('', repoContext);
   return lines.join('\n');
 }
 

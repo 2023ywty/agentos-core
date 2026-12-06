@@ -30,7 +30,6 @@ import {
   APPLICATION_ID,
   assertStorageSchema,
   migrateSchema,
-  migrations,
   SCHEMA_VERSION,
 } from '../src/storage/schema.js';
 import { runGit } from '../src/workspace/safe-git.js';
@@ -49,23 +48,26 @@ async function initTempGitRepo(root: string): Promise<string> {
 }
 
 describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
-  it('upgrades a live v5 SQLite database to v6 (33 STRICT tables) without losing existing rows and enforces DAG edge invariants', () => {
-    assert.equal(SCHEMA_VERSION, 6);
+  it('initializes clean single-version v200 schema (33 STRICT tables), rejects legacy v5 DBs, and enforces DAG edge invariants', () => {
+    assert.equal(SCHEMA_VERSION, 200);
+    const legacy = new DatabaseSync(':memory:');
+    try {
+      legacy.exec(`PRAGMA user_version = 5; PRAGMA application_id = ${APPLICATION_ID};`);
+      assert.throws(() => migrateSchema(legacy), /Legacy AgentOS v1\.x/i);
+    } finally {
+      legacy.close();
+    }
+
     const db = new DatabaseSync(':memory:');
     try {
       db.exec('PRAGMA foreign_keys = ON;');
-      for (let i = 0; i < 5; i += 1) {
-        db.exec(migrations[i]!);
-        db.exec(`PRAGMA user_version = ${i + 1}`);
-      }
-      db.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+      migrateSchema(db);
+      assert.equal(assertStorageSchema(db), SCHEMA_VERSION);
+
       db.prepare(`
         INSERT INTO projects (id, slug, name, workspace_root, status, version, created_at, updated_at, truth_profile_json)
-        VALUES ('p-v5', 'p-v5', 'Existing v5 Project', '/tmp/v5', 'active', 3, 1000, 1000, '{"notifyMode":"all"}')
+        VALUES ('p-v5', 'p-v5', 'Clean v200 Project', '/tmp/v200', 'active', 3, 1000, 1000, '{"notifyMode":"all"}')
       `).run();
-
-      migrateSchema(db);
-      assert.equal(assertStorageSchema(db), 6);
 
       const countRow = db
         .prepare("SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -77,7 +79,7 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
         version: number;
         truth_profile_json: string;
       };
-      assert.equal(proj.name, 'Existing v5 Project');
+      assert.equal(proj.name, 'Clean v200 Project');
       assert.equal(proj.version, 3);
       assert.equal(proj.truth_profile_json, '{"notifyMode":"all"}');
 

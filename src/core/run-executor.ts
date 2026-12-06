@@ -5,13 +5,9 @@ import { sessionResourceKey, worktreeResourceKey } from '../domain/resource-key.
 import {
   currentEnvPlatform,
   type ApprovalRow,
-  type EvidenceSource,
-  type HarnessPolicy,
-  type RunEventKind,
   type SessionRow,
   type TaskRow,
   type TaskRunRow,
-  type TokenUsageSource,
   type WriteEnforcementMode,
 } from '../domain/types.js';
 import {
@@ -21,48 +17,23 @@ import {
   type RuntimeAdapterRegistry,
   type RuntimeStreamEvent,
 } from '../runtime/adapter.js';
+import { redactLogSecrets } from '../runtime/log-rotator.js';
 import type { EventLedger, SecurityAudit } from '../storage/audit.js';
+import type { BlobStore } from '../storage/blob-store.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ResourceLockManager } from '../storage/locks.js';
 import { parseProjectTruthProfile, type AgentRegistry, type HarnessRegistry, type ProjectRegistry } from '../storage/registries.js';
 import type { GitLedger } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
+import { RunEventWriter, type RunEventWriterOptions } from './event-writer.js';
 import { evaluateCapabilityGate } from './gates.js';
 import type { SchedulingPolicy } from './policy.js';
+import { computeRunCostMicroUsd, UsageAccumulator, type UsageSnapshot } from './run-accounting.js';
 import { computeTruthVerdict, evaluateChecksAgainstSnapshot } from './truth-grader.js';
 
+export { computeRunCostMicroUsd, type UsageSnapshot };
+
 const MAX_PARTIAL_SUMMARY_CHARS = 32_000;
-
-export interface UsageSnapshot {
-  tokenIn: number;
-  tokenOut: number;
-  tokenSource: TokenUsageSource | null;
-  costMicroUsd: number;
-}
-
-/**
- * Computes micro-USD cost honestly:
- * - Uses provider-reported `reportedCostMicroUsd` verbatim when > 0.
- * - Otherwise computes `round(tokenIn * inputUsdPer1M + tokenOut * outputUsdPer1M)`
- *   (exact because `1 USD = 1_000_000 micro-USD`, cancelling `/ 1_000_000`).
- * - Note: when `tokenSource === 'context-delta'`, this represents a single-window lower-bound estimate.
- */
-export function computeRunCostMicroUsd(
-  usage: { tokenIn: number; tokenOut: number; tokenSource: TokenUsageSource | null },
-  policy: HarnessPolicy,
-  reportedCostMicroUsd: number,
-): number {
-  if (reportedCostMicroUsd > 0) return Math.round(reportedCostMicroUsd);
-  if (usage.tokenSource === null) return 0;
-  const inRate = typeof policy.inputUsdPer1M === 'number' && Number.isFinite(policy.inputUsdPer1M) && policy.inputUsdPer1M >= 0
-    ? policy.inputUsdPer1M
-    : 0;
-  const outRate = typeof policy.outputUsdPer1M === 'number' && Number.isFinite(policy.outputUsdPer1M) && policy.outputUsdPer1M >= 0
-    ? policy.outputUsdPer1M
-    : 0;
-  if (inRate === 0 && outRate === 0) return 0;
-  return Math.max(0, Math.round(usage.tokenIn * inRate + usage.tokenOut * outRate));
-}
 
 interface PendingToolGate {
   approvalId: string;
@@ -80,6 +51,7 @@ interface ActiveExecution {
 
 export interface RunExecutorDeps {
   storage: StorageDatabase;
+  blobs: BlobStore;
   projects: ProjectRegistry;
   harnesses: HarnessRegistry;
   agents: AgentRegistry;
@@ -95,6 +67,7 @@ export interface RunExecutorDeps {
   lockLeaseMs: number;
   getTask: (id: string) => TaskRow;
   onRunSettled?: (runId: string) => void;
+  eventWriterOptions?: RunEventWriterOptions;
 }
 
 /**
@@ -105,9 +78,12 @@ export class RunExecutor {
   private readonly executions = new Map<string, ActiveExecution>();
   private readonly toolGates = new Map<string, PendingToolGate>();
   private readonly resumeQueue: Array<{ resolve: () => void; groupId: string | null }> = [];
+  private readonly eventWriter: RunEventWriter;
   private stopping = false;
 
-  constructor(private readonly deps: RunExecutorDeps) {}
+  constructor(private readonly deps: RunExecutorDeps) {
+    this.eventWriter = new RunEventWriter(deps.storage, deps.blobs, deps.now, deps.eventWriterOptions);
+  }
 
   isStopping(): boolean {
     return this.stopping;
@@ -171,6 +147,8 @@ export class RunExecutor {
       exec.abort.abort(new Error('ControlPlane shutting down'));
     }
     await Promise.allSettled([...this.executions.values()].map((e) => e.done));
+    this.eventWriter.flushAll();
+    this.eventWriter.dispose();
   }
 
   async waitForIdle(timeoutMs = 15_000): Promise<void> {
@@ -265,37 +243,11 @@ export class RunExecutor {
     }
   }
 
-  private nextEventSeq(runId: string): number {
-    const row = this.deps.storage.db
-      .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM task_run_events WHERE run_id = ?')
-      .get(runId) as { m: number };
-    return Number(row.m) + 1;
-  }
-
-  private appendRunEvent(
-    runId: string,
-    kind: RunEventKind,
-    evidenceSource: EvidenceSource,
-    payload: Record<string, unknown>,
-    options: { treeSha?: string | null; ignoredTouched?: string[] | null } = {},
-  ): number {
-    const seq = this.nextEventSeq(runId);
-    this.deps.storage.db.prepare(`
-      INSERT INTO task_run_events (
-        id, run_id, seq, kind, evidence_source, tree_sha, payload_json, ignored_touched_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      randomUUID(),
-      runId,
-      seq,
-      kind,
-      evidenceSource,
-      options.treeSha ?? null,
-      JSON.stringify(payload),
-      options.ignoredTouched ? JSON.stringify(options.ignoredTouched) : null,
-      this.deps.now(),
-    );
-    return seq;
+  private latestCheckpointTreeSha(runId: string): string | null {
+    const row = this.deps.storage.db.prepare(
+      "SELECT tree_sha FROM task_run_events WHERE run_id = ? AND kind = 'checkpoint' AND tree_sha IS NOT NULL ORDER BY seq DESC LIMIT 1",
+    ).get(runId) as { tree_sha: string } | undefined;
+    return row?.tree_sha ?? null;
   }
 
   private async executeRun(run: TaskRunRow, exec: ActiveExecution, signal: AbortSignal): Promise<void> {
@@ -346,17 +298,9 @@ export class RunExecutor {
     let wtToken = wtLock.token;
     let keepLocksSuspended = false;
 
-    // Hoisted so `catch` (timeout / failure / cancel) persists accumulated tokens, cost, and timeout checkpoints!
-    let providerTokenIn = 0;
-    let providerTokenOut = 0;
-    let hasProviderUsage = false;
-    let contextDeltaTokenIn = 0;
-    let contextDeltaTokenOut = 0;
-    let hasContextDeltaUsage = false;
-    let otherTokenIn = 0;
-    let otherTokenOut = 0;
-    let hasOtherUsage = false;
-    let costMicroUsd = 0;
+    // Hoisted so `catch` (timeout / failure / cancel) persists accumulated tokens, cache metrics, cost, and checkpoints.
+    const usageAcc = new UsageAccumulator();
+    let suspendedApprovalMs = 0;
     let toolCallCounter = 0;
     let prevCkptCommit = run.run_base;
     let baselineIgnored = new Set<string>();
@@ -364,30 +308,8 @@ export class RunExecutor {
     let writeEnforcement: WriteEnforcementMode | null = null;
     let pendingCkpt: Promise<void> = Promise.resolve();
 
-    const resolveUsageSummary = (): UsageSnapshot => {
-      // Authoritative provider billing usage (`_meta.usage`) supersedes estimated `context-delta` window deltas
-      // so dual-reporting adapters (e.g. CodeBuddy ACP) are never double-counted as `'mixed'`.
-      let base: { tokenIn: number; tokenOut: number; tokenSource: TokenUsageSource | null };
-      if (hasProviderUsage) {
-        base = { tokenIn: providerTokenIn, tokenOut: providerTokenOut, tokenSource: 'provider-usage' };
-      } else if (hasContextDeltaUsage && !hasOtherUsage) {
-        base = { tokenIn: contextDeltaTokenIn, tokenOut: contextDeltaTokenOut, tokenSource: 'context-delta' };
-      } else if (hasOtherUsage && !hasContextDeltaUsage) {
-        base = { tokenIn: otherTokenIn, tokenOut: otherTokenOut, tokenSource: 'mixed' };
-      } else if (hasContextDeltaUsage && hasOtherUsage) {
-        base = {
-          tokenIn: contextDeltaTokenIn + otherTokenIn,
-          tokenOut: contextDeltaTokenOut + otherTokenOut,
-          tokenSource: 'mixed',
-        };
-      } else {
-        base = { tokenIn: 0, tokenOut: 0, tokenSource: null };
-      }
-      return {
-        ...base,
-        costMicroUsd: computeRunCostMicroUsd(base, harness.policy, costMicroUsd),
-      };
-    };
+    const activeElapsedMs = (endTs: number): number =>
+      Math.max(0, endTs - startTs - suspendedApprovalMs);
 
     const leaseTimer = setInterval(() => {
       locks.renew(sessKey, run.id, sessToken, lockLeaseMs);
@@ -451,12 +373,12 @@ export class RunExecutor {
             project.workspace_root,
             session.worktree_path,
             run.id,
-            this.nextEventSeq(run.id),
+            this.eventWriter.nextSeq(run.id),
             prevCkptCommit,
             { baselineIgnored },
           );
           prevCkptCommit = ckpt.ckptCommitSha;
-          this.appendRunEvent(
+          this.eventWriter.append(
             run.id,
             'checkpoint',
             'client-executed',
@@ -494,6 +416,8 @@ export class RunExecutor {
           });
 
           // Release global concurrency slot while keeping session & worktree locks suspended!
+          // Exclude human review & slot re-acquisition wait time from execution `duration_ms`.
+          const waitStartTs = now();
           exec.holdsGlobalSlot = false;
           this.kick();
 
@@ -507,6 +431,7 @@ export class RunExecutor {
               this.resumeQueue.push({ resolve: resSlot, groupId: exec.groupId });
             });
           }
+          suspendedApprovalMs += Math.max(0, now() - waitStartTs);
           exec.holdsGlobalSlot = true;
 
           const resumedSess = locks.resume(sessKey, run.id, sessToken, lockLeaseMs);
@@ -527,7 +452,7 @@ export class RunExecutor {
           if (ev.nativeSessionId) {
             storage.db.prepare('UPDATE sessions SET native_session_id = ? WHERE id = ?').run(ev.nativeSessionId, session.id);
           }
-          this.appendRunEvent(run.id, 'started', 'client-executed', {
+          this.eventWriter.append(run.id, 'started', 'client-executed', {
             nativeSessionId: ev.nativeSessionId ?? null,
             measuredCapabilities: caps.measured,
             fsDelegate: caps.fsDelegate,
@@ -535,10 +460,10 @@ export class RunExecutor {
             writeEnforcement,
           });
         } else if (ev.kind === 'message') {
-          this.appendRunEvent(run.id, 'message', ev.evidenceSource ?? 'agent-claimed', { text: ev.textDelta });
+          this.eventWriter.appendMessageDelta(run.id, ev.evidenceSource ?? 'agent-claimed', ev.textDelta);
         } else if (ev.kind === 'tool_call') {
           toolCallCounter += 1;
-          this.appendRunEvent(run.id, 'tool_call', ev.evidenceSource, {
+          this.eventWriter.append(run.id, 'tool_call', ev.evidenceSource, {
             callId: ev.callId,
             toolName: ev.toolName,
             args: ev.args,
@@ -546,7 +471,7 @@ export class RunExecutor {
             withinScope: ev.withinScope ?? true,
           });
         } else if (ev.kind === 'tool_result') {
-          this.appendRunEvent(run.id, 'tool_result', ev.evidenceSource, {
+          this.eventWriter.append(run.id, 'tool_result', ev.evidenceSource, {
             callId: ev.callId,
             exitCode: ev.exitCode ?? null,
             outputSummary: ev.outputSummary,
@@ -557,12 +482,12 @@ export class RunExecutor {
                 project.workspace_root,
                 session.worktree_path,
                 run.id,
-                this.nextEventSeq(run.id),
+                this.eventWriter.nextSeq(run.id),
                 prevCkptCommit,
                 { baselineIgnored },
               );
               prevCkptCommit = snap.ckptCommitSha;
-              this.appendRunEvent(
+              this.eventWriter.append(
                 run.id,
                 'checkpoint',
                 'client-executed',
@@ -572,34 +497,21 @@ export class RunExecutor {
             }).catch(() => {});
           }
         } else if (ev.kind === 'verification') {
-          this.appendRunEvent(run.id, 'verification', ev.evidenceSource, {
+          this.eventWriter.append(run.id, 'verification', ev.evidenceSource, {
             command: ev.command,
             exitCode: ev.exitCode,
             outputSummary: ev.outputSummary,
           });
         } else if (ev.kind === 'policy_violation') {
           audit.denied('runtime', ev.operation, ev.denial, { runId: run.id });
-          this.appendRunEvent(run.id, 'error', 'client-executed', {
-            message: ev.message,
+          this.eventWriter.append(run.id, 'error', 'client-executed', {
+            message: redactLogSecrets(ev.message),
             denial: ev.denial,
             toolName: ev.toolName,
             callId: ev.callId ?? null,
           });
         } else if (ev.kind === 'usage') {
-          costMicroUsd += ev.costMicroUsd ?? 0;
-          if (ev.source === 'provider-usage') {
-            hasProviderUsage = true;
-            providerTokenIn += ev.tokenIn;
-            providerTokenOut += ev.tokenOut;
-          } else if (ev.source === 'context-delta') {
-            hasContextDeltaUsage = true;
-            contextDeltaTokenIn += ev.tokenIn;
-            contextDeltaTokenOut += ev.tokenOut;
-          } else {
-            hasOtherUsage = true;
-            otherTokenIn += ev.tokenIn;
-            otherTokenOut += ev.tokenOut;
-          }
+          usageAcc.record(ev);
         }
       };
 
@@ -647,12 +559,12 @@ export class RunExecutor {
         for (const edit of edits) {
           checkPathScope(edit.path, allowedPaths, 'byte-review');
         }
-        const usageSummary = resolveUsageSummary();
+        const usageSummary = usageAcc.snapshot(harness.policy);
         // Zero-change proposal or read-only artifact report: complete directly into review_required without empty approval!
         if (edits.length === 0) {
           const endTs = now();
           storage.transaction(() => {
-            this.appendRunEvent(
+            this.eventWriter.append(
               run.id,
               'terminal',
               'client-executed',
@@ -662,15 +574,21 @@ export class RunExecutor {
             storage.db.prepare(`
               UPDATE task_runs
               SET state = 'succeeded', result_tree_sha = NULL, summary = ?,
-                  ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
+                  ended_at = ?, duration_ms = ?,
+                  token_in = ?, token_out = ?, token_source = ?,
+                  prompt_cache_hit_tokens = ?, prompt_cache_miss_tokens = ?, cache_write_tokens = ?,
+                  cost_micro_usd = ?
               WHERE id = ?
             `).run(
               output.summary,
               endTs,
-              endTs - startTs,
+              activeElapsedMs(endTs),
               usageSummary.tokenIn,
               usageSummary.tokenOut,
               usageSummary.tokenSource,
+              usageSummary.promptCacheHitTokens,
+              usageSummary.promptCacheMissTokens,
+              usageSummary.cacheWriteTokens,
               usageSummary.costMicroUsd,
               run.id,
             );
@@ -709,11 +627,25 @@ export class RunExecutor {
             JSON.stringify(proposalPayload),
             ts + approvalTtlMs,
           );
+          this.eventWriter.flush(run.id);
           storage.db.prepare(`
             UPDATE task_runs
-            SET state = 'waiting_approval', summary = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
+            SET state = 'waiting_approval', summary = ?,
+                token_in = ?, token_out = ?, token_source = ?,
+                prompt_cache_hit_tokens = ?, prompt_cache_miss_tokens = ?, cache_write_tokens = ?,
+                cost_micro_usd = ?
             WHERE id = ?
-          `).run(output.summary, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, usageSummary.costMicroUsd, run.id);
+          `).run(
+            output.summary,
+            usageSummary.tokenIn,
+            usageSummary.tokenOut,
+            usageSummary.tokenSource,
+            usageSummary.promptCacheHitTokens,
+            usageSummary.promptCacheMissTokens,
+            usageSummary.cacheWriteTokens,
+            usageSummary.costMicroUsd,
+            run.id,
+          );
           storage.db.prepare("UPDATE tasks SET state = 'waiting_approval', version = version + 1 WHERE id = ?").run(task.id);
           locks.suspend(sessKey, run.id, sessToken, approvalTtlMs + 60_000);
           locks.suspend(wtKey, run.id, wtToken, approvalTtlMs + 60_000);
@@ -738,7 +670,7 @@ export class RunExecutor {
         project.workspace_root,
         session.worktree_path,
         run.id,
-        this.nextEventSeq(run.id),
+        this.eventWriter.nextSeq(run.id),
         prevCkptCommit,
         { baselineIgnored },
       );
@@ -846,7 +778,7 @@ export class RunExecutor {
       const endTs = now();
 
       storage.transaction(() => {
-        this.appendRunEvent(
+        this.eventWriter.append(
           run.id,
           'terminal',
           'client-executed',
@@ -857,13 +789,29 @@ export class RunExecutor {
           },
           { treeSha: finalSnap.treeSha, ignoredTouched: finalSnap.ignoredTouched },
         );
-        const usageSummary = resolveUsageSummary();
+        const usageSummary = usageAcc.snapshot(harness.policy);
         storage.db.prepare(`
           UPDATE task_runs
           SET state = 'succeeded', result_tree_sha = ?, summary = ?,
-              ended_at = ?, duration_ms = ?, token_in = ?, token_out = ?, token_source = ?, cost_micro_usd = ?
+              ended_at = ?, duration_ms = ?,
+              token_in = ?, token_out = ?, token_source = ?,
+              prompt_cache_hit_tokens = ?, prompt_cache_miss_tokens = ?, cache_write_tokens = ?,
+              cost_micro_usd = ?
           WHERE id = ?
-        `).run(finalSnap.treeSha, output.summary, endTs, endTs - startTs, usageSummary.tokenIn, usageSummary.tokenOut, usageSummary.tokenSource, usageSummary.costMicroUsd, run.id);
+        `).run(
+          finalSnap.treeSha,
+          output.summary,
+          endTs,
+          activeElapsedMs(endTs),
+          usageSummary.tokenIn,
+          usageSummary.tokenOut,
+          usageSummary.tokenSource,
+          usageSummary.promptCacheHitTokens,
+          usageSummary.promptCacheMissTokens,
+          usageSummary.cacheWriteTokens,
+          usageSummary.costMicroUsd,
+          run.id,
+        );
         storage.db.prepare(
           "UPDATE tasks SET state = 'review_required', version = version + 1 WHERE id = ?",
         ).run(task.id);
@@ -933,8 +881,9 @@ export class RunExecutor {
       const partialSummary = typeof rawPartial === 'string' && rawPartial.trim()
         ? rawPartial.trim().slice(0, MAX_PARTIAL_SUMMARY_CHARS)
         : null;
-      const msg = error instanceof Error ? error.message.slice(0, 500) : String(error);
-      const usageSummary = resolveUsageSummary();
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      const msg = redactLogSecrets(rawMsg).slice(0, 500);
+      const usageSummary = usageAcc.snapshot(harness.policy);
 
       if (isRuntimeTimeoutError(error)) {
         let timeoutTreeSha: string | null = null;
@@ -945,13 +894,13 @@ export class RunExecutor {
               project.workspace_root,
               session.worktree_path,
               run.id,
-              this.nextEventSeq(run.id),
+              this.eventWriter.nextSeq(run.id),
               prevCkptCommit,
               { baselineIgnored },
             );
             prevCkptCommit = snap.ckptCommitSha;
             timeoutTreeSha = snap.treeSha;
-            this.appendRunEvent(
+            this.eventWriter.append(
               run.id,
               'checkpoint',
               'client-executed',
@@ -964,19 +913,65 @@ export class RunExecutor {
               { treeSha: snap.treeSha, ignoredTouched: snap.ignoredTouched },
             );
           } catch {
-            // Preserve original timeout error if final snapshot capture fails
+            timeoutTreeSha = this.latestCheckpointTreeSha(run.id);
           }
         }
-        this.cancelOrInterruptRun(run, 'interrupted', msg, startTs, partialSummary, usageSummary, timeoutTreeSha, {
-          isTimeout: true,
-          timeoutKind: error.timeoutKind,
-        });
+        this.cancelOrInterruptRun(
+          run,
+          'interrupted',
+          msg,
+          startTs,
+          suspendedApprovalMs,
+          partialSummary,
+          usageSummary,
+          timeoutTreeSha,
+          { isTimeout: true, timeoutKind: error.timeoutKind },
+        );
       } else if (signal.aborted) {
-        this.cancelOrInterruptRun(run, this.stopping ? 'interrupted' : 'cancelled', msg, startTs, partialSummary, usageSummary);
+        let abortTreeSha: string | null = null;
+        await pendingCkpt.catch(() => {});
+        if (worktreeReady && writeEnforcement !== 'readonly-proposal') {
+          try {
+            const snap = await ledger.captureSnapshot(
+              project.workspace_root,
+              session.worktree_path,
+              run.id,
+              this.eventWriter.nextSeq(run.id),
+              prevCkptCommit,
+              { baselineIgnored },
+            );
+            prevCkptCommit = snap.ckptCommitSha;
+            abortTreeSha = snap.treeSha;
+            this.eventWriter.append(
+              run.id,
+              'checkpoint',
+              'client-executed',
+              {
+                ckptCommitSha: snap.ckptCommitSha,
+                refName: snap.refName,
+                trigger: this.stopping ? 'shutdown' : 'abort',
+              },
+              { treeSha: snap.treeSha, ignoredTouched: snap.ignoredTouched },
+            );
+          } catch {
+            abortTreeSha = this.latestCheckpointTreeSha(run.id);
+          }
+        }
+        this.cancelOrInterruptRun(
+          run,
+          this.stopping ? 'interrupted' : 'cancelled',
+          msg,
+          startTs,
+          suspendedApprovalMs,
+          partialSummary,
+          usageSummary,
+          abortTreeSha,
+        );
       } else {
-        this.failRun(run, msg, startTs, partialSummary, usageSummary);
+        this.failRun(run, msg, startTs, partialSummary, usageSummary, suspendedApprovalMs);
       }
     } finally {
+      this.eventWriter.flush(run.id);
       clearInterval(leaseTimer);
       if (!keepLocksSuspended) {
         locks.release(sessKey, run.id, sessToken);
@@ -1038,7 +1033,7 @@ export class RunExecutor {
         project.workspace_root,
         session.worktree_path,
         run.id,
-        this.nextEventSeq(run.id),
+        this.eventWriter.nextSeq(run.id),
         run.run_base,
         { baselineIgnored },
       );
@@ -1051,7 +1046,7 @@ export class RunExecutor {
         if (Number(consumed.changes) !== 1) {
           throw new CoreError(409, 'Approval expired before consumption', 'approval_scope');
         }
-        this.appendRunEvent(
+        this.eventWriter.append(
           run.id,
           'terminal',
           'client-executed',
@@ -1076,12 +1071,14 @@ export class RunExecutor {
       if (error instanceof CoreError && error.denial) {
         audit.denied('runtime', 'apply_proposal', error.denial, { runId: run.id });
       }
-      const msg = error instanceof Error ? error.message.slice(0, 500) : String(error);
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      const msg = redactLogSecrets(rawMsg).slice(0, 500);
       storage.transaction(() => {
         storage.db.prepare("UPDATE approvals SET state = 'failed' WHERE id = ? AND state = 'consuming'").run(approvalId);
         this.failRun(run, msg, startTs);
       });
     } finally {
+      this.eventWriter.flush(run.id);
       if (sessToken) locks.release(sessKey, run.id, sessToken);
       if (wtToken) locks.release(wtKey, run.id, wtToken);
     }
@@ -1093,13 +1090,16 @@ export class RunExecutor {
     startTs: number,
     partialSummary: string | null = null,
     usage: UsageSnapshot | null = null,
+    suspendedApprovalMs = 0,
   ): void {
     const { storage, events, now } = this.deps;
     const ts = now();
-    const hasUsage = Boolean(usage && usage.tokenSource !== null);
+    const safeMsg = redactLogSecrets(message).slice(0, 500);
+    const hasUsage = Boolean(usage && (usage.tokenSource !== null || usage.costMicroUsd !== null));
+    const latestTree = this.latestCheckpointTreeSha(run.id);
     storage.transaction(() => {
-      this.appendRunEvent(run.id, 'error', 'client-executed', {
-        message,
+      this.eventWriter.append(run.id, 'error', 'client-executed', {
+        message: safeMsg,
         ...(partialSummary ? { partialSummary } : {}),
       });
       storage.db.prepare(`
@@ -1107,21 +1107,29 @@ export class RunExecutor {
         SET state = 'failed',
             error = ?,
             summary = COALESCE(?, summary),
+            result_tree_sha = COALESCE(?, result_tree_sha),
             ended_at = ?,
             duration_ms = ?,
             token_in = COALESCE(?, token_in),
             token_out = COALESCE(?, token_out),
             token_source = COALESCE(?, token_source),
+            prompt_cache_hit_tokens = COALESCE(?, prompt_cache_hit_tokens),
+            prompt_cache_miss_tokens = COALESCE(?, prompt_cache_miss_tokens),
+            cache_write_tokens = COALESCE(?, cache_write_tokens),
             cost_micro_usd = COALESCE(?, cost_micro_usd)
         WHERE id = ?
       `).run(
-        message,
+        safeMsg,
         partialSummary,
+        latestTree,
         ts,
-        ts - startTs,
+        Math.max(0, ts - startTs - suspendedApprovalMs),
         hasUsage ? usage!.tokenIn : null,
         hasUsage ? usage!.tokenOut : null,
         hasUsage ? usage!.tokenSource : null,
+        usage?.promptCacheHitTokens ?? null,
+        usage?.promptCacheMissTokens ?? null,
+        usage?.cacheWriteTokens ?? null,
         hasUsage ? usage!.costMicroUsd : null,
         run.id,
       );
@@ -1131,7 +1139,7 @@ export class RunExecutor {
         projectId: run.project_id,
         taskId: run.task_id,
         runId: run.id,
-        payload: { message, hasPartialSummary: Boolean(partialSummary) },
+        payload: { message: safeMsg, hasPartialSummary: Boolean(partialSummary) },
       });
     });
   }
@@ -1141,6 +1149,7 @@ export class RunExecutor {
     state: 'cancelled' | 'interrupted',
     message: string,
     startTs: number,
+    suspendedApprovalMs = 0,
     partialSummary: string | null = null,
     usage: UsageSnapshot | null = null,
     resultTreeSha: string | null = null,
@@ -1148,10 +1157,18 @@ export class RunExecutor {
   ): void {
     const { storage, events, now } = this.deps;
     const ts = now();
-    const hasUsage = Boolean(usage && usage.tokenSource !== null);
+    const safeMsg = redactLogSecrets(message).slice(0, 500);
+    const hasUsage = Boolean(usage && (usage.tokenSource !== null || usage.costMicroUsd !== null));
+    const isInterrupted = state === 'interrupted';
+    // Shutdown/crash interrupts never backfill `duration_ms`; live timeouts record active elapsed time
+    // while permanently marking `interrupted = 1` so latency averages still exclude them.
+    const durationMs = isInterrupted && !extra.isTimeout
+      ? null
+      : Math.max(0, ts - startTs - suspendedApprovalMs);
+    const preservedTree = resultTreeSha ?? this.latestCheckpointTreeSha(run.id);
     storage.transaction(() => {
-      this.appendRunEvent(run.id, 'error', 'client-executed', {
-        message,
+      this.eventWriter.append(run.id, 'error', 'client-executed', {
+        message: safeMsg,
         state,
         ...(extra.isTimeout ? { isTimeout: true, timeoutKind: extra.timeoutKind ?? 'wall' } : {}),
         ...(partialSummary ? { partialSummary } : {}),
@@ -1159,6 +1176,7 @@ export class RunExecutor {
       storage.db.prepare(`
         UPDATE task_runs
         SET state = ?,
+            interrupted = CASE WHEN ? = 1 THEN 1 ELSE interrupted END,
             error = ?,
             summary = COALESCE(?, summary),
             result_tree_sha = COALESCE(?, result_tree_sha),
@@ -1167,18 +1185,25 @@ export class RunExecutor {
             token_in = COALESCE(?, token_in),
             token_out = COALESCE(?, token_out),
             token_source = COALESCE(?, token_source),
+            prompt_cache_hit_tokens = COALESCE(?, prompt_cache_hit_tokens),
+            prompt_cache_miss_tokens = COALESCE(?, prompt_cache_miss_tokens),
+            cache_write_tokens = COALESCE(?, cache_write_tokens),
             cost_micro_usd = COALESCE(?, cost_micro_usd)
         WHERE id = ?
       `).run(
         state,
-        message,
+        isInterrupted ? 1 : 0,
+        safeMsg,
         partialSummary,
-        resultTreeSha,
+        preservedTree,
         ts,
-        ts - startTs,
+        durationMs,
         hasUsage ? usage!.tokenIn : null,
         hasUsage ? usage!.tokenOut : null,
         hasUsage ? usage!.tokenSource : null,
+        usage?.promptCacheHitTokens ?? null,
+        usage?.promptCacheMissTokens ?? null,
+        usage?.cacheWriteTokens ?? null,
         hasUsage ? usage!.costMicroUsd : null,
         run.id,
       );
@@ -1190,10 +1215,10 @@ export class RunExecutor {
         taskId: run.task_id,
         runId: run.id,
         payload: {
-          message,
+          message: safeMsg,
           ...(extra.isTimeout ? { isTimeout: true, timeoutKind: extra.timeoutKind ?? 'wall' } : {}),
           ...(partialSummary ? { hasPartialSummary: true } : {}),
-          ...(resultTreeSha ? { treeSha: resultTreeSha } : {}),
+          ...(preservedTree ? { treeSha: preservedTree } : {}),
         },
       });
     });
