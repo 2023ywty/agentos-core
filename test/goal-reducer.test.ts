@@ -722,12 +722,149 @@ describe('v1.2-a: Goal Team Reduce Merge, Conflict Resolution, Total Truth & Fei
         const conflictCard = sentCards.find((c) => c.title.includes('合并冲突'));
         assert.ok(conflictCard);
         assert.equal(conflictCard.hasButton, false, 'Conflict card must be read-only on mobile');
+
+        // Regression: suppress child `run.failed` & `run.interrupted` cards even when critical node is `failed` or `running`
+        const gChildFail = await core.goals.createGoal({
+          projectId: project.id,
+          title: 'Child Failure Suppress Goal',
+          objective: 'Ensure no duplicate child failure cards',
+          nodes: [
+            { nodeKey: 'crit', title: 'Critical Node', objective: 'x', outputMode: 'artifact', criticality: 'critical', harnessId: 'h-ok' },
+          ],
+        });
+        const critNode = gChildFail.nodes[0]!;
+        const fakeTask = await core.submitTask(
+          { projectId: project.id, title: 'child crit task', description: 'x', acceptance: 'x', acceptanceKind: 'evidence-review', paths: [], harnessId: 'h-ok' },
+          'goal-suppress-child-fail-test',
+        );
+        storage.db.prepare("UPDATE goal_nodes SET task_id = ?, latest_run_id = ?, state = 'failed' WHERE id = ?")
+          .run(fakeTask.taskId, fakeTask.runId, critNode.id);
+        storage.db.prepare("UPDATE goals SET state = 'partial_failed' WHERE id = ?").run(gChildFail.goal.id);
+        core.events.emit({ type: 'run.interrupted', projectId: project.id, taskId: fakeTask.taskId, runId: fakeTask.runId, payload: { message: 'idle timeout' } });
+        core.events.emit({ type: 'run.failed', projectId: project.id, taskId: fakeTask.taskId, runId: fakeTask.runId, payload: { message: 'ECONNREFUSED' } });
+        core.events.emit({ type: 'goal.partial_failed', projectId: project.id, payload: { goalId: gChildFail.goal.id, failedNodes: ['crit(transient)'], succeeded: 0, total: 1 } });
+
+        sentCards.length = 0;
+        await feishu.flushOutbox();
+        assert.ok(!sentCards.some((c) => c.title.includes('任务执行失败') || c.title.includes('任务已中断')), 'Goal child run.failed/run.interrupted must be suppressed');
+        assert.ok(sentCards.some((c) => c.title.includes('异常') || c.title.includes('部分失败')), 'Goal-level partial_failed card must still be sent');
       } finally {
         await core.shutdown();
         storage.close();
       }
     } finally {
       await new Promise<void>((r) => mockFeishu.close(() => r()));
+      rmTemp(root);
+    }
+  });
+
+  it('preserves ai_resolve tree SHA when a later node merges cleanly, rolls back fixGoalTruth on throw, and clears stale totalTruth when all workspace nodes are excluded', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentos-v12a-reg-'));
+    try {
+      const repo = await initTempGitRepo(root);
+      const storage = openStorage(join(root, 'data'));
+      const fake = new FakeDeterministicAdapter();
+      fake.setHarnessScript('h-1', {
+        summary: 'Edit shared v1',
+        steps: [{ op: 'write_file', path: 'shared.mjs', content: 'export const tag = "one";\nexport const count = 1;\n' }],
+      });
+      fake.setHarnessScript('h-2', {
+        summary: 'Edit shared v2',
+        steps: [{ op: 'write_file', path: 'shared.mjs', content: 'export const tag = "two";\nexport const count = 2;\n' }],
+      });
+      fake.setHarnessScript('h-3', {
+        summary: 'Add extra.mjs cleanly',
+        steps: [{ op: 'write_file', path: 'extra.mjs', content: 'export const extra = true;\n' }],
+      });
+      fake.setHarnessScript('h-res', {
+        summary: 'Resolve shared.mjs cleanly',
+        steps: [{ op: 'write_file', path: 'shared.mjs', content: 'export const tag = "one+two";\nexport const count = 3;\n' }],
+      });
+      const adapters = new RuntimeAdapterRegistry();
+      adapters.register(fake);
+      const core = new ControlPlane(storage, adapters, { allowedRoots: [root], maxConcurrentRuns: 4 });
+      core.start();
+      try {
+        const project = await core.registerProject(repo, 'reg-proj');
+        core.updateProjectTruthProfile(project.id, project.version, { checks: [{ kind: 'no_ignored_touched' }] });
+        for (const id of ['h-1', 'h-2', 'h-3', 'h-res']) {
+          core.harnesses.create({
+            id,
+            adapterKind: 'fake',
+            name: id,
+            binOrUrl: 'fake',
+            policy: { pricingTier: 'free' },
+          });
+        }
+
+        const created = await core.goals.createGoal({
+          projectId: project.id,
+          title: 'Multi-node AI Resolve + Clean Tail',
+          objective: 'Test audit SHA preservation and rollback invariants',
+          resolverHarnessId: 'h-res',
+          budget: { maxConflictResolveRounds: 1 },
+          nodes: [
+            { nodeKey: 'n1', title: 'One', objective: 'x', outputMode: 'workspace', criticality: 'critical', harnessId: 'h-1' },
+            { nodeKey: 'n2', title: 'Two', objective: 'x', outputMode: 'workspace', criticality: 'critical', harnessId: 'h-2' },
+            { nodeKey: 'n3', title: 'Three', objective: 'x', outputMode: 'workspace', criticality: 'optional', harnessId: 'h-3' },
+          ],
+        });
+        await core.goals.approveAndStart(created.goal.id, created.goal.version);
+        const settled = await core.goals.waitForGoalSettled(created.goal.id, 15_000);
+        assert.equal(settled.goal.state, 'review_required');
+        assert.ok(settled.goal.merged_tree_sha);
+
+        const aiAtt = settled.mergeAttempts.find((a) => a.strategy === 'ai_resolve' && a.state === 'succeeded');
+        const finalDetAtt = settled.mergeAttempts[settled.mergeAttempts.length - 1]!;
+        assert.ok(aiAtt?.result_tree_sha, 'ai_resolve attempt should exist');
+        assert.equal(finalDetAtt.strategy, 'deterministic');
+        assert.equal(finalDetAtt.result_tree_sha, settled.goal.merged_tree_sha);
+        assert.notEqual(
+          aiAtt!.result_tree_sha,
+          settled.goal.merged_tree_sha,
+          'ai_resolve tree SHA must remain the post-n2 snapshot, not overwritten by post-n3 final tree',
+        );
+        assert.equal(await core.ledger.readFileFromTree(repo, aiAtt!.result_tree_sha!, 'extra.mjs'), null);
+        assert.ok((await core.ledger.readFileFromTree(repo, settled.goal.merged_tree_sha!, 'extra.mjs'))?.includes('extra = true'));
+
+        // Regression: fixGoalTruth throwing mid-flight rolls back goal to review_required & attempt to failed
+        const origSubmit = core.submitTask.bind(core);
+        const prevTree = settled.goal.merged_tree_sha!;
+        core.submitTask = async () => {
+          throw new Error('simulated submitTask failure');
+        };
+        await assert.rejects(
+          () => core.goals.fixGoalTruth(created.goal.id, { harnessId: 'h-res' }),
+          /simulated submitTask failure/,
+        );
+        core.submitTask = origSubmit;
+
+        const afterThrow = core.goals.getGoalDetail(created.goal.id);
+        assert.equal(afterThrow.goal.state, 'review_required');
+        assert.equal(afterThrow.goal.merged_tree_sha, prevTree);
+        assert.equal(
+          afterThrow.mergeAttempts.filter((a) => a.state === 'running').length,
+          0,
+          'No dangling running merge attempt after fixGoalTruth throw',
+        );
+        const failedFix = afterThrow.mergeAttempts[afterThrow.mergeAttempts.length - 1]!;
+        assert.equal(failedFix.state, 'failed');
+        assert.equal(failedFix.parsedDetail?.phase, 'semantic_fix');
+
+        // Regression: excluding all workspace nodes clears merged_tree_sha AND stale totalTruth / mergedChangedFiles
+        const afterExcludeAll = await core.goals.reduceGoal(created.goal.id, {
+          excludeNodeIds: settled.nodes.map((n) => n.id),
+        });
+        assert.equal(afterExcludeAll.goal.merged_tree_sha, null);
+        assert.equal(afterExcludeAll.totalTruth, null);
+        assert.deepEqual(afterExcludeAll.mergedChangedFiles, []);
+        const diffView = await core.goals.getGoalDiff(created.goal.id);
+        assert.equal(diffView.totalTruth, null);
+      } finally {
+        await core.shutdown();
+        storage.close();
+      }
+    } finally {
       rmTemp(root);
     }
   });

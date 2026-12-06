@@ -59,7 +59,9 @@ export function deriveDetailReduceFields(
   excludedNodeIds: string[];
   hasWorkspaceChanges: boolean;
 } {
-  const totalTruth = [...mergeAttempts].reverse().find((a) => a.parsedDetail?.totalTruth)?.parsedDetail?.totalTruth ?? null;
+  const totalTruth = goal.merged_tree_sha
+    ? ([...mergeAttempts].reverse().find((a) => a.parsedDetail?.totalTruth?.treeSha === goal.merged_tree_sha)?.parsedDetail?.totalTruth ?? null)
+    : null;
   const writeEnforcement = totalTruth?.writeEnforcement
     ?? [...mergeAttempts].reverse().find((a) => a.parsedDetail?.writeEnforcement)?.parsedDetail?.writeEnforcement
     ?? null;

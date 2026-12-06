@@ -157,19 +157,24 @@ export async function runGoalTruthFix(params: {
     ...(options.instruction?.trim() ? ['', '## Additional Owner Guidance', options.instruction.trim()] : []),
   ].join('\n');
 
-  core.storage.db.prepare(
+  const entered = core.storage.db.prepare(
     "UPDATE goals SET state = 'reducing', error = NULL, version = version + 1 WHERE id = ? AND state = 'review_required'",
   ).run(goalId);
+  if (Number(entered.changes) !== 1) {
+    throw new CoreError(409, `Goal ${goalId.slice(0, 8)} changed state concurrently`);
+  }
 
   reducingGoals.add(goalId);
+  let activeRecId: string | null = null;
+  const initDetail: GoalMergeAttemptDetail = {
+    phase: 'semantic_fix',
+    resolverHarnessId: fixer.harnessId,
+    writeEnforcement: prevWe,
+    message: `Manual semantic truth-fix dispatched via ${fixer.harnessId}`,
+  };
   try {
-    const initDetail: GoalMergeAttemptDetail = {
-      phase: 'semantic_fix',
-      resolverHarnessId: fixer.harnessId,
-      writeEnforcement: prevWe,
-      message: `Manual semantic truth-fix dispatched via ${fixer.harnessId}`,
-    };
     const rec = insertMergeAttempt(core, now, goalId, 'ai_resolve', 'running', [], null, initDetail);
+    activeRecId = rec.id;
     const fixBaseCommit = await core.ledger.createSyntheticCommit(
       project.workspace_root, baseMergedTree, goal.base_sha, `agentos: truth-fix base r${rec.round}`,
     );
@@ -199,11 +204,13 @@ export async function runGoalTruthFix(params: {
     const curGoal = readGoalOrThrow(core, goalId);
     if (curGoal.state !== 'reducing') {
       updateMergeAttempt(core, rec.id, 'failed', null, { ...initDetail, message: 'Goal stopped during semantic truth-fix' });
+      activeRecId = null;
       return getGoalDetail(goalId);
     }
     if (settled.state !== 'succeeded' || !settled.result_tree_sha) {
       const errMsg = settled.error ?? `Truth-fix run ended in state=${settled.state}`;
       updateMergeAttempt(core, rec.id, 'failed', baseMergedTree, { ...initDetail, message: errMsg });
+      activeRecId = null;
       core.storage.db.prepare(
         "UPDATE goals SET state = 'review_required', error = ?, version = version + 1 WHERE id = ? AND state = 'reducing'",
       ).run(errMsg.slice(0, 500), goalId);
@@ -229,6 +236,7 @@ export async function runGoalTruthFix(params: {
       totalTruth,
       message: `Semantic truth-fix via ${fixer.harnessId}: ${totalTruth.verdict} (${totalTruth.passedChecks}/${totalTruth.totalChecks})`,
     });
+    activeRecId = null;
 
     const hasDegraded = nodes.some((n) => n.state === 'degraded' || n.state === 'blocked_safety');
     const hasSkippedCritical = nodes.some((n) => n.state === 'skipped' && n.criticality === 'critical');
@@ -269,6 +277,18 @@ export async function runGoalTruthFix(params: {
     });
 
     return getGoalDetail(goalId);
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (activeRecId) {
+      updateMergeAttempt(core, activeRecId, 'failed', baseMergedTree, {
+        ...initDetail,
+        message: `Truth-fix aborted: ${errMsg}`.slice(0, 500),
+      });
+    }
+    core.storage.db.prepare(
+      "UPDATE goals SET state = 'review_required', error = ?, version = version + 1 WHERE id = ? AND state = 'reducing'",
+    ).run(`Truth-fix failed: ${errMsg}`.slice(0, 500), goalId);
+    throw err;
   } finally {
     reducingGoals.delete(goalId);
   }
@@ -318,7 +338,9 @@ export async function readGoalDiff(core: ControlPlane, goalId: string): Promise<
   const goal = readGoalOrThrow(core, goalId);
   const project = core.projects.get(goal.project_id);
   const mergeAttempts = readGoalMergeAttempts(core, goalId);
-  const totalTruth = [...mergeAttempts].reverse().find((a) => a.parsedDetail?.totalTruth)?.parsedDetail?.totalTruth ?? null;
+  const totalTruth = goal.merged_tree_sha
+    ? ([...mergeAttempts].reverse().find((a) => a.parsedDetail?.totalTruth?.treeSha === goal.merged_tree_sha)?.parsedDetail?.totalTruth ?? null)
+    : null;
   const writeEnforcement = totalTruth?.writeEnforcement
     ?? [...mergeAttempts].reverse().find((a) => a.parsedDetail?.writeEnforcement)?.parsedDetail?.writeEnforcement
     ?? null;

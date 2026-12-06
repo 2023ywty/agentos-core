@@ -556,7 +556,7 @@ export function renderGoalDeliverySection(detail) {
             try {
               await api(`/api/v1/goals/${encodeURIComponent(goal.id)}/verify`, { method: 'POST', body: {} });
               toast('已完成项目级总真值复检', 'ok');
-              await loadGoalDetail(goal.id);
+              await Promise.all([loadGoalDetail(goal.id), loadOverview({ quiet: true })]);
             } catch (err) {
               toast(`重新验真失败: ${err.message}`, 'danger');
             }

@@ -266,6 +266,13 @@ export class GoalReducer {
     if (!entered) throw new CoreError(409, `Goal ${goalId.slice(0, 8)} changed state concurrently`);
 
     this.reducingGoals.add(goalId);
+    let activeAttempt: {
+      id: string;
+      round: number;
+      detail: GoalMergeAttemptDetail;
+      node: GoalNodeRow;
+      conflicts: readonly GoalConflictItem[];
+    } | null = null;
     try {
       const allowPrefixes = collectAllowedIgnoredPrefixes(profile.checks);
       const excludedNodeIds = collectExcludedNodeIds(nodes);
@@ -275,6 +282,7 @@ export class GoalReducer {
       let writeEnforcement: WriteEnforcementMode = 'client-fenced';
       let aiRoundsThisPass = 0;
       let lastRoundId: string | null = null;
+      let lastRoundTreeSha: string | null = null;
       let lastRoundDetail: GoalMergeAttemptDetail | null = null;
       let remainingResolutions = [...(options.resolutions ?? [])];
 
@@ -323,6 +331,7 @@ export class GoalReducer {
           accumTreeSha = workingConflictTree;
           mergedNodes.push(node);
           lastRoundId = rec.id;
+          lastRoundTreeSha = workingConflictTree;
           lastRoundDetail = detail;
           continue;
         }
@@ -383,6 +392,7 @@ export class GoalReducer {
             writeEnforcement, message: `AI conflict resolution round ${aiTry}/${roundLimit} using ${resolver.harnessId}`,
           };
           const aiRec = insertMergeAttempt(core, now, goalId, 'ai_resolve', 'running', conflictPaths, null, aiInitDetail);
+          activeAttempt = { id: aiRec.id, round: aiRec.round, detail: aiInitDetail, node, conflicts: unresolved };
           lastFailedRound = aiRec.round;
 
           const instruction = buildConflictInstruction(goal, node, mergedNodes, unresolved, aiRec.round, prevFailure, options.instruction);
@@ -400,6 +410,7 @@ export class GoalReducer {
           resolverRunIds.push(outcome.runId);
           if (readGoalOrThrow(core, goalId).state !== 'reducing') {
             updateMergeAttempt(core, aiRec.id, 'failed', null, { ...aiInitDetail, message: 'Goal stopped during AI conflict resolution' });
+            activeAttempt = null;
             return getGoalDetail(goalId);
           }
 
@@ -413,10 +424,12 @@ export class GoalReducer {
               message: `Resolved ${conflictPaths.length} conflict file(s) via ${resolver.harnessId} (round ${aiTry}/${roundLimit})`,
             };
             updateMergeAttempt(core, aiRec.id, 'succeeded', outcome.resolvedTreeSha, okDetail);
+            activeAttempt = null;
             const pin = await core.ledger.createSyntheticCommit(project.workspace_root, outcome.resolvedTreeSha, goal.base_sha, `agentos: ai resolve r${aiRec.round}`);
             await core.ledger.pinRef(project.workspace_root, `refs/agentos/goals/${goalId}/r${aiRec.round}`, pin);
             resolvedTree = outcome.resolvedTreeSha;
             lastRoundId = aiRec.id;
+            lastRoundTreeSha = outcome.resolvedTreeSha;
             lastRoundDetail = okDetail;
             break;
           }
@@ -428,6 +441,7 @@ export class GoalReducer {
             residualMarkerFiles: outcome.residualMarkerFiles,
             message: prevFailure,
           });
+          activeAttempt = null;
         }
 
         if (!resolvedTree) {
@@ -446,20 +460,22 @@ export class GoalReducer {
       await core.ledger.pinRef(project.workspace_root, `refs/agentos/goals/${goalId}/merged`, mergedCommit);
 
       const totalTruth = await evaluateGoalTotalTruth(core, now, goal, accumTreeSha, mergedNodes, resolverRunIds, writeEnforcement);
-      if (!lastRoundId || aiRoundsThisPass === 0) {
-        insertMergeAttempt(core, now, goalId, 'deterministic', 'succeeded', [], accumTreeSha, {
-          phase: 'merge',
-          mergedNodeIds: mergedNodes.map((m) => m.id),
-          mergedNodeKeys: mergedNodes.map((m) => m.node_key),
-          excludedNodeIds, writeEnforcement, totalTruth,
-          message: `Clean deterministic 3-way merge of ${mergedNodes.length} node(s) (${totalTruth.changedFiles.length} changed file(s))`,
-        });
-      } else {
+      if (lastRoundId && aiRoundsThisPass > 0 && lastRoundTreeSha === accumTreeSha) {
         updateMergeAttempt(core, lastRoundId, 'succeeded', accumTreeSha, {
           ...(lastRoundDetail ?? {}),
           mergedNodeIds: mergedNodes.map((m) => m.id),
           mergedNodeKeys: mergedNodes.map((m) => m.node_key),
           excludedNodeIds, writeEnforcement, totalTruth,
+        });
+      } else {
+        insertMergeAttempt(core, now, goalId, 'deterministic', 'succeeded', [], accumTreeSha, {
+          phase: 'merge',
+          mergedNodeIds: mergedNodes.map((m) => m.id),
+          mergedNodeKeys: mergedNodes.map((m) => m.node_key),
+          excludedNodeIds, writeEnforcement, totalTruth,
+          message: aiRoundsThisPass > 0
+            ? `Final merged tree of ${mergedNodes.length} node(s) (${totalTruth.changedFiles.length} changed file(s)) after AI resolution`
+            : `Clean deterministic 3-way merge of ${mergedNodes.length} node(s) (${totalTruth.changedFiles.length} changed file(s))`,
         });
       }
 
@@ -501,12 +517,34 @@ export class GoalReducer {
       return getGoalDetail(goalId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (activeAttempt) {
+        updateMergeAttempt(core, activeAttempt.id, 'failed', activeAttempt.detail.conflictedTreeSha ?? null, {
+          ...activeAttempt.detail,
+          message: `Reduce failed: ${msg}`.slice(0, 500),
+        });
+      }
       const cur = core.storage.db.prepare('SELECT state FROM goals WHERE id = ?').get(goalId) as { state: string } | undefined;
       if (cur?.state === 'reducing') {
-        core.storage.db.prepare(`
-          UPDATE goals SET state = 'conflict_escalated', verdict = 'red', error = ?, ended_at = ?, version = version + 1
-          WHERE id = ? AND state = 'reducing'
-        `).run(`Reduce failed: ${msg}`.slice(0, 600), now(), goalId);
+        if (activeAttempt) {
+          this.escalateConflict(goal, nodes, activeAttempt.node, activeAttempt.conflicts, activeAttempt.round, `Reduce failed: ${msg}`);
+        } else {
+          const attempts = readGoalMergeAttempts(core, goalId);
+          const summaryMd = buildSummaryMarkdown({ ...goal, state: 'conflict_escalated', merged_tree_sha: null, verdict: 'red' }, nodes, attempts, null);
+          core.storage.transaction(() => {
+            const res = core.storage.db.prepare(`
+              UPDATE goals
+              SET state = 'conflict_escalated', merged_tree_sha = NULL, verdict = 'red',
+                  error = ?, summary_markdown = ?, ended_at = ?, version = version + 1
+              WHERE id = ? AND state = 'reducing'
+            `).run(`Reduce failed: ${msg}`.slice(0, 600), summaryMd, now(), goalId);
+            if (Number(res.changes) === 0) return;
+            core.events.emit({
+              type: 'goal.conflict_escalated',
+              projectId: goal.project_id,
+              payload: { goalId, round: attempts[attempts.length - 1]?.round ?? 0, conflictFiles: [], message: `Reduce failed: ${msg}`.slice(0, 400) },
+            });
+          });
+        }
       }
       throw err;
     } finally {

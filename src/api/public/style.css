@@ -614,6 +614,16 @@ code {
   background: #991b1b;
 }
 
+.btn-warn {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: #ffffff;
+}
+
+.btn-warn:hover:not(:disabled) {
+  background: #92400e;
+}
+
 .btn-ghost {
   background: transparent;
   border-color: transparent;
@@ -1665,7 +1675,8 @@ table.data-table th {
 }
 
 /* v1.2-a: Harness Studio long policy JSON wrap fix & Goal Reduce / Delivery panel */
-.card {
+.card,
+.entity-card {
   min-width: 0;
 }
 
@@ -1681,7 +1692,7 @@ table.data-table th {
 .goal-delivery-panel {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--bg-surface);
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -1715,7 +1726,7 @@ table.data-table th {
   padding: 6px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--bg-canvas);
 }
 
 .goal-conflict-path {
@@ -1742,7 +1753,7 @@ table.data-table th {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 6px 10px;
-  background: var(--bg);
+  background: var(--bg-canvas);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
@@ -1770,7 +1781,7 @@ table.data-table th {
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--bg-canvas);
   white-space: pre;
 }
 

@@ -95,10 +95,16 @@ export async function buildNodeInstruction(
   return sections.join('\n');
 }
 
-export function extractLatestTotalTruth(attempts: readonly GoalMergeAttemptView[]): GoalTotalTruthSummary | null {
+export function extractLatestTotalTruth(
+  attempts: readonly GoalMergeAttemptView[],
+  mergedTreeSha?: string | null,
+): GoalTotalTruthSummary | null {
+  if (mergedTreeSha === null) return null;
   for (let i = attempts.length - 1; i >= 0; i -= 1) {
     const tt = attempts[i]?.parsedDetail?.totalTruth;
-    if (tt) return tt;
+    if (!tt) continue;
+    if (mergedTreeSha && tt.treeSha !== mergedTreeSha) continue;
+    return tt;
   }
   return null;
 }
@@ -114,7 +120,9 @@ export function buildSummaryMarkdown(
   const failed = nodes.filter((n) => n.state === 'failed' || n.state === 'blocked_safety');
   const blocked = nodes.filter((n) => n.state === 'blocked');
   const skipped = nodes.filter((n) => n.state === 'skipped');
-  const totalTruth = totalTruthOverride !== undefined ? totalTruthOverride : extractLatestTotalTruth(mergeAttempts);
+  const totalTruth = totalTruthOverride !== undefined
+    ? totalTruthOverride
+    : extractLatestTotalTruth(mergeAttempts, goal.merged_tree_sha);
 
   const lines: string[] = [
     `# ${goal.title} — 团队执行汇总`,

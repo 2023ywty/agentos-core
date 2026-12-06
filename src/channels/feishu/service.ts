@@ -395,9 +395,9 @@ export class FeishuChannelService {
         const goalNode = this.core.storage.db
           .prepare('SELECT state FROM goal_nodes WHERE task_id = ? LIMIT 1')
           .get(row.task_id) as { state: string } | undefined;
-        if (goalNode && (goalNode.state === 'retrying' || goalNode.state === 'degraded' || goalNode.state === 'succeeded')) {
+        if (goalNode) {
           console.info(`[feishu] outbox suppressed goal-child ${row.type} task=${row.task_id.slice(0, 8)} node_state=${goalNode.state}`);
-          return null;
+          return null; // Goal-level alerts (`goal.partial_failed` / `goal.halted_budget` / `goal.review_required`) replace per-child failure spam
         }
         if (!goalNode) {
           const supersededGoalAttempt = this.core.storage.db
