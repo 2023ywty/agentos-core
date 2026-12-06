@@ -1,168 +1,346 @@
-# agentos-core
+# AgentOS Core
 
-面向 **Agent 与 Harness 的编辑、治理、调度、多 Agent 目标团队与评估** 的本地优先（Local-First）控制平面（**`v1.2-a`** · Schema v6 / 33 张 `STRICT` 表）。
+**本地优先的多 Agent 与 Harness 控制平面** — 让多个编码 Agent 并行干活，但不交出仓库主权、验证标准与注意力。
 
-> **文档导航**：[**docs/README.md**](docs/README.md)
-> - **完整中文使用说明**（零基础安装、国产工具链、Windows 常驻/托盘、Web Workbench、Eval Bench、飞书长连接与 FAQ）：[**docs/USER_GUIDE.md**](docs/USER_GUIDE.md)
-> - **架构与数据契约定稿（RFC v2.0）**：[**docs/design/07-architecture-contract-final.md**](docs/design/07-architecture-contract-final.md)（含两轮架构碰撞全记录：[**docs/design/**](docs/design/README.md)）
-> - **真实环境实测剧本与问题修复追踪**：[**docs/field-tests/**](docs/field-tests/README.md)
-> - **与参考仓库 `agent-os 2.0` 的客观功能对比**：[**跳转 ↓**](#与-agent-os-20-客观现状对比)
+> `Node.js >= 22.16` · `Git >= 2.38` · `Pure TypeScript (tsc)` · `4 个运行时依赖` · `SQLite STRICT (Schema v6)` · `零构建前端（严格 CSP）` · `Windows 11 主力实测`
+
+[为什么做它](#为什么做它) · [架构总览](#架构总览) · [核心能力](#核心能力) · [5 分钟上手](#5-分钟上手) · [目标团队与 Reduce 合并](#目标团队与-reduce-合并) · [安全与可信边界](#安全与可信边界) · [CLI 与飞书速查](#cli-与飞书速查) · [目录结构](#目录结构) · [路线图](#路线图)
 
 ---
 
-## 核心特性
+## 为什么做它
 
-- **多 Harness 统一接入、本机零成本 SSE 与能力闸门（Fail-Closed）**：通过协议无关的 `RuntimeAdapter` 同时编排 ACP stdio CLI（DeepSeek `dsh`、腾讯 `CodeBuddy`）与 HTTP 模型（`ProposalAdapter` + 零依赖 `node:http`/`https` 流式客户端 `http-llm.ts`，绕过 `undici` 300s 隐式超时、自动剥离 `<think>` 思考块），内置 4 套预设（含本机 Ollama `local-qwen35-4b` 零成本预设，按 `local` → `free` → `paid` 档位优选）。每个 `(harness_id, version_id, env)` 的真实写围栏能力经在线隔离探针落入 `harness_capabilities` 表，未实测或绕过围栏的执行器在启动前 fail-closed 拦截。
-- **多 Agent 目标团队引擎（`v1.1` + `v1.2-a`）**：Commander 按语义拆解子目标 DAG（支持乐观锁微调）→ `goalMaxSlots` 并发执行 → **1 节点 = 1 持久 Task** 与工作台双向实时同步 → **6 合 1 节点恢复工具箱**（确认产物继续 / L1-L2 续跑 / 检查点分叉 / 对比实验 / 干净重跑 / 跳过）→ **宽松并行 Git 3-way 自动合并（`reducer.ts`）**（无冲突零 AI、非文本冲突跳过 AI 直转人工 `ours`/`theirs`、纯文本冲突限次 AI 解冲突并确定性校验 `changedFiles ⊆ conflictFiles` 与零冲突标记）→ 合并后跑 **1 次项目级总真值** → 导出总 Diff / 总 `.patch` / 原子推送 `agentos/goal-<短ID>` 隔离分支与级联验收。
-- **前置自动真值门禁、注意力防火墙与在线备份（`v1.0 Slice 1`）**：项目级默认 `truth_profile_json` 统一复用 `truth-grader.ts` 判为 `green` / `amber` / `red`；`exception_only` 模式下绿灯任务静默进入批量验收池，红/黄灯与安全拒绝即时推送飞书；内置跨平台 `VACUUM INTO` SQLite 在线快照备份 + SHA-256 校验与强制隔离目录恢复。
-- **双模式交付与不可变 Git 账本**：
-  - 高敏/文档任务走 **`byte-review`**（逐字节提案审批后落盘，零变更不造空审批）；
-  - 常规编码任务走 **`evidence-review`**（独立 `git worktree` 隔离执行，事后核对着色 Diff、测试实证与 `.gitignore` 越界提示）；只读报告节点走 **`artifact`** 原生 Markdown 模式（支持目录 `scopeHints` 有界展开）。
-  - 所有检查点、子节点原始 `tree_sha` 与合并快照均以不可变对象锚定在源仓 `.git`（`refs/agentos/ckpt/`、`refs/agentos/goals/`），**绝不污染主分支工作区**。
-- **平行对比（Fork-Run）、时间旅行与回归评估集（Eval Bench）**：在同一冻结 `base_sha` 上并发运行多个 Harness / Agent 版本对比 Diff、耗时、写围栏状态与同口径 Token（跨 `provider-usage` / `context-delta` 自动屏蔽为 `—`，失败/超时 Run 均保留已累计 Token 与费用）；可从任意 Checkpoint 分叉探索；支持宿主自动执行构建/测试脚本给多模型打分。
-- **Windows 原生常驻体验**：内置无窗口后台服务、系统托盘图标、免管理员登录自启、三态 CLI 自动代理（零 SQLite 锁冲突）、Idle-First 长超时（`timeoutMs=0` 支持）与可配置保留窗口的 Worktree 自动 GC。
-- **免公网域名飞书远程审批与目标防火墙**：内置零依赖飞书 `pbbp2` WebSocket 长连接，屏蔽 Goal 子任务例行刷屏卡，按目标级推送蓝图待确认（带 `version` 乐观锁一键启动）、冲突/失败/黄红灯只读告警与 `all` 模式绿灯一键验收卡，支持 `/goals`、`/digest`、`/todos`、`/status`、`/approve`、`/reject` 指令。
+直接把多个 AI 编码 CLI 放进仓库里跑，很快会撞上三堵墙：
+
+| 常见痛点 | AgentOS Core 的解法 |
+| --- | --- |
+| **黑盒失控**：Agent 自称支持沙箱或只读，实际偷偷改盘、改 `.gitignore`、越界执行外部命令 | **Fail-Closed 能力实测闸门**：执行器先在隔离环境跑真实探针、按 `(harness_id, version, env)` 记录实测能力；未实测直接拒跑，绕过写围栏的 CLI 显式标灰为 `worktree-only-unverified` |
+| **能拆不能合**：多 Agent 并行产出一堆分支/目录，人工手工 merge 冲突比自己写还累 | **DAG 编排 + 增量 3-way Reduce 收口**：基于 `git merge-tree --write-tree` 在对象库零污染合并；非文本冲突严格跳过 AI；纯文本冲突由受限 AI 在 `changedFiles ⊆ conflictFiles` 围栏内限次求解；语义冲突绝不自动改全仓 |
+| **绿灯靠自报 & 通知刷屏**：十几个子任务完成/重试消息轰炸 IM，但“没报错”不代表真通过 | **宿主确定性真值门禁 + 注意力防火墙**：由宿主机在不可变树快照上运行项目真值检查，给出 `green / amber / red` 判定；`exception_only` 模式下绿灯进入静默池批量验收，仅异常/冲突/审批推送飞书 |
 
 ---
 
-## 与 `agent-os 2.0` 客观现状对比
+## 架构总览
 
-`agentos-core` 侧重 **Windows 单机工程执行、多 Harness 能力实测与量化评估**；参考仓库 `agent-os 2.0` 侧重 **POSIX 多飞书 Bot 群聊协同、规划/审查角色流水线与快照备份恢复**。下图与对照表按源码实测现状如实列出双方的优势、缺失与短板：
+```mermaid
+flowchart TB
+  subgraph Entry["交互入口（Loopback / 长连接）"]
+    Web["Web Workbench (20 原生 ES 模块 · 严格 CSP)"]
+    CLI["CLI (三态 Daemon 自动代理)"]
+    Feishu["飞书 Bot (零依赖 pbbp2 长连接 · 卡片 2.0)"]
+  end
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/comparison-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/comparison-light.svg">
-    <img alt="agentos-core 与 agentos-2.0 客观现状对比矩阵" src="docs/assets/comparison-light.svg" width="860">
-  </picture>
-  <br>
-  <sub><b>图 1</b>　● 完整可用　◉ 部分可用 / 明显短板　○ 缺失　　|　　左列蓝点 = agentos-core　　右列绿点 = agent-os 2.0</sub>
-</p>
+  subgraph Core["Control Plane (src/core/)"]
+    Goals["目标团队引擎 (12 无环模块: DAG / 6合1恢复 / Reduce)"]
+    Truth["真值门禁与注意力简报 (truth-grader / truth-service)"]
+    Sched["调度与并发槽 (Fork-Run 配额 / 路径互斥 / Cron)"]
+    Eval["Eval Bench (多模型回归评估 · CAS 租约评分)"]
+    Gov["治理内核 (能力闸门 / 两阶段 CAS 审批 / 单调锁)"]
+  end
 
-| 维度 | `agentos-core` (`7eceeb9`) | `agentos-2.0` (`84c869d`) |
-| --- | --- | --- |
-| **适配系统（已实测）** | ◉ **Windows**：Windows 11 实测全通；虽留 POSIX 分支，但未在 Linux/macOS 实跑且测试/模板含少量 win32 残留 | ◉ **macOS / Linux**：POSIX 可用；硬编码 POSIX 权限位（`0o077`）与负 PID 强杀，Windows 无法直接运行 |
-| **真工具 Harness + 能力实测闸** | ● ACP + Proposal 双协议，支持完整工具链、在线能力探针入表与 fail-closed 能力闸门 | ◉ 硬编码 Claude/Codex 且禁用全部工具，仅做声明文件 JSON 提案（不能搜全仓或跑测试） |
-| **Git 账本 / 时间旅行 / Fork-Run** | ● `approval_base`/`run_base` 拆分、带父侧链 checkpoint、分叉探索与多模型平行对比 | ○ 仅单次快照，无侧链检查点、时间旅行分叉或平行对比实验组 |
-| **Eval Bench 宿主实证评估** | ● 统一 `base_sha` 多版本并发回放、真跑构建/单测、跨口径 Token 自动屏蔽为 `—` | ○ 无回归评估集与宿主自动打分体系 |
-| **Worktree 隔离与自动 GC** | ● `git worktree` 轻量隔离、磁盘水位告警（`512 MiB`）与保留策略自动 GC（清目录不丢 Diff） | ◉ 全量 `git clone --no-local` 拷贝对象库，无 worktree 与磁盘水位自动回收 |
-| **本机常驻 / 托盘 / CLI 自动代理** | ● 无窗口 Windows Daemon、`.NET` 托盘、开机自启与三态 CLI 自动代理（零 SQLite 锁冲突） | ○ 仅前台 `start:v2` 进程，无常驻守护、系统托盘或 CLI 代理 |
-| **飞书交互审批闭环** | ● 零依赖 `pbbp2` 长连接 + Card 2.0 一键批准/拒绝/验收 + 私聊指令 | ◉ 支持群话题文本审批，但卡片回调仅做「刷新状态」按钮，无一键审批卡片交互 |
-| **多角色协作流（规划 / 审查）** | ○ 目前仅单任务与平行实验组，尚未实现产品拆解或跨角色自动审查流 | ● 已完整实现 `m3_plan_jobs` + `m3_reviews`（产品方案确认 → 开发 → 只读审查流水线） |
-| **多飞书 Bot 实例 / 群话题绑定** | ○ 当前为单飞书应用个人控制面，不支持多实例热更新与群话题线程绑定 | ● 支持最多 12 个版本化飞书实例热更新及群聊/话题线程与任务持久绑定 |
-| **SQLite 快照备份与隔离恢复** | ○ 尚无内置一键快照备份、校验与恢复命令（亦无 v1 历史迁移负担） | ● 内置校验备份、只读检查恢复模式、`--activate-restored` 激活与 v1 历史迁移（仅 POSIX） |
-| **强容器沙箱 / 无绕过写隔离** | ◉ `Proposal`/`codebuddy` 受客户端围栏保护，但 `dsh` 绕过 `fs/*` 直接写盘，Eval 命令直跑宿主机（无容器） | ◉ 靠一刀切禁工具实现写前字节硬保证，但代价是彻底失去工具能力，且同样无容器沙箱 |
-| **工程结构与自动化测试** | ◉ 前端拆 17 个 ES 模块 + 5,811 行后端测试，但 core 仍有 4 个 850–1,090 行大文件且 UI 单测偏薄 | ◉ 总代码更克制（16k 行）且核心状态机/通道有测（2,385 行），但 `app.js` 达 1,632 行且混居 v1 遗留 |
+  subgraph Infra["执行、账本与存储"]
+    RT["RuntimeAdapter (ACP stdio / Proposal HTTP / SSE / Fake)"]
+    Git["GitLedger (隔离 Worktree / Checkpoint / merge-tree)"]
+    DB["SQLite WAL (Schema v6 · 33 STRICT 表 · 在线快照备份)"]
+  end
+
+  Web --> Core
+  CLI --> Core
+  Feishu --> Core
+  Core --> RT
+  Core --> Git
+  Core --> DB
+```
+
+**极简技术栈（仅 4 个运行时依赖）**：`croner`（定时调度）、`dotenv`（环境变量加载）、`ws`（WebSocket 实时事件流）、`zod`（请求与配置强校验）。SQLite 直接使用 Node 内置 `node:sqlite`，HTTP/SSE 客户端与飞书 `pbbp2` 二进制协议均为纯标准库实现，前端零打包器（无需 Vite / Webpack）。
 
 ---
 
-## 快速开始（Windows PowerShell）
+## 核心能力
 
-环境要求：**Node.js `>= 22.16`**（内置 `node:sqlite`，无需 Python 或 C++ 构建工具）与 **Git**。
+### 1. 协议无关执行器桥接 & 零依赖流式 SSE
+- 统一 `RuntimeAdapter` 接口，支持 **`acp`**（stdio JSON-RPC 编码 CLI）、**`proposal`**（HTTP OpenAI / Responses API 只读提案）与 **`fake`**（确定性测试替身）。
+- 内置纯 `node:http` / `node:https` 流式客户端（`src/runtime/http-llm.ts`），绕过 `undici` 默认 300s `headersTimeout`，自动补全 `/v1/chat/completions`，逐块 SSE 重置空闲计时，自动剥离 `<think>` 推理块，并支持按执行器配置 `maxUpstreamChars` 上游裁剪。
+- **Idle-First 双超时体系**：区分总墙钟 `timeoutMs`（支持 `0` 不限时）与静默空闲 `idleTimeoutMs`；超时自动抓取 `timeout` 检查点并保留最长 `32,000` 字 `partialSummary`，落态为 `interrupted` 便于续跑。
+
+### 2. 不可变 Git 账本与三种交付模式
+- **`byte-review`**（提案模式）：先产出补丁并做 SHA-256 规范化摘要审批，批准后再原子落盘（零变更自动跳过空审批）。
+- **`evidence-review`**（工作区模式）：在隔离 `git worktree` 中执行，按工具调用频次自动写入带父侧链的检查点（`refs/agentos/ckpt/...`），结束后捕获不可变树快照与 `.gitignore` 越界清单。
+- **`artifact`**（只读报告模式）：供 Proposal / ACP 节点产出完整 Markdown 分析报告，自动有界展开目录 `scopeHints`，不改动仓库文件。
+- 所有已捕获快照均支持 **L1/L2 恢复**、**时间旅行分叉**、**Diff 预览**、**导出 `.patch`** 与**原子推送隔离分支**（`apply-branch`，绝不触碰 `main` 或当前检出分支）。
+
+### 3. 多 Agent 目标团队（Goals DAG + Reduce 收口）
+- **1 节点 = 1 持久 Task + 双向同步**：重跑、续跑、分叉、对比实验全部追加在同一 `task_id` 下（零僵尸任务）；在工作台验收或选出实验胜出者会实时回写 `goal_nodes` 并推进 DAG。
+- **6 合 1 节点恢复工具箱**：`确认产物继续`、`L1/L2 续跑`、`检查点分叉`、`Fork-Run 对比实验`、`干净重跑`（可切换执行器并追加指引）、`跳过`；同执行器超时自动重试优先走 L1/L2 续跑。
+- **分级外溢审计 & 诚实判定**：只读 `git remote -v` 与临时目录纯读归为 `in-worktree`；仅含 `ask` 建议性告警的产物支持人工确认继续，硬拒绝严格 0 重试；`optional` 支线节点永不阻塞 `critical` 主线；跳过 `critical` 节点降级为 `amber`，杜绝假 `green`。
+- **完整汇总导出**：汇总报告全文不截断，支持一键复制与下载 `GET /api/v1/goals/:id/summary.md`。
+
+### 4. 前置自动真值门禁 & 注意力防火墙
+- 项目级 `truth_profile_json` 定义确定性检查项（如 `no_ignored_touched`、`command` 构建/测试命令、`paths_within_scope`、敏感路径 `sensitivePaths` 等），日常任务与 Eval Bench 共用同一套 `truth-grader.ts`。
+- 支持 `linkDirs: ["node_modules"]` 通过 NTFS Junction / symlink 零拷贝复用依赖目录（与 `prepare` 互斥，清理前先解链，绝不触碰源仓）。
+- `exception_only` 模式下，`green` 交付自动静默进入绿灯池并支持批量验收；`amber` / `red` / 审批 / 冲突即时推送提醒。
+
+### 5. 平行对照（Fork-Run）与回归评估集（Eval Bench）
+- 同一冻结 `base_sha` 并发对比多模型/多 Harness；严格区分 **`provider-usage`**（服务商实报）与 **`context-delta`**（上下文差分估算），跨口径自动屏蔽避免误导。
+- Eval Bench 支持从历史任务一键导入 Case、并发配额防饥饿、心跳续租 CAS 评分与原子取消批次。
+
+### 6. 零构建 Web Workbench（8 大视图）
+- 严格 CSP（`default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'`），20 个原生 ES 模块 + 双向磁盘扫描静态白名单。
+- 8 个一级视图：**工作台**、**目标团队**（SVG DAG 看板 + Reduce 交付与冲突面板）、**决策中心**、**Harness Studio**（档位徽标 / 在线探针 / 单价与超时）、**Agent Studio**、**项目与定时**、**评估基准**、**审计与状态**（存储观测 + 一键 Worktree GC）。
+- 全站弹窗防误触守卫：禁用遮罩误关，脏表单退出弹出内联确认条。
+
+### 7. 飞书零依赖长连接通道
+- 纯标准库实现飞书 `pbbp2` 二进制 WebSocket 长连接（内网 NAT 后免公网域名即可用），另支持可选签名 HTTP Webhook 回调。
+- 幂等 Outbox + 卡片 2.0：支持单任务审批/验收卡、**Goal 蓝图审批卡**（带 `version` 乐观锁）、**Goal 全绿验收卡**（仅 `green` 允许手机一键验收）、只读冲突/异常/预算止损卡；Goal 子节点的常规复核、失败与中断通知自动抑制，避免重复刷屏。
+
+### 8. Windows 原生常驻与数据安全垫
+- 无窗口后台 Daemon、`.NET` 系统托盘、免管理员登录自启、滚动脱敏日志、Worktree 自动 GC。
+- 跨平台 `VACUUM INTO` 在线快照备份 + SHA-256 校验 + 强制隔离目录恢复。
+
+---
+
+## 5 分钟上手
+
+以下命令以 **Windows PowerShell 5.1** 为例（所有脚本使用 `npm.cmd`）。
+
+### 前置条件
+- **Node.js `>= 22.16`**（需内置 `node:sqlite`）
+- **Git `>= 2.38`**（需支持 `git merge-tree --write-tree`）
+- 至少一个可用执行器：本机 **Ollama**、免费 **ACP CLI**（如 CodeBuddy），或 **OpenAI / DeepSeek** 兼容 API Key
+
+### 第 1 步：安装依赖并配置 `.env`
 
 ```powershell
-# 1. 安装依赖、类型检查并运行全部 17 套自动化测试（51 项用例）
-& npm.cmd ci
-& npm.cmd run typecheck
-& npm.cmd test
-
-# 2. 配置环境变量（按需填写 DeepSeek API Key / 飞书应用凭证）
+git clone <your-repo-url> agentos-core
+Set-Location agentos-core
+& npm.cmd install
 Copy-Item .env.example .env
+```
 
-# 3. （可选）将国产 ACP CLI 安装到项目本地 .tools/ 目录（已 gitignore）
-New-Item -ItemType Directory -Path .tools -Force | Out-Null
-& npm.cmd --prefix .tools install @deepseek-ai/dsh @tencent-ai/codebuddy-code
+按需在 `.env` 中填入凭据（**凭据仅通过变量名 `envRefs` 引用，绝不明文写入 SQLite 或提交 Git**）：
 
-# 4. 启动 Windows 无窗口常驻后台 + 系统托盘 + 自动打开 Web Workbench
-& npm.cmd run daemon:start -- --allow D:\Projects --tray --open
+```dotenv
+# 可选：本机 Ollama（零费用）
+LOCAL_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1/chat/completions
+LOCAL_OLLAMA_MODEL=qwen3.5-4b-q6
+LOCAL_OLLAMA_API_KEY=ollama
 
-# 或者在前台直接运行（默认监听 127.0.0.1:8765）
-& npm.cmd start -- --allow D:\Projects
+# 可选：DeepSeek API / Harness
+DEEPSEEK_API_KEY=
 
-# 5. 常驻运维与日常 CLI（常驻运行中会自动代理到 Daemon，不触发 SQLite 锁冲突）
+# 可选：飞书长连接机器人
+FEISHU_APP_ID=
+FEISHU_APP_SECRET=
+FEISHU_ALLOWED_OPEN_IDS=
+```
+
+### 第 2 步：初始化内置 Harness 预设并实测探针
+
+```powershell
+& npm.cmd run init-presets -- --probe
+```
+
+内置 4 套开箱预设（仅初始化不会伪造能力，加 `--probe` 或稍后在 Web「Harness Studio」点在线探针才会写入实测能力）：
+
+| 预设 ID | 协议 | 档位 | 默认目标 / 命令 | 默认超时（墙钟 / 空闲） | 说明 |
+| --- | :---: | :---: | --- | :---: | --- |
+| `local-qwen35-4b` | `proposal` | `local` (`$0`) | `http://127.0.0.1:11434/v1/chat/completions` | 不限 / `300s` | 本机 Ollama SSE 流式，剥离 `<think>`，适合规划与只读分析 |
+| `codebuddy-hy4-flash` | `acp` | `free` (`$0`) | `.tools/.../codebuddy --acp --model hy4flash-free` | `1800s` / `180s` | 支持 `fs_delegate` 写围栏与 `session_load` |
+| `dsh-v41-flash` | `acp` | `paid` | `.tools/.../dsh acp` | `1800s` / `180s` | 需在 `.env` 配 `DEEPSEEK_API_KEY`；直接写盘标记为 `allowDirectDiskWrite` |
+| `deepseek-proposal-flash` | `proposal` | `paid` | `https://api.deepseek.com/responses` | `180s` / `180s` | 只读 HTTP Responses API 提案模式 |
+
+> 也可以在 Harness Studio 或 `harness add` 中接入任意自定义 ACP CLI 或 OpenAI 兼容 HTTP 端点。
+
+### 第 3 步：启动控制面
+
+**方式 A：Windows 常驻后台 + 系统托盘 + 自动打开浏览器（推荐）**
+
+```powershell
+& npm.cmd run daemon:start -- --allow D:\YourWorkspace --tray --open
+```
+
+**方式 B：前台运行（便于直接观察控制台日志）**
+
+```powershell
+& npm.cmd start -- --allow D:\YourWorkspace --port 8765
+```
+
+浏览器打开控制台打印的 `http://127.0.0.1:8765/#access=<一次性令牌>`（登录后建立 `HttpOnly; SameSite=Strict` Cookie 并自动擦除 URL 中的令牌）。默认数据目录为 `~/.local/share/agentos-core`。
+
+### 第 4 步：注册项目并启动首个目标团队
+
+1. 在 Web「**项目与定时**」注册本地 Git 仓库，按需配置 **真值策略**（例如 `no_ignored_touched` + `npm.cmd run build` 并设置 `linkDirs: ["node_modules"]`）。
+2. 进入「**目标团队**」→ 新建 Goal → 选择规划器（`plannerHarnessId`）生成子目标 DAG → 微调节点（`workspace` 改代码 / `artifact` 出报告、`critical` 主线 / `optional` 支线、`isolated` / `upstream-summary` / `blind-diff` 上下文）。
+3. 点击「**批准并启动**」（或在飞书蓝图卡一键批准）→ 自动并发调度 → 若有代码改动则自动执行 Reduce 合并与单次项目总真值 → 审阅 Diff / 推送隔离分支 / 点击「**验收汇总**」级联收口。
+
+---
+
+## 目标团队与 Reduce 合并
+
+```mermaid
+flowchart LR
+  Draft["drafting / planning"] --> Wait["awaiting_approval (带 version 乐观锁)"]
+  Wait --> Run["running (DAG 并发调度 + 6合1恢复)"]
+  Run -- "主线失败/暂停" --> PF["partial_failed"]
+  PF -- "重试/切执行器/确认/跳过" --> Run
+  Run -- "仅 artifact / 零代码改动" --> Rev["review_required (green / amber)"]
+  Run -- "存在 workspace 改动" --> Red["reducing (按 layer, ordinal 增量 3-way)"]
+  Red -- "非文本冲突 或 AI 轮次耗尽" --> Conf["conflict_escalated (read-only 告警)"]
+  Conf -- "选 ours/theirs · 排除节点 · 换执行器重试" --> Red
+  Red -- "合并成功 -> 执行 1 次项目总真值" --> RevAll["review_required (green / amber / red)"]
+  RevAll -- "语义冲突 red: 手动 fix-truth" --> Red
+  RevAll -- "apply-branch (可选, 解耦)" --> Branch["agentos/goal-shortId 分支"]
+  RevAll -- "acceptGoal (级联验收子任务)" --> Done["completed"]
+```
+
+**5 条核心硬不变量**：
+1. **子节点原始快照永不篡改**：排除/恢复节点、AI 解冲突、语义修复均基于合成提交（`refs/agentos/goals/<id>/...`）推进，任何子节点的 `result_tree_sha` 始终不可变。
+2. **非文本冲突严格跳过 AI**：`binary`、`modify_delete`、`file_directory`、`mode_or_symlink`、`other` 直接停在 `conflict_escalated`，交由人类选择 `ours`/`theirs` 或排除节点。
+3. **AI 解冲突确定性围栏**：默认优选 `free` 且无写绕过的 ACP；每次求解后宿主机强制校验 `changedFiles ⊆ conflictFiles`、`no_ignored_touched` 与零冲突标记（`<<<<<<<` / `=======` / `>>>>>>>` / `|||||||`），越界直接打回。
+4. **语义冲突绝不自动改全仓**：干净合并但总真值 `red` 时停在 `review_required (red)`，仅在人类显式触发 `fix-truth` 后拉起独立追踪 Run 修复；失败时保留原 `merged_tree_sha` 并自动回滚状态。
+5. **不静默丢代码 & 推分支与验收解耦**：`optional` 节点冲突耗尽同样停在 `conflict_escalated` 显式确认；`apply-branch` 不改变 Goal 状态，`acceptGoal` 会级联将已完成子任务收口为 `completed`（不触发子任务飞书刷屏）。
+
+---
+
+## 安全与可信边界
+
+### 已实现的防线
+- **鉴权与网络**：仅监听 `127.0.0.1`，Origin 校验、`HttpOnly; SameSite=Strict` Cookie、`#access=` 自动擦除、WS `401` 前置探活与同 IP `auth_required` 60s 限频。
+- **前端与静态资源**：严格 CSP（零内联脚本/样式）、显式静态白名单与双向磁盘扫描。
+- **审批与并发**：两阶段 CAS 审批（绑定 `approval_base` 与 SHA-256 规范化摘要）、单调递增 fencing token 锁、`storage-lock.sqlite` 防双实例写库。
+- **凭据与日志**：API Key 仅通过 `.env` 变量名引用，滚动日志文件自动脱敏，崩溃重启由 `reconcileOnBoot` 自动收口悬挂 Run 与 `reducing` 轮次。
+
+### 明确的非目标 / 当前边界（诚实声明）
+- **当前为 `T0` 目录级隔离（非强沙箱）**：`git worktree` 仅隔离工作目录，**不隔离**网络访问、`$HOME` 目录或宿主机 OS 状态；执行不受信任代码请勿依赖它替代容器/VM。
+- **绕过型执行器**：开启 `allowDirectDiskWrite` 的 ACP CLI（如 `dsh`）可在其进程内直接写盘；控制面会将其 `write_enforcement` 诚实标为 `worktree-only-unverified`，并在结束后通过 Git 账本复核完整 Diff 与 `.gitignore` 越界。
+- **平台验证范围**：主力实测环境为 **Windows 11 (`win32`)**；Linux / macOS 在代码中保留了平台分支，尚未完成全流程真机实测。
+
+---
+
+## CLI 与飞书速查
+
+所有业务子命令均内置**三态 Daemon 自动代理**：检测到同 `--data-dir` 的健康常驻服务时自动通过 Loopback HTTP 转发（零 SQLite 锁冲突）；可用 `--local` 强制直连本地库，或 `--require-daemon` 要求必须连上 Daemon。
+
+```powershell
+# 常驻服务管理
+& npm.cmd run daemon:start -- --allow D:\Workspace --tray --open
 & npm.cmd run daemon:status
+& npm.cmd run daemon:restart -- --tray --open
 & npm.cmd run daemon:logs -- --lines 100 --follow
-& npm.cmd run daemon:autostart -- enable --allow D:\Projects
+& npm.cmd run daemon:autostart -- enable --allow D:\Workspace
 & npm.cmd run daemon:stop
 
-& npm.cmd run agentos -- init-presets --probe
-& npm.cmd run agentos -- project add D:\Projects\my-app --name "My App"
-& npm.cmd run agentos -- status
-& npm.cmd run agentos -- worktree status
-& npm.cmd run agentos -- worktree config --retention-hours 24 --warn-disk-mb 512 --auto on
-& npm.cmd run agentos -- worktree gc --dry-run
-& npm.cmd run agentos -- digest
-& npm.cmd run agentos -- backup create
-& npm.cmd run agentos -- goal list
+# 预设、项目与真值策略
+& npm.cmd run init-presets -- --probe
+& npm.cmd run agentos -- project add D:\Workspace\my-repo --name my-repo
+& npm.cmd run agentos -- project truth-set <projectId> --version 1 --file truth.json
+& npm.cmd run agentos -- harness probe <harnessId>
 
-# 6. 平台与实时协议探针（需先配置 .env）
-& npm.cmd run probe:win32
-& npm.cmd run probe:acp -- --harness dsh-acp --cmd .tools\node_modules\.bin\dsh.cmd --args acp --env-refs DEEPSEEK_API_KEY --model deepseek-flash
-& npm.cmd run probe:proposal
-& npm.cmd run probe:dsh
-& npm.cmd run probe:fork
-& npm.cmd run probe:feishu
+# 单任务、注意力简报与批量验收
+& npm.cmd run agentos -- task submit --project <id> --title "修复构建" --desc "..." --harness codebuddy-hy4-flash
+& npm.cmd run agentos -- digest
+& npm.cmd run agentos -- task accept-green
+& npm.cmd run agentos -- run apply-branch <runId> --branch agentos/fix-build
+
+# 目标团队（Goals）与 Reduce 交付
+& npm.cmd run agentos -- goal create --project <id> --title "并行重构" --desc "..." --harness local-qwen35-4b
+& npm.cmd run agentos -- goal plan <goalId>
+& npm.cmd run agentos -- goal approve <goalId> --version <v>
+& npm.cmd run agentos -- goal status <goalId>
+& npm.cmd run agentos -- goal reduce <goalId> [--resolver <id>] [--exclude n2] [--include n2]
+& npm.cmd run agentos -- goal fix-truth <goalId> [--harness <id>] [--desc "..."]
+& npm.cmd run agentos -- goal verify <goalId>
+& npm.cmd run agentos -- goal diff <goalId>
+& npm.cmd run agentos -- goal patch <goalId> --out goal.patch
+& npm.cmd run agentos -- goal apply-branch <goalId> [--branch agentos/custom]
+& npm.cmd run agentos -- goal accept <goalId>
+
+# Eval Bench、Worktree GC 与在线快照备份
+& npm.cmd run agentos -- eval run <suiteId> --variants codebuddy-hy4-flash,dsh-v41-flash --wait
+& npm.cmd run agentos -- worktree status
+& npm.cmd run agentos -- worktree gc --dry-run
+& npm.cmd run agentos -- backup create
+& npm.cmd run agentos -- backup verify <backupId>
+& npm.cmd run agentos -- backup restore <backupId> --out D:\RestoreCheck
+```
+
+**飞书对话指令**（向机器人发送，仅授权 `open_id` 可执行）：
+
+| 指令 | 中文别名 | 作用 |
+| --- | :---: | --- |
+| `/bind` | `绑定` | 绑定当前私聊/群聊为通知与审批目标 |
+| `/status` | `状态` | 查看环境、全局并发槽、任务与待审批数 |
+| `/todos` | `待办` | 列出当前待审批决策 |
+| `/goals` | `目标` | 列出活跃与待处理的目标团队 |
+| `/digest` | `简报` | 输出注意力简报（红/黄/绿池 + 目标团队状态） |
+| `/approve <前8位ID>` | — | 批准待审批项 |
+| `/reject <前8位ID>` | — | 拒绝待审批项 |
+
+---
+
+## 目录结构
+
+```text
+agentos-core/
+├── src/
+│   ├── api/                 # Loopback HTTP API、WS 实时流、静态白名单与零构建 Web UI（20 ES 模块）
+│   ├── channels/feishu/     # 零依赖 pbbp2 二进制长连接、卡片 2.0 构造器与 Outbox 投递
+│   ├── cli/                 # CLI 入口与三态 Daemon 自动代理
+│   ├── core/                # 控制面核心（调度、执行器、真值门禁、Eval Bench、GC、预设、恢复）
+│   │   └── goals/           # 目标团队 12 个无环子模块（全部 < 700 行）
+│   │       ├── service.ts           # 协调入口、推进循环与级联验收
+│   │       ├── blueprint.ts         # 蓝图创建、版本编辑与批准启动
+│   │       ├── planner.ts           # Commander 自动拆解 DAG
+│   │       ├── dag.ts               # Kahn 拓扑分层、就绪计算与下游遍历
+│   │       ├── failure-policy.ts    # 故障分类与重试/返工/降级决策矩阵
+│   │       ├── recovery.ts          # 6 合 1 节点恢复与工作台双向同步
+│   │       ├── reducer.ts           # 增量 (layer, ordinal) 3-way 合并编排
+│   │       ├── resolver-runner.ts   # 受限 ACP / Proposal 解冲突执行与校验
+│   │       ├── delivery.ts          # 总真值评估、手动语义修复、Patch 与推分支
+│   │       ├── queries.ts           # 列表/详情聚合查询与成本统计
+│   │       ├── summary.ts           # 节点上下文组装与全文 Markdown 汇总
+│   │       └── shared.ts            # 共享类型与只读辅助函数
+│   ├── domain/              # 领域类型、错误码、规范化 JSON 摘要与跨平台资源键
+│   ├── runtime/             # ACP / Proposal / Fake 适配器、SSE HTTP 客户端、探针、Daemon 与日志轮转
+│   ├── storage/             # SQLite STRICT Schema v6（33 表）、WAL、锁、审计 Outbox 与在线备份
+│   └── workspace/           # GitLedger、安全 Git 调用封装与路径围栏
+├── test/                    # 18 个测试文件（17 套 node:test 套件 / 52 项用例）
+├── probes/                  # 真实环境协议与平台探针脚本（probe:*）
+├── scripts/                 # Windows 托盘与运维辅助脚本
+└── docs/                    # 用户手册、架构契约 RFC 与真机实测记录
 ```
 
 ---
 
-## Windows 常驻模式与运维（`src/runtime/daemon.ts`, `src/runtime/log-rotator.ts`, `scripts/agentos-tray.ps1`）
+## 测试与文档
 
-专为本地 24/7 运行（飞书长连接 + 定时任务调度）打造的零外部依赖常驻层：
+### 校验与测试
 
-- **无窗口后台生命周期**：`daemon start|stop|restart|status|url|open|logs` 以独立进程启动 `serve --daemon-worker`（`windowsHide: true`、`stdio: 'ignore'`），支持 `restart --force`，使用 `--port 0` 随机端口启动时自动将实际监听端口回写 `daemon-config.json`。
-- **优雅停机与防 PID 复用护栏**：`GET /api/v1/health` 暴露每轮启动唯一的 `instanceId`（不泄露 OS PID 或本机路径）；`daemon stop` 优先通过鉴权接口 `POST /api/v1/system/shutdown` 优雅关闭飞书 WS、在途任务与 SQLite WAL，仅在核验实例身份后才回退 `taskkill /T /F`（默认拒绝强杀未核验的复用 PID，除非显式传入 `--force`）。
-- **进程内滚动日志与密钥脱敏**：时间戳日志写入 `<dataDir>/logs/agentos.log`（`5 MiB × 5` 归档，切档前在进程内关闭句柄以避免 Win32 `EBUSY` 锁错误），自动脱敏 `#access=`、`Bearer`、`sk-` 及敏感 JSON 字段；访问令牌仅以 `0600` 权限保存在 `<dataDir>/daemon.token`，绝不落入 `daemon-state.json` 或日志。
-- **免管理员开机自启与系统托盘**：`daemon autostart enable|disable|status` 在当前用户 Windows 启动目录维护无弹窗 `AgentOS-Core.vbs`（非敏感参数持久化在 `daemon-config.json`）；`daemon tray` 启动零依赖 PowerShell `.NET NotifyIcon` 托盘图标，支持健康状态徽标、双击打开工作台、查看日志以及一键重启/停机。
-- **三态 CLI 自动代理（`src/cli/daemon-client.ts`, `src/cli/daemon-proxy.ts`）**：所有业务 CLI（`status`、`init-presets`、`feishu`、`project`、`harness`、`agent`、`task`、`approval`、`run`、`eval`、`worktree`）自动核验常驻进程的回环 origin + PID + `/api/v1/health` `instanceId`：就绪时携 `daemon.token` 透明代理，进程存活但尚未就绪时明确报错提示稍候或使用 `--local`，无常驻进程时自动回落本地直连；`--local` 撞锁时会直接给出持锁 Daemon 的 PID 与 origin 提示。
-- **Worktree 自动 GC 与磁盘水位（`src/core/worktree-gc.ts`）**：按可配置保留时长（默认 `24h`）与磁盘告警阈值（默认 `512 MiB`）定期清理已终态会话（含已完成/已取消的 Eval Bench 回放）的 worktree 目录，同时严格保护活跃/持锁任务、`review_required` 待验收交付物及可 L1 原地续跑的 `interrupted` 会话（手动强制清理后可平滑降级至 L2 检查点续跑）；清理 worktree 后所有历史 Diff、Patch 与 Checkpoint 仍在 Git 对象库中完好保留。
+```powershell
+& npm.cmd run typecheck   # tsc --noEmit（0 错误）
+& npm.cmd run build       # tsc 编译输出至 dist/
+& npm.cmd test            # 编译并运行全部测试（当前 17 套件 / 52 用例）
+```
 
----
+如需针对真实本机环境单独跑协议探针，可使用 `probe:win32`、`probe:acp`、`probe:proposal`、`probe:dsh`、`probe:fork`、`probe:feishu`（详见 [package.json](package.json)）。
 
-## Web Workbench 工作台（`src/api/public/`, `src/api/static-assets.ts`）
+### 文档导航
 
-零前端打包构建、严格 CSP（`default-src 'self'; script-src 'self'; style-src 'self'`）的本地可视化控制台，拆分为 **20 个**严格无环的原生 ES 模块（`app.js` + `js/**`，覆盖 **8 大工作区**），内置全站弹窗防误触守卫（禁用遮罩误关 + 脏表单内联确认条 `#modal-confirm-bar`）与 WebSocket `401` 探活降噪，通过显式 fail-closed 静态白名单（`src/api/static-assets.ts`，含磁盘双向差集测试）提供服务：
-
-- **目标团队（Goals · `v1.1` + `v1.2-a`）**：纯内联 SVG 分层 DAG 拓扑看板、蓝图微调编辑器、实时节点状态与 6 合 1 恢复工具箱、完整 `.md` 报告复制/下载，以及 `goals-delivery.js` 合并冲突面板（支持非文本 `ours`/`theirs` 选侧、排除/恢复节点重合、指定执行器重试解冲突）、项目总真值明细、手动「派整合 Agent 按报错修复」、总 Diff 预览、总 `.patch` 下载与 `apply-branch`。
-
-- **工作台（Workbench）**：创建任务（自动推断 `byte-review` / `evidence-review`、带 Capability Gate 能力提示与任务级 Harness 路由覆盖）、查看着色统一 Diff（`run_base..tree_sha`）、核对 `client-executed` vs `agent-claimed` 证据可信度与 `worktree-only-unverified` 绕过提示、查看 `.gitignore` 越界告警（`ignoredTouched`）、浏览 C4 写入侧检查点时间轴、从任意 Checkpoint 分叉、发起多 Harness Fork-Run 对比（跨口径 Token 自动显示 `—`）、导出 `.patch` 及一键原子推送隔离分支（`apply-branch`，自动拒绝零变更空提交）。
-- **决策中心（Decision Center）**：统一审理待决 `proposal_write` 与 `tool_call` 审批，展示 `kind` 与 `acceptance_kind`、高亮 `external-effect` 外溢风险、实时倒计时、可选拒绝归因标签（`feedback_tag`）及精确 `subject_digest` 防篡改校验。
-- **Harness Studio**：一键初始化 4 套预设（`local-qwen35-4b`、`codebuddy-hy4-flash`、`dsh-v41-flash`、`deepseek-proposal-flash`，仅存环境变量名不落盘密钥）、档位徽标与快捷参数网格（超时/单价/SSE/上游预算）、在线触发隔离探针实测（`POST /api/v1/harnesses/:id/probe`）、启用/停用软删（`DELETE /api/v1/harnesses/:id`），并直观展示 `harness_capabilities` 矩阵与未实测 fail-closed 状态。
-- **Agent Studio**：创建并版本化管理项目级 Agent 角色，扫描预览并按 `blobSha` 锁定已提交至 Git `HEAD` 的 Skills（`.agents/skills/<name>/SKILL.md`）。
-- **评估基准（Eval Bench）**：创建项目级回归评估集（支持 CLI `--file -` stdin 导入，或从历史任务导入并按 `feedback_tag` + Diff + `scopePaths` 自动推断实质判据，拒绝空判据返回 `422`）；在统一冻结 `base_sha` 上并发回放多组 Harness / Agent 版本，启动前执行 Capability Gate 与二进制预检；支持原子取消卡在审批中的批次（`eval cancel <batchId>`）；宿主侧以带心跳续租的 CAS 租约执行校验（`file_changed`、`diff_contains`、`file_contains`、`no_ignored_touched`、`paths_within_scope` 以及互斥支持 `linkDirs` NTFS Junction 或 `prepare` 的独立 worktree `command` 检查；**安全提示：独立 worktree 仅隔离工作目录，不隔离网络/`$HOME`/宿主机 OS，持久化命令假定为单人本地信任边界，多人协作前需先加显式命令白名单**）；评估矩阵直接展示通过率、耗时、同口径 Token、`tokenSource`、`writeEnforcement` 与 `feedback_tag` 分布。
-- **项目与定时 / 审计与状态**：注册白名单内 Git 仓库（乐观锁重命名）、管理 Cron/Interval/Once 定时任务（含 `acceptanceKind`/`paths` 配置与 `pause`/`resume`/`run`）、观测并发槽位、磁盘/Worktree 水位与保留策略、查阅 `security_audit` 安全拒绝审计日志，以及配置飞书通知目标与 Outbox 投递状态。
+- [完整使用指南（USER_GUIDE.md）](docs/USER_GUIDE.md) — 安装、预设配置、目标团队、真值策略、飞书绑定与故障排查
+- [文档索引（docs/README.md）](docs/README.md) — 全仓文档目录
+- [架构设计与契约 RFC（docs/design/）](docs/design/README.md) — 从初版讨论到最终架构契约
+- [真机实测手册与记录（docs/field-tests/）](docs/field-tests/README.md) — 多轮实测剧本与问题修复记录
 
 ---
 
-## 飞书远程审批与通知渠道（`src/channels/feishu/`）
+## 路线图
 
-零依赖飞书 Open API 客户端 + 原生 `pbbp2`（proto2）WebSocket 长连接，无需任何公网域名或内网穿透即可在本地 Windows 运行：
-
-- `.env` 中配置 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET` 后自动启动（可通过 `--no-feishu` 关闭）。
-- 消费 SQLite `outbox` 并以 `uuid = event.event_id` 幂等去重，自动投递交互式 Card JSON 2.0 通知，覆盖单任务事件与 6 类 Goal 级事件（`goal.awaiting_approval`、`goal.conflict_escalated`、`goal.partial_failed`、`goal.halted_budget`、`goal.review_required`、`goal.completed`）；自动静默 Goal 子任务及 AI 解冲突子任务的例行完成/重试卡。
-- 执行卡片审批/验收交付（`card.action.trigger`）与机器人指令前强制执行 fail-closed 操作人鉴权（校验 `FEISHU_ALLOWED_OPEN_IDS` 或已绑定 `ownerOpenId`）；蓝图待确认卡支持带 `version` 乐观锁的「批准并启动」，`all` 模式绿灯 Goal 卡支持「一键验收（级联子任务）」，所有红/黄灯与冲突卡在手机端严格只读防误签。
-- 支持私聊指令 `/bind`、`/status`、`/todos`、`/goals`（`目标`）、`/digest`（`简报`）、`/approve <id前缀>`、`/reject <id前缀>`，同时保留可选的签名 HTTP Webhook 入口（`POST /api/v1/channels/feishu/callback`）。
-
----
-
-## Windows（`env='win32'`）实测适配器能力矩阵
-
-| Harness | 版本 | 协议 | `fs_delegate` | `direct_disk_bypass` | `terminal_delegate` | `permission_req` | `session_load` | `session_resume` | 实测状态 |
-| --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
-| `dsh-acp`（`@deepseek-ai/dsh`） | `0.2.2-rc.5` | ACP stdio | `0` | **是** | `0` | **是** | `0` | `1`（声明） | 端到端与 Fork-Run 实测通过（`5.6s`） |
-| `codebuddy-acp`（`@tencent-ai/codebuddy-code`） | `2.189.0` | ACP stdio | **`1`** | **否** | `0` | **是** | **`1`（已验证）** | `0` | 端到端与 Fork-Run 实测通过（`hy4flash-free` / `deepseek-v4.1-flash`） |
-| `deepseek-proposal`（`ProposalAdapter`） | `deepseek-flash` | HTTP Responses API | N/A（纯只读） | **否** | N/A | N/A | `0` | `0` | 端到端实测通过（`2.0s`） |
-| `local-qwen35-4b`（本机 Ollama） | `qwen3.5-4b-q6` | OpenAI SSE (`http-llm.ts`) | N/A（纯只读） | **否** | N/A | N/A | `0` | `0` | 零成本 SSE 探针 + 真实目标规划/汇总实测通过（**\$0**） |
-
-> **关键 Go/No-Go 结论与能力闸门行为**：`codebuddy-acp` 真实委派 `fs/*`（`direct_disk_write_bypass=0`）并验证通过 `session/load`（支持 `client-fenced` 与 `L1` 原地恢复）；而 `dsh-acp` 会绕过客户端 `fs/*` 直接写盘（`fs_delegate=0`、`direct_disk_write_bypass=1`、`session_load=0`）。`ControlPlane.executeRun` 在拉起外部进程前按 `harness_capabilities` 表执行 fail-closed 拦截：未实测或绕过围栏的 Harness 禁止执行 `byte-review` 以及要求客户端写围栏/写前审批的任务，仅在显式开启 `policy.allowDirectDiskWrite=true` 时允许运行 `evidence-review`（并诚实落库展示为 `write_enforcement='worktree-only-unverified'`）。
-
----
-
-## 代码架构
-
-- `src/domain/`：纯领域类型、规范化排序键 JSON SHA-256 摘要、跨平台资源键规范化（`realpath` + Win32 大小写折叠）与结构化 `CoreError`。
-- `src/storage/`：跨平台 SQLite `STRICT` + `WAL` + 独占锁 `storage-lock.sqlite`（**33 张表 v6 Schema**，含 `run_truth_verdicts`、`goals`、`goal_nodes`、`goal_node_edges`、`goal_merge_attempts`、`direct_disk_write_bypass`、`token_source`、`write_enforcement` 与 Eval Bench `grading_claimed_at` CAS 租约列）、单调 `resource_epochs` + `resource_locks` 围栏锁、跨平台 `VACUUM INTO` 快照备份管理器、版本化注册表与 `events` + `outbox`。
-- `src/workspace/`：加固 `git` 执行器（含 `runGitRaw`）、`GitLedger`（`worktree add`、`write-tree`、带父 `commit-tree -p` 侧链、`git merge-tree --write-tree` 原生三方合并与冲突分类、隔离 `GIT_INDEX_FILE` 写树、`refs/agentos/goals/` 锚定、`.gitignore` 越界检测、`merge-base --is-ancestor` 谱系校验、L2 `read-tree --reset -u` 恢复）与 `scope-guard`（含 `safeReadArtifactContext` 有界目录展开）。
-- `src/runtime/`：协议无关 `RuntimeAdapter`、零依赖流式 `http-llm.ts`（SSE 逐块重置空闲计时、`<think>` 剥离）、跨平台 `ProcessSupervisor`、`AcpAdapter`（JSON-RPC stdio + `fs/*` / `terminal/*` / `request_permission` + 分级外溢审计 + Idle-First 双超时）、共享在线 `capability-prober`、`ProposalAdapter`（支持 `byte-review` 与 `artifact` 只读报告模式）、`FakeDeterministicAdapter`、`RotatingFileLogger` 与 `DaemonManager`。
-- `src/core/`：`SchedulingPolicy`、`gates.ts`、`truth-grader.ts`（日常任务 / Eval Bench / Goal 总真值共用）、`truth-service.ts`、`DeliveryService`、`RunExecutor`、`WorktreeGcService`、`EvalBenchService`、确定性 L1/L2 与 `reducing` 启动崩溃对账 `recovery.ts`、`CronScheduler`、`ControlPlane` 门面，以及 12 个无环精简模块组成的 **`src/core/goals/`**（`dag`、`failure-policy`、`shared`、`planner`、`blueprint`、`summary`、`recovery`、`resolver-runner`、`delivery`、`reducer`、`queries`、`service`，单文件均 `< 700` 行）。
-- `src/api/`、`src/channels/feishu/`、`src/cli/` & `test/`：鉴权 `127.0.0.1` REST + Cookie/WebSocket 服务（`server.ts`、`realtime.ts` 同 IP `auth_required` 60s 限频、fail-closed `static-assets.ts` 白名单）、20 个零打包原生 ES 模块 Web Workbench UI、飞书 `pbbp2` 长连接与 Goal 级防火墙、三态常驻自动代理 CLI，以及 **17 套自动化测试（51 项用例）**。
+| 阶段 | 状态 | 核心内容 |
+| --- | :---: | --- |
+| `v0.1` | ✅ 已完成 | SQLite 强契约、Git 账本、ACP/Proposal 适配、Web Workbench、飞书长连接、Eval Bench、Windows 常驻与托盘 |
+| `v1.0 Slice 1` | ✅ 已完成 | 前置自动真值门禁、绿灯静默池与批量验收、飞书例外防火墙 + `/digest`、跨平台在线快照备份与隔离恢复 |
+| `v1.1-a` / `a2` | ✅ 已完成 | 多 Agent 目标团队 DAG、1 节点=1 任务双向同步、6 合 1 恢复、Idle-First 超时、分级审计、零依赖 SSE 与本机 Ollama 接入 |
+| `v1.2-a` | ✅ 已完成 | 增量 Git 3-way Reduce 合并、非文本跳过 AI、受限 AI 解冲突、合后单次总真值、`apply-branch`、级联验收、飞书 Goal 卡 + `/goals`、`goals/` 12 模块无环拆分 |
+| `v1.2-b` | 🚧 下一阶段 | 异构交叉盲审（`modelFamily` 互斥 + 结构化 `P0/P1` 返工）、Artifact 报告路径/符号确定性核查、诚实 `green` 收紧 |
+| `v1.2-c` | 📋 规划中 | `PolicyCompiler` — 将人工拒因与踩坑一键编译为可证伪的 `PolicyRule` 与 Eval 回归用例 |
+| `v1.2-d` | 💤 按需触发 | `T1` 容器级强沙箱、SQLite 大载荷事件日志外置与 SSE 分片合并、Linux / macOS 实机验证 |
