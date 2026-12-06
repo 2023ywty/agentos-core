@@ -213,6 +213,37 @@ export async function loadBatchReport(batchId, options = {}) {
   }
 }
 
+export async function loadPolicies(options = {}) {
+  try {
+    const qs = state.projectFilter ? `?project=${encodeURIComponent(state.projectFilter)}` : '';
+    const res = await api(`/api/v1/policies${qs}`);
+    if (!state.authenticated) return;
+    state.policyRules = res.rules ?? [];
+    state.policySummary = res.summary ?? null;
+    if (state.view === 'policies') {
+      if (!state.selectedPolicyId && state.policyRules.length > 0) {
+        await loadPolicyDetail(state.policyRules[0].id, { quiet: true });
+      } else {
+        hooks.renderPoliciesView();
+      }
+    }
+  } catch (err) {
+    if (!options.quiet && state.authenticated) toast(err.message || '加载制度规则失败', 'danger');
+  }
+}
+
+export async function loadPolicyDetail(ruleId, options = {}) {
+  state.selectedPolicyId = ruleId;
+  try {
+    const detail = await api(`/api/v1/policies/${encodeURIComponent(ruleId)}`);
+    if (!state.authenticated) return;
+    state.policyDetail = detail;
+    if (state.view === 'policies') hooks.renderPoliciesView();
+  } catch (err) {
+    if (!options.quiet && state.authenticated) toast(err.message || '加载规则详情失败', 'danger');
+  }
+}
+
 export async function loadGoalDetail(goalId, options = {}) {
   state.selectedGoalId = goalId;
   if (state.view === 'goals') hooks.renderGoalsList();

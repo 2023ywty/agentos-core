@@ -15,13 +15,14 @@ import {
 } from './js/dom.js';
 import { closeWebSocket, connectWebSocket } from './js/realtime.js';
 import { hooks, resetState, state } from './js/state.js';
-import { loadAudit, loadBatchReport, loadGoalDetail, loadOverview, loadSuiteDetail, loadTaskDetail } from './js/store.js';
+import { loadAudit, loadBatchReport, loadGoalDetail, loadOverview, loadPolicies, loadPolicyDetail, loadSuiteDetail, loadTaskDetail } from './js/store.js';
 import { openAgentModal } from './js/views/agents.js';
 import { renderAuditView } from './js/views/audit.js';
 import { openNewEvalSuiteModal } from './js/views/evals-modals.js';
 import { renderEvalDetail, renderEvalSuitesList } from './js/views/evals.js';
 import { openNewGoalModal, renderGoalDetail, renderGoalsList } from './js/views/goals.js';
 import { openHarnessModal, openRecordCapabilityModal, renderHarnessesView } from './js/views/harnesses.js';
+import { openDraftPolicyModal, renderPoliciesView } from './js/views/policies.js';
 import { openNewProjectModal, openNewScheduleModal } from './js/views/projects.js';
 import { openNewTaskModal } from './js/views/workbench-modals.js';
 import { renderTaskDetail, renderTaskList } from './js/views/workbench.js';
@@ -37,6 +38,8 @@ hooks.renderGoalDetail = renderGoalDetail;
 hooks.renderHarnessesView = renderHarnessesView;
 hooks.renderEvalSuitesList = renderEvalSuitesList;
 hooks.renderEvalDetail = renderEvalDetail;
+hooks.renderPoliciesView = renderPoliciesView;
+hooks.openDraftPolicyModal = openDraftPolicyModal;
 hooks.renderAuditView = renderAuditView;
 hooks.connectWebSocket = connectWebSocket;
 hooks.closeWebSocket = closeWebSocket;
@@ -72,6 +75,9 @@ function wireEvents() {
         await loadGoalDetail(state.selectedGoalId, { quiet: true });
       } else if (state.view === 'evals' && state.selectedSuiteId) {
         await loadSuiteDetail(state.selectedSuiteId, { keepBatch: true, quiet: true });
+      } else if (state.view === 'policies') {
+        await loadPolicies({ quiet: true });
+        if (state.selectedPolicyId) await loadPolicyDetail(state.selectedPolicyId, { quiet: true });
       } else if (state.view === 'audit') {
         await loadAudit({ quiet: true });
       }
@@ -98,6 +104,16 @@ function wireEvents() {
         b.classList.toggle('active', b === btn);
       }
       renderTaskList();
+    });
+  }
+
+  for (const btn of document.querySelectorAll('#policy-state-filters .chip-btn')) {
+    btn.addEventListener('click', () => {
+      state.policyFilter = btn.dataset.filter;
+      for (const b of document.querySelectorAll('#policy-state-filters .chip-btn')) {
+        b.classList.toggle('active', b === btn);
+      }
+      renderPoliciesView();
     });
   }
 

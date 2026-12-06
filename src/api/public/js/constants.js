@@ -29,7 +29,11 @@ export const VIEW_META = {
   },
   evals: {
     title: '评估基准（Eval Bench）',
-    subtitle: '沉淀回归任务集，跨多 Harness / Agent 版本批量回放并以宿主实证检查统计通过率、耗时与同口径 Token 成本',
+    subtitle: '沉淀回归任务集（dev/val 防泄漏），支持 repeat=N 抗波动回放、pass-all@N / 翻转率 / 错误矩阵与同指纹 A/B 对比',
+  },
+  policies: {
+    title: '制度编译器（PolicyCompiler）',
+    subtitle: '从打回/失败原始 .blobs/ 轨迹起草 P1–P4 规则，经单变量反事实复现与分层 4-SHA 人工门禁激活，自动代谢误报与陈旧规则',
   },
   audit: {
     title: '审计与状态',

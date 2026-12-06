@@ -981,6 +981,15 @@ export class FeishuChannelService {
           lines.push(`  • [${gi.goalId.slice(0, 8)}] ${gi.title} (${gi.state}${gi.verdict ? '/' + gi.verdict : ''} · ${gi.succeededNodes}/${gi.totalNodes}${cf})`);
         }
       }
+      if (d.counts.stalePolicyRules > 0 || d.counts.draftPolicyRules > 0) {
+        lines.push(
+          '',
+          `🛡️ 制度编译器提醒：待审草稿 ${d.counts.draftPolicyRules} ｜ 误报/陈旧待退役 ${d.counts.stalePolicyRules}`,
+        );
+        for (const sr of (d.stalePolicyRules ?? []).slice(0, 5)) {
+          lines.push(`  • [${sr.projectName}] ${sr.priority} ${sr.ruleKey} v${sr.version} (${sr.staleReason}) — 请在 Web「制度编译器」评估退役或回滚`);
+        }
+      }
       await this.client.replyText(message.message_id, lines.join('\n')).catch(() => {});
       return;
     }

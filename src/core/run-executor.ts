@@ -99,6 +99,36 @@ export interface RunExecutorDeps {
     round: number;
   }) => Promise<void>;
   eventWriterOptions?: RunEventWriterOptions;
+  policyHooks?: {
+    formatSoftInstructions: (projectId: string, agentId: string | null, runId: string) => string;
+    isEvalReplayRun: (runId: string) => boolean;
+    listActiveTruthChecks: (projectId: string) => Array<{
+      ruleId: string;
+      ruleKey: string;
+      ruleSha: string;
+      title: string;
+      spec: import('../domain/types.js').PolicyTruthCheckSpec;
+    }>;
+    recordTruthCheckOutcomes: (params: {
+      projectId: string;
+      runId?: string | null;
+      treeSha: string;
+      outcomes: Array<{ ruleId: string; ruleSha: string; passed: boolean; detail: string }>;
+    }) => void;
+    evaluateHardGuardsForSnapshot: (params: {
+      projectId: string;
+      workspaceRoot: string;
+      baseSha: string;
+      treeSha: string;
+      targetKind: 'run' | 'goal' | 'delivery' | 'branch';
+      runId?: string | null;
+      passedCheckKinds?: ReadonlySet<import('../domain/types.js').EvalCheckSpec['kind']>;
+    }) => Promise<{
+      evaluated: number;
+      passed: boolean;
+      blockedRules: Array<{ ruleId: string; ruleKey: string; ruleSha: string; title: string; detail: string }>;
+    }>;
+  };
 }
 
 /**
@@ -579,13 +609,16 @@ export class RunExecutor {
         harness.adapterKind === 'proposal'
         && (task.acceptance_kind === 'evidence-review' || goalNodeMeta?.output_mode === 'artifact');
 
+      const p4Suffix = this.deps.policyHooks?.formatSoftInstructions(run.project_id, agent?.id ?? null, run.id) ?? '';
+      const combinedAgentInstructions = `${agent?.instructions ?? ''}${p4Suffix}`;
+
       const output = await adapter.run({
         runId: run.id,
         worktreePath: session.worktree_path,
         acceptanceKind: task.acceptance_kind,
         reportOnly: isReportOnly,
         instruction: run.instruction,
-        agentInstructions: agent?.instructions ?? '',
+        agentInstructions: combinedAgentInstructions,
         skills: agent?.skills ?? [],
         allowedPaths,
         nativeSessionId: session.native_session_id,
@@ -1025,6 +1058,15 @@ export class RunExecutor {
           }
         }
 
+        const activeP2Rules =
+          !goalNodeTruthMeta && this.deps.policyHooks && !this.deps.policyHooks.isEvalReplayRun(run.id)
+            ? this.deps.policyHooks.listActiveTruthChecks(run.project_id)
+            : [];
+        const p2StartIdx = checksToRun.length;
+        if (activeP2Rules.length > 0) {
+          checksToRun = [...checksToRun, ...activeP2Rules.map((r) => r.spec.check)];
+        }
+
         effectiveBlindPolicy = mergeBlindReviewPolicy(profile.blindReview, goalBlindOverride);
         const effectiveProfile = {
           ...profile,
@@ -1063,6 +1105,23 @@ export class RunExecutor {
               signal,
             })
           : [];
+
+        if (activeP2Rules.length > 0 && this.deps.policyHooks) {
+          this.deps.policyHooks.recordTruthCheckOutcomes({
+            projectId: run.project_id,
+            runId: run.id,
+            treeSha: finalSnap.treeSha,
+            outcomes: activeP2Rules.map((rule, i) => {
+              const r = results[p2StartIdx + i];
+              return {
+                ruleId: rule.ruleId,
+                ruleSha: rule.ruleSha,
+                passed: Boolean(r?.passed),
+                detail: r?.detail ?? 'missing result',
+              };
+            }),
+          });
+        }
 
         const touchedSensitive = profile.sensitivePaths.length > 0
           && changedFiles.some((file) => isPathWithinScope(file, profile.sensitivePaths));
@@ -1134,6 +1193,27 @@ export class RunExecutor {
           protectedTestsLocked: protectedTestBaseOids.length,
           blindReview,
         });
+        if (this.deps.policyHooks && !this.deps.policyHooks.isEvalReplayRun(run.id)) {
+          const passedKinds = new Set<import('../domain/types.js').EvalCheckSpec['kind']>(
+            results.filter((r) => r.passed).map((r) => r.kind),
+          );
+          const guardEval = await this.deps.policyHooks.evaluateHardGuardsForSnapshot({
+            projectId: run.project_id,
+            workspaceRoot: project.workspace_root,
+            baseSha: run.run_base,
+            treeSha: finalSnap.treeSha,
+            targetKind: 'run',
+            runId: run.id,
+            passedCheckKinds: passedKinds,
+          });
+          if (!guardEval.passed) {
+            computed.verdict = 'red';
+            for (const b of guardEval.blockedRules) {
+              const reason = `policy_guard_blocked:${b.ruleKey}`;
+              if (!computed.reasons.includes(reason)) computed.reasons.push(reason);
+            }
+          }
+        }
         const contractDigest = computeContractDigest({
           kind: 'task',
           title: task.title,

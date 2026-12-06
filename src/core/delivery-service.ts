@@ -27,6 +27,26 @@ export interface DeliveryServiceDeps {
   approvalTtlMs: number;
   getTask: (id: string) => TaskRow;
   getRun: (id: string) => TaskRunRow;
+  assertDeliveryHardGuardsInTx?: (params: {
+    projectId: string;
+    treeSha: string | null;
+    deliveredAt: number;
+    targetKind: 'delivery' | 'branch' | 'goal';
+    runId?: string | null;
+    goalId?: string | null;
+    actor: string;
+    allowPolicyOverride?: boolean;
+    overrideReason?: string;
+  }) => { checkedCount: number; overriddenRuleIds: string[] };
+  ensureHardGuardAttestations?: (params: {
+    projectId: string;
+    workspaceRoot: string;
+    baseSha: string;
+    treeSha: string;
+    targetKind: 'run' | 'goal' | 'delivery' | 'branch';
+    runId?: string | null;
+    goalId?: string | null;
+  }) => Promise<unknown>;
 }
 
 /**
@@ -45,6 +65,9 @@ export class DeliveryService {
       suppressNotify?: boolean;
       adjudication?: AdjudicationInput;
       skipAdjudication?: boolean;
+      skipPolicyGate?: boolean;
+      allowPolicyOverride?: boolean;
+      overrideReason?: string;
       goalId?: string | null;
       nodeId?: string | null;
     } = {},
@@ -60,6 +83,19 @@ export class DeliveryService {
         throw new CoreError(409, `Cannot accept run in state: ${run.state}`, 'approval_scope');
       }
       const ts = now();
+      const gateResult = !options.skipPolicyGate && this.deps.assertDeliveryHardGuardsInTx
+        ? this.deps.assertDeliveryHardGuardsInTx({
+            projectId: task.project_id,
+            treeSha: run.result_tree_sha,
+            deliveredAt: ts,
+            targetKind: 'delivery',
+            runId: run.id,
+            goalId: options.goalId ?? null,
+            actor: decidedBy,
+            allowPolicyOverride: options.allowPolicyOverride,
+            overrideReason: options.overrideReason,
+          })
+        : { checkedCount: 0, overriddenRuleIds: [] as string[] };
       const digest = canonicalDigest({ taskId, runId, treeSha: run.result_tree_sha, runBase: run.run_base });
       const approvalId = randomUUID();
 
@@ -76,8 +112,9 @@ export class DeliveryService {
         const verdictRow = storage.db
           .prepare('SELECT verdict, verdict_digest, reasons_json FROM run_truth_verdicts WHERE run_id = ?')
           .get(run.id) as Pick<RunTruthVerdictRow, 'verdict' | 'verdict_digest' | 'reasons_json'> | undefined;
+        const hasPolicyOverride = gateResult.overriddenRuleIds.length > 0;
         const needsAutoReceipt = verdictRow && (verdictRow.verdict === 'amber' || verdictRow.verdict === 'red');
-        if (needsAutoReceipt || options.adjudication) {
+        if (needsAutoReceipt || options.adjudication || hasPolicyOverride) {
           let reasons: string[] = [];
           if (verdictRow?.reasons_json) {
             try { reasons = JSON.parse(verdictRow.reasons_json) as string[]; } catch { reasons = []; }
@@ -86,6 +123,10 @@ export class DeliveryService {
           const targetDigest = verdictRow
             ? verdictRow.verdict_digest
             : canonicalDigest({ runId: run.id, treeSha: run.result_tree_sha, verdict: 'unverified' });
+          const overrideSuffix = hasPolicyOverride
+            ? `[policy_override: ${gateResult.overriddenRuleIds.length} P1 rule(s)] ${(options.overrideReason ?? '').trim()}`
+            : '';
+          const combinedRationale = [options.adjudication?.rationale ?? '', overrideSuffix].filter(Boolean).join(' ').trim();
           adjudication = insertAdjudicationInTx(storage, events, now, {
             projectId: task.project_id,
             targetKind: 'run',
@@ -99,7 +140,7 @@ export class DeliveryService {
             category: options.adjudication?.category ?? defaultAdjudicationCategory(reasons),
             dispositions: options.adjudication?.dispositions ?? [],
             knownLimits: options.adjudication?.knownLimits ?? '',
-            rationale: options.adjudication?.rationale ?? '',
+            rationale: combinedRationale,
             feedbackTag: feedbackTag ?? null,
             decidedBy,
           });
@@ -223,7 +264,13 @@ export class DeliveryService {
 
   async applyRunToBranch(
     runId: string,
-    options: { branchName?: string; autoAccept?: boolean; decidedBy?: string } = {},
+    options: {
+      branchName?: string;
+      autoAccept?: boolean;
+      decidedBy?: string;
+      allowPolicyOverride?: boolean;
+      overrideReason?: string;
+    } = {},
   ): Promise<{
     runId: string;
     taskId: string;
@@ -239,16 +286,43 @@ export class DeliveryService {
       throw new CoreError(409, `Run ${runId} must succeed with a tree snapshot before applying to a branch`);
     }
     let task = getTask(run.task_id);
+    const project = projects.get(task.project_id);
+    if (this.deps.ensureHardGuardAttestations) {
+      await this.deps.ensureHardGuardAttestations({
+        projectId: project.id,
+        workspaceRoot: project.workspace_root,
+        baseSha: run.run_base,
+        treeSha: run.result_tree_sha,
+        targetKind: 'branch',
+        runId: run.id,
+      });
+    }
     if (task.state !== 'completed') {
       if (options.autoAccept && task.state === 'review_required') {
-        this.acceptDelivery(task.id, run.id, options.decidedBy ?? 'owner');
+        this.acceptDelivery(task.id, run.id, options.decidedBy ?? 'owner', undefined, {
+          allowPolicyOverride: options.allowPolicyOverride,
+          overrideReason: options.overrideReason,
+        });
         task = getTask(run.task_id);
       } else {
         throw new CoreError(409, 'Delivery must be accepted before applying to a source repository branch', 'approval_scope');
       }
     }
+    if (this.deps.assertDeliveryHardGuardsInTx) {
+      storage.transaction(() => {
+        this.deps.assertDeliveryHardGuardsInTx!({
+          projectId: project.id,
+          treeSha: run.result_tree_sha,
+          deliveredAt: now(),
+          targetKind: 'branch',
+          runId: run.id,
+          actor: options.decidedBy ?? 'owner',
+          allowPolicyOverride: options.allowPolicyOverride,
+          overrideReason: options.overrideReason,
+        });
+      });
+    }
 
-    const project = projects.get(task.project_id);
     const changedFiles = await ledger.listChangedFiles(project.workspace_root, run.run_base, run.result_tree_sha);
     if (changedFiles.length === 0) {
       throw new CoreError(422, `Run ${runId} produced zero file changes; refusing to create an empty commit/branch`);

@@ -35,6 +35,7 @@ export const STATIC_JS_MODULES: readonly string[] = [
   '/js/views/projects.js',
   '/js/views/evals.js',
   '/js/views/evals-modals.js',
+  '/js/views/policies.js',
   '/js/views/audit.js',
 ];
 

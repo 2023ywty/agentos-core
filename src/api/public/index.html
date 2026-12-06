@@ -91,6 +91,10 @@
             <span>评估基准</span>
             <span id="nav-evals-count" class="nav-count">0</span>
           </button>
+          <button type="button" class="nav-item" data-view="policies">
+            <span>制度编译器</span>
+            <span id="nav-policies-count" class="nav-count">0</span>
+          </button>
           <button type="button" class="nav-item" data-view="audit">
             <span>审计与状态</span>
           </button>
@@ -260,6 +264,30 @@
               <div class="empty-state">
                 <h3>选择一个评估集</h3>
                 <p class="muted">从左侧选择或点击右上角「新建评估集」，跨多个 Harness / Agent 版本批量回放并用宿主确定性检查横向计分。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 6b: Policy Compiler -->
+        <section id="view-policies" class="view-pane hidden">
+          <div class="workbench-grid">
+            <div class="panel task-list-panel">
+              <div class="panel-header">
+                <div class="filter-tabs" id="policy-state-filters" role="tablist" aria-label="规则状态过滤">
+                  <button type="button" class="chip-btn active" data-filter="all">全部</button>
+                  <button type="button" class="chip-btn" data-filter="draft">草稿待审</button>
+                  <button type="button" class="chip-btn" data-filter="active">生效中</button>
+                  <button type="button" class="chip-btn" data-filter="stale_review">误报待退役</button>
+                  <button type="button" class="chip-btn" data-filter="closed">已回滚·退役</button>
+                </div>
+              </div>
+              <div id="policies-list" class="task-list"></div>
+            </div>
+            <div id="policy-detail-panel" class="panel task-detail-panel">
+              <div class="empty-state">
+                <h3>制度编译器（PolicyCompiler）</h3>
+                <p class="muted">将失败与人工打回轨迹编译为 P1–P4 可验证规则，经人类 byte-review 激活并在交付闸门拦截复发。</p>
               </div>
             </div>
           </div>

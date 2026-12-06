@@ -49,6 +49,23 @@ export interface CliParsedValues {
   resolver?: string;
   exclude?: string;
   include?: string;
+  repeat?: string;
+  split?: string;
+  baseline?: string;
+  candidate?: string;
+  state?: string;
+  priority?: string;
+  mode?: string;
+  run?: string;
+  task?: string;
+  goal?: string;
+  node?: string;
+  sha?: string;
+  receipt?: string;
+  'waiver-reason'?: string;
+  reason?: string;
+  'restore-previous'?: boolean;
+  actor?: string;
 }
 
 export function parseWorktreeConfigPatch(values: CliParsedValues): Partial<WorktreeGcConfig> {
@@ -327,6 +344,8 @@ export async function dispatchViaDaemon(
       {
         variants,
         maxSlots: values['max-slots'] ? Number(values['max-slots']) : 1,
+        repeatCount: values.repeat ? Number(values.repeat) : 1,
+        splitFilter: (values.split as 'all' | 'development' | 'validation' | undefined) ?? 'all',
         createdBy: 'cli-owner',
       },
       { timeoutMs: 120_000 },
@@ -354,6 +373,18 @@ export async function dispatchViaDaemon(
     }
   }
 
+  if (cmd === 'eval' && sub === 'compare') {
+    const baseline = values.baseline ?? positionals[2];
+    const candidate = values.candidate ?? positionals[3];
+    if (!baseline || !candidate) {
+      throw new Error('Usage: eval compare --baseline <batchId> --candidate <batchId>');
+    }
+    const qs = `baseline=${encodeURIComponent(baseline)}&candidate=${encodeURIComponent(candidate)}`;
+    const res = await client.getJson<unknown>(`/api/v1/evals/compare?${qs}`, { timeoutMs: 120_000 });
+    console.log(JSON.stringify(res, null, 2));
+    return true;
+  }
+
   if (cmd === 'eval' && sub === 'report') {
     const batchId = positionals[2];
     if (!batchId) throw new Error('Usage: eval report <batchId>');
@@ -377,6 +408,96 @@ export async function dispatchViaDaemon(
     const res = await client.getJson<{ storage: unknown }>('/api/v1/system/storage');
     console.log(JSON.stringify({ via: 'daemon', ...((res.storage ?? {}) as object) }, null, 2));
     return true;
+  }
+
+  if (cmd === 'policy') {
+    if (sub === 'list' || !sub) {
+      const qs = new URLSearchParams();
+      if (values.project) qs.set('project', values.project);
+      if (values.state) qs.set('state', values.state);
+      if (values.priority) qs.set('priority', values.priority);
+      const q = qs.toString();
+      const res = await client.getJson<Record<string, unknown>>(`/api/v1/policies${q ? `?${q}` : ''}`);
+      console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+      return true;
+    }
+    if (sub === 'draft') {
+      if (!values.project) {
+        throw new Error('Usage: policy draft --project <id> [--mode ai|manual] [--run <id>] [--task <id>] [--harness <id>] [--file <rule.json>]');
+      }
+      const filePayload = values.file
+        ? (JSON.parse(readFileSync(resolve(values.file), 'utf8')) as Record<string, unknown>)
+        : {};
+      const body: Record<string, unknown> = {
+        ...filePayload,
+        projectId: values.project,
+        mode: values.mode ?? filePayload.mode ?? 'ai',
+        createdBy: values.actor ?? 'cli-owner',
+      };
+      if (values.run) body.originRunId = values.run;
+      if (values.task) body.originTaskId = values.task;
+      if (values.goal) body.originGoalId = values.goal;
+      if (values.node) body.originNodeId = values.node;
+      if (values.harness) body.draftHarnessId = values.harness;
+      if (values.priority) body.preferredPriority = values.priority;
+      if (values.feedback) body.feedbackTag = values.feedback;
+      if (values.desc) body.userNote = values.desc;
+      const res = await client.postJson<Record<string, unknown>>('/api/v1/policies/draft', body, { timeoutMs: 180_000 });
+      console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+      return true;
+    }
+    if (sub === 'counterfactual') {
+      const ruleId = positionals[2];
+      if (!ruleId) throw new Error('Usage: policy counterfactual <ruleId> [--run <runId>]');
+      const body: Record<string, unknown> = { actor: values.actor ?? 'cli-owner' };
+      if (values.run) body.runId = values.run;
+      const res = await client.postJson<Record<string, unknown>>(
+        `/api/v1/policies/${encodeURIComponent(ruleId)}/counterfactual`,
+        body,
+        { timeoutMs: 120_000 },
+      );
+      console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+      return true;
+    }
+    if (sub === 'activate') {
+      const ruleId = positionals[2];
+      if (!ruleId || !values.sha) {
+        throw new Error('Usage: policy activate <ruleId> --sha <64hex> [--receipt <file.json> | --waiver-reason <text>]');
+      }
+      const body: Record<string, unknown> = {
+        expectedRuleSha: values.sha,
+        actor: values.actor ?? 'cli-owner',
+      };
+      if (values.receipt) body.replayReceipt = JSON.parse(readFileSync(resolve(values.receipt), 'utf8'));
+      if (values['waiver-reason']) body.bootstrapWaiver = { enabled: true, reason: values['waiver-reason'] };
+      const res = await client.postJson<Record<string, unknown>>(
+        `/api/v1/policies/${encodeURIComponent(ruleId)}/activate`,
+        body,
+      );
+      console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+      return true;
+    }
+    if (sub === 'rollback') {
+      const ruleId = positionals[2];
+      if (!ruleId || !values.reason) throw new Error('Usage: policy rollback <ruleId> --reason <text> [--restore-previous]');
+      const res = await client.postJson<Record<string, unknown>>(
+        `/api/v1/policies/${encodeURIComponent(ruleId)}/rollback`,
+        { reason: values.reason, restorePrevious: Boolean(values['restore-previous']), actor: values.actor ?? 'cli-owner' },
+      );
+      console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+      return true;
+    }
+    if (sub === 'retire') {
+      const ruleId = positionals[2];
+      if (!ruleId || !values.reason) throw new Error('Usage: policy retire <ruleId> --reason <text>');
+      const res = await client.postJson<Record<string, unknown>>(
+        `/api/v1/policies/${encodeURIComponent(ruleId)}/retire`,
+        { reason: values.reason, actor: values.actor ?? 'cli-owner' },
+      );
+      console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+      return true;
+    }
+    throw new Error('Usage: policy [list|draft|counterfactual|activate|rollback|retire]');
   }
 
   if (cmd === 'sandbox' && (sub === 'status' || !sub)) {

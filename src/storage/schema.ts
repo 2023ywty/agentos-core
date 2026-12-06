@@ -6,9 +6,9 @@ export const APPLICATION_ID = 0x414F5333; // AOS3
 /**
  * Clean v2.x SQLite STRICT schema (Decision D3).
  * Legacy v1.x databases (`user_version` 1..6) fail closed with explicit rebuild instructions.
- * Additive upgrades `v200 -> v201 -> v202` preserve existing v2.0 configs and history cleanly.
+ * Additive upgrades `v200 -> v201 -> v202 -> v203` preserve existing v2.0 configs and history cleanly.
  */
-export const SCHEMA_VERSION = 202;
+export const SCHEMA_VERSION = 203;
 export const LEGACY_MAX_SCHEMA_VERSION = 6;
 
 const TASK_RUNS_DDL = `
@@ -117,6 +117,160 @@ const RUN_ADJUDICATIONS_DDL = `
     BEFORE DELETE ON run_adjudications
   BEGIN
     SELECT RAISE(ABORT, 'run_adjudications is append-only');
+  END;
+`;
+
+const EVAL_TABLES_DDL = `
+  CREATE TABLE eval_cases (
+    id              TEXT PRIMARY KEY NOT NULL,
+    suite_id        TEXT NOT NULL REFERENCES eval_suites(id),
+    ordinal         INTEGER NOT NULL CHECK (ordinal >= 0),
+    title           TEXT NOT NULL,
+    description     TEXT NOT NULL,
+    acceptance      TEXT NOT NULL DEFAULT '',
+    acceptance_kind TEXT NOT NULL CHECK (acceptance_kind IN ('byte-review', 'evidence-review')),
+    split           TEXT NOT NULL DEFAULT 'development' CHECK (split IN ('development', 'validation')),
+    paths_json      TEXT NOT NULL CHECK (json_valid(paths_json)),
+    checks_json     TEXT NOT NULL CHECK (json_valid(checks_json)),
+    created_at      INTEGER NOT NULL,
+    UNIQUE (suite_id, ordinal)
+  ) STRICT;
+  CREATE INDEX eval_cases_by_suite ON eval_cases(suite_id, ordinal);
+
+  CREATE TABLE eval_batches (
+    id                TEXT PRIMARY KEY NOT NULL,
+    suite_id          TEXT NOT NULL REFERENCES eval_suites(id),
+    project_id        TEXT NOT NULL REFERENCES projects(id),
+    base_sha          TEXT NOT NULL,
+    variants_json     TEXT NOT NULL CHECK (json_valid(variants_json)),
+    max_slots         INTEGER NOT NULL DEFAULT 1 CHECK (max_slots >= 1 AND max_slots <= 2),
+    repeat_count      INTEGER NOT NULL DEFAULT 1 CHECK (repeat_count >= 1 AND repeat_count <= 5),
+    split_filter      TEXT NOT NULL DEFAULT 'all' CHECK (split_filter IN ('all', 'development', 'validation')),
+    evaluator_digest  TEXT NOT NULL CHECK (length(evaluator_digest) = 64),
+    input_fingerprint TEXT NOT NULL CHECK (length(input_fingerprint) = 64),
+    state             TEXT NOT NULL CHECK (state IN ('running', 'completed', 'cancelled')),
+    created_by        TEXT NOT NULL,
+    created_at        INTEGER NOT NULL,
+    completed_at      INTEGER
+  ) STRICT;
+  CREATE INDEX eval_batches_by_suite ON eval_batches(suite_id, created_at);
+
+  CREATE TABLE eval_batch_items (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    batch_id            TEXT NOT NULL REFERENCES eval_batches(id),
+    case_id             TEXT NOT NULL REFERENCES eval_cases(id),
+    variant_index       INTEGER NOT NULL CHECK (variant_index >= 0),
+    repeat_index        INTEGER NOT NULL DEFAULT 1 CHECK (repeat_index >= 1 AND repeat_index <= 5),
+    variant_label       TEXT NOT NULL,
+    task_id             TEXT NOT NULL REFERENCES tasks(id),
+    experiment_group_id TEXT REFERENCES experiment_groups(id),
+    run_id              TEXT NOT NULL UNIQUE REFERENCES task_runs(id),
+    grade_state         TEXT NOT NULL CHECK (grade_state IN ('pending', 'passed', 'failed', 'error')),
+    passed_checks       INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
+    total_checks        INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
+    grade_json          TEXT CHECK (grade_json IS NULL OR json_valid(grade_json)),
+    graded_at           INTEGER,
+    grading_claimed_at  INTEGER,
+    UNIQUE (batch_id, case_id, variant_index, repeat_index)
+  ) STRICT;
+  CREATE INDEX eval_batch_items_by_batch ON eval_batch_items(batch_id, case_id, variant_index, repeat_index);
+`;
+
+const POLICY_RULES_DDL = `
+  CREATE TABLE policy_rules (
+    id                         TEXT PRIMARY KEY NOT NULL,
+    project_id                 TEXT NOT NULL REFERENCES projects(id),
+    rule_key                   TEXT NOT NULL,
+    version                    INTEGER NOT NULL CHECK (version >= 1),
+    priority                   TEXT NOT NULL CHECK (priority IN ('P1', 'P2', 'P3', 'P4')),
+    kind                       TEXT NOT NULL CHECK (kind IN ('hard_guard', 'truth_check', 'eval_case', 'soft_instruction_pr')),
+    title                      TEXT NOT NULL,
+    rationale                  TEXT NOT NULL DEFAULT '',
+    state                      TEXT NOT NULL CHECK (state IN ('draft', 'active', 'stale_review', 'retired', 'rolled_back')),
+    verification_state         TEXT NOT NULL CHECK (verification_state IN (
+                                 'unverified_suggestion', 'counterfactual_verified', 'eval_verified', 'bootstrap_waived')),
+    spec_json                  TEXT NOT NULL CHECK (json_valid(spec_json)),
+    rule_sha                   TEXT NOT NULL CHECK (length(rule_sha) = 64),
+    origin_kind                TEXT NOT NULL CHECK (origin_kind IN (
+                                 'run_failure', 'approval_reject', 'adjudication', 'goal_node_failure', 'manual')),
+    origin_run_id              TEXT REFERENCES task_runs(id),
+    origin_task_id             TEXT REFERENCES tasks(id),
+    origin_approval_id         TEXT REFERENCES approvals(id),
+    origin_goal_id             TEXT REFERENCES goals(id),
+    origin_node_id             TEXT,
+    feedback_tag               TEXT,
+    source_blob_shas_json      TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(source_blob_shas_json)),
+    draft_mode                 TEXT NOT NULL CHECK (draft_mode IN ('ai', 'manual')),
+    draft_harness_id           TEXT REFERENCES harnesses(id),
+    draft_prompt_blob_sha      TEXT CHECK (draft_prompt_blob_sha IS NULL OR length(draft_prompt_blob_sha) = 64),
+    draft_response_blob_sha    TEXT CHECK (draft_response_blob_sha IS NULL OR length(draft_response_blob_sha) = 64),
+    compile_cost_micro_usd     INTEGER CHECK (compile_cost_micro_usd IS NULL OR compile_cost_micro_usd >= 0),
+    est_save_per_hit_micro_usd INTEGER CHECK (est_save_per_hit_micro_usd IS NULL OR est_save_per_hit_micro_usd >= 0),
+    counterfactual_json        TEXT CHECK (counterfactual_json IS NULL OR json_valid(counterfactual_json)),
+    promotion_receipt_json     TEXT CHECK (promotion_receipt_json IS NULL OR json_valid(promotion_receipt_json)),
+    materialized_case_id       TEXT REFERENCES eval_cases(id),
+    previous_rule_id           TEXT REFERENCES policy_rules(id),
+    received_on                INTEGER NOT NULL,
+    valid_from                 INTEGER,
+    released_at                INTEGER,
+    release_tombstone          TEXT,
+    stale_reason               TEXT,
+    hit_count                  INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    blocked_count              INTEGER NOT NULL DEFAULT 0 CHECK (blocked_count >= 0),
+    human_override_count       INTEGER NOT NULL DEFAULT 0 CHECK (human_override_count >= 0),
+    last_hit_at                INTEGER,
+    created_by                 TEXT NOT NULL,
+    approved_by                TEXT,
+    created_at                 INTEGER NOT NULL,
+    updated_at                 INTEGER NOT NULL,
+    UNIQUE (project_id, rule_key, version),
+    CHECK (
+      (priority = 'P1' AND kind = 'hard_guard') OR
+      (priority = 'P2' AND kind = 'truth_check') OR
+      (priority = 'P3' AND kind = 'eval_case') OR
+      (priority = 'P4' AND kind = 'soft_instruction_pr')
+    )
+  ) STRICT;
+  CREATE UNIQUE INDEX policy_rules_one_active_per_key
+    ON policy_rules(project_id, rule_key) WHERE state IN ('active', 'stale_review');
+  CREATE INDEX policy_rules_by_project_state ON policy_rules(project_id, state, priority, updated_at);
+  CREATE INDEX policy_rules_by_key ON policy_rules(project_id, rule_key, version);
+`;
+
+const POLICY_RULE_EVENTS_DDL = `
+  CREATE TABLE policy_rule_events (
+    id          TEXT PRIMARY KEY NOT NULL,
+    rule_id     TEXT NOT NULL REFERENCES policy_rules(id),
+    project_id  TEXT NOT NULL REFERENCES projects(id),
+    rule_sha    TEXT NOT NULL CHECK (length(rule_sha) = 64),
+    event_kind  TEXT NOT NULL CHECK (event_kind IN (
+                  'drafted', 'edited', 'counterfactual', 'activated', 'rolled_back',
+                  'retired', 'stale_flagged', 'guard_checked', 'guard_blocked',
+                  'human_override', 'truth_checked', 'truth_failed',
+                  'instruction_applied', 'eval_case_materialized')),
+    target_kind TEXT CHECK (target_kind IS NULL OR target_kind IN ('run', 'goal', 'delivery', 'branch', 'rule')),
+    run_id      TEXT REFERENCES task_runs(id),
+    goal_id     TEXT REFERENCES goals(id),
+    tree_sha    TEXT,
+    accepted    INTEGER CHECK (accepted IS NULL OR accepted IN (0, 1)),
+    checked_at  INTEGER NOT NULL,
+    actor       TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(detail_json))
+  ) STRICT;
+  CREATE INDEX policy_rule_events_by_rule ON policy_rule_events(rule_id, checked_at);
+  CREATE INDEX policy_rule_events_attestation
+    ON policy_rule_events(project_id, tree_sha, rule_id, rule_sha, accepted, checked_at)
+    WHERE tree_sha IS NOT NULL AND accepted IS NOT NULL;
+  CREATE INDEX policy_rule_events_by_run ON policy_rule_events(run_id, checked_at) WHERE run_id IS NOT NULL;
+  CREATE TRIGGER policy_rule_events_no_update
+    BEFORE UPDATE ON policy_rule_events
+  BEGIN
+    SELECT RAISE(ABORT, 'policy_rule_events is append-only');
+  END;
+  CREATE TRIGGER policy_rule_events_no_delete
+    BEFORE DELETE ON policy_rule_events
+  BEGIN
+    SELECT RAISE(ABORT, 'policy_rule_events is append-only');
   END;
 `;
 
@@ -404,53 +558,7 @@ export const SCHEMA_SQL = `
   ) STRICT;
   CREATE INDEX eval_suites_by_project ON eval_suites(project_id, created_at);
 
-  CREATE TABLE eval_cases (
-    id              TEXT PRIMARY KEY NOT NULL,
-    suite_id        TEXT NOT NULL REFERENCES eval_suites(id),
-    ordinal         INTEGER NOT NULL CHECK (ordinal >= 0),
-    title           TEXT NOT NULL,
-    description     TEXT NOT NULL,
-    acceptance      TEXT NOT NULL DEFAULT '',
-    acceptance_kind TEXT NOT NULL CHECK (acceptance_kind IN ('byte-review', 'evidence-review')),
-    paths_json      TEXT NOT NULL CHECK (json_valid(paths_json)),
-    checks_json     TEXT NOT NULL CHECK (json_valid(checks_json)),
-    created_at      INTEGER NOT NULL,
-    UNIQUE (suite_id, ordinal)
-  ) STRICT;
-  CREATE INDEX eval_cases_by_suite ON eval_cases(suite_id, ordinal);
-
-  CREATE TABLE eval_batches (
-    id            TEXT PRIMARY KEY NOT NULL,
-    suite_id      TEXT NOT NULL REFERENCES eval_suites(id),
-    project_id    TEXT NOT NULL REFERENCES projects(id),
-    base_sha      TEXT NOT NULL,
-    variants_json TEXT NOT NULL CHECK (json_valid(variants_json)),
-    max_slots     INTEGER NOT NULL DEFAULT 1 CHECK (max_slots >= 1 AND max_slots <= 2),
-    state         TEXT NOT NULL CHECK (state IN ('running', 'completed', 'cancelled')),
-    created_by    TEXT NOT NULL,
-    created_at    INTEGER NOT NULL,
-    completed_at  INTEGER
-  ) STRICT;
-  CREATE INDEX eval_batches_by_suite ON eval_batches(suite_id, created_at);
-
-  CREATE TABLE eval_batch_items (
-    id                  TEXT PRIMARY KEY NOT NULL,
-    batch_id            TEXT NOT NULL REFERENCES eval_batches(id),
-    case_id             TEXT NOT NULL REFERENCES eval_cases(id),
-    variant_index       INTEGER NOT NULL CHECK (variant_index >= 0),
-    variant_label       TEXT NOT NULL,
-    task_id             TEXT NOT NULL REFERENCES tasks(id),
-    experiment_group_id TEXT REFERENCES experiment_groups(id),
-    run_id              TEXT NOT NULL UNIQUE REFERENCES task_runs(id),
-    grade_state         TEXT NOT NULL CHECK (grade_state IN ('pending', 'passed', 'failed', 'error')),
-    passed_checks       INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
-    total_checks        INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
-    grade_json          TEXT CHECK (grade_json IS NULL OR json_valid(grade_json)),
-    graded_at           INTEGER,
-    grading_claimed_at  INTEGER,
-    UNIQUE (batch_id, case_id, variant_index)
-  ) STRICT;
-  CREATE INDEX eval_batch_items_by_batch ON eval_batch_items(batch_id, case_id, variant_index);
+${EVAL_TABLES_DDL}
 
 ${RUN_TRUTH_VERDICTS_DDL}
 
@@ -546,6 +654,8 @@ ${RUN_TRUTH_VERDICTS_DDL}
     UNIQUE (goal_id, round)
   ) STRICT;
 ${RUN_ADJUDICATIONS_DDL}
+${POLICY_RULES_DDL}
+${POLICY_RULE_EVENTS_DDL}
 `;
 
 export function readSchemaVersion(db: DatabaseSync): number {
@@ -726,6 +836,132 @@ function upgradeV201ToV202(db: DatabaseSync): void {
   }
 }
 
+function upgradeV202ToV203(db: DatabaseSync): void {
+  assertStorageIdentity(db);
+  // Staging double-copy WITHOUT `ALTER TABLE RENAME` so incoming FK DDL stays byte-identical to fresh v203.
+  const prevFkRow = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined;
+  const restoreFkOn = Number(prevFkRow?.foreign_keys ?? 1) !== 0;
+  db.exec('PRAGMA foreign_keys = OFF');
+  let inTx = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    inTx = true;
+
+    const oldCases = db.prepare(`
+      SELECT id, suite_id, ordinal, title, description, acceptance, acceptance_kind, paths_json, checks_json, created_at
+      FROM eval_cases
+      ORDER BY suite_id ASC, ordinal ASC
+    `).all() as Array<{
+      id: string;
+      suite_id: string;
+      ordinal: number;
+      title: string;
+      description: string;
+      acceptance: string;
+      acceptance_kind: string;
+      paths_json: string;
+      checks_json: string;
+      created_at: number;
+    }>;
+
+    const oldBatches = db.prepare(`
+      SELECT id, suite_id, project_id, base_sha, variants_json, max_slots, state, created_by, created_at, completed_at
+      FROM eval_batches
+      ORDER BY created_at ASC
+    `).all() as Array<{
+      id: string;
+      suite_id: string;
+      project_id: string;
+      base_sha: string;
+      variants_json: string;
+      max_slots: number;
+      state: string;
+      created_by: string;
+      created_at: number;
+      completed_at: number | null;
+    }>;
+
+    db.exec('DROP TABLE IF EXISTS _eval_batch_items_v202_bak');
+    db.exec(`
+      CREATE TABLE _eval_batch_items_v202_bak AS
+      SELECT id, batch_id, case_id, variant_index, variant_label, task_id, experiment_group_id,
+             run_id, grade_state, passed_checks, total_checks, grade_json, graded_at, grading_claimed_at
+      FROM eval_batch_items
+    `);
+
+    db.exec('DROP TABLE eval_batch_items');
+    db.exec('DROP TABLE eval_batches');
+    db.exec('DROP TABLE eval_cases');
+    db.exec(EVAL_TABLES_DDL);
+
+    const insCase = db.prepare(`
+      INSERT INTO eval_cases (
+        id, suite_id, ordinal, title, description, acceptance, acceptance_kind, split, paths_json, checks_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'development', ?, ?, ?)
+    `);
+    const casesBySuite = new Map<string, typeof oldCases>();
+    for (const c of oldCases) {
+      insCase.run(
+        c.id, c.suite_id, c.ordinal, c.title, c.description, c.acceptance, c.acceptance_kind,
+        c.paths_json, c.checks_json, c.created_at,
+      );
+      const list = casesBySuite.get(c.suite_id) ?? [];
+      list.push(c);
+      casesBySuite.set(c.suite_id, list);
+    }
+
+    const insBatch = db.prepare(`
+      INSERT INTO eval_batches (
+        id, suite_id, project_id, base_sha, variants_json, max_slots,
+        repeat_count, split_filter, evaluator_digest, input_fingerprint,
+        state, created_by, created_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 'all', ?, ?, ?, ?, ?, ?)
+    `);
+    for (const b of oldBatches) {
+      const suiteCases = casesBySuite.get(b.suite_id) ?? [];
+      const evalDigest = sha256Hex(
+        `v202-backfill:evaluator:${b.suite_id}:${suiteCases.map((c) => `${c.id}:${c.checks_json}`).join('|')}`,
+      );
+      const inputFingerprint = sha256Hex(
+        `v202-backfill:input:${b.suite_id}:${b.base_sha}:1:all:${b.max_slots}:${evalDigest}:${suiteCases.map((c) => `${c.id}:${c.ordinal}:${c.paths_json}`).join('|')}`,
+      );
+      insBatch.run(
+        b.id, b.suite_id, b.project_id, b.base_sha, b.variants_json, b.max_slots,
+        evalDigest, inputFingerprint, b.state, b.created_by, b.created_at, b.completed_at,
+      );
+    }
+
+    db.exec(`
+      INSERT INTO eval_batch_items (
+        id, batch_id, case_id, variant_index, repeat_index, variant_label, task_id,
+        experiment_group_id, run_id, grade_state, passed_checks, total_checks,
+        grade_json, graded_at, grading_claimed_at
+      )
+      SELECT id, batch_id, case_id, variant_index, 1, variant_label, task_id,
+             experiment_group_id, run_id, grade_state, passed_checks, total_checks,
+             grade_json, graded_at, grading_claimed_at
+      FROM _eval_batch_items_v202_bak
+    `);
+    db.exec('DROP TABLE _eval_batch_items_v202_bak');
+
+    db.exec(POLICY_RULES_DDL);
+    db.exec(POLICY_RULE_EVENTS_DDL);
+    db.exec('PRAGMA user_version = 203');
+
+    const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkIssues.length > 0) {
+      throw new Error(`Foreign key check failed during v202->v203 upgrade (${fkIssues.length} violation(s))`);
+    }
+    db.exec('COMMIT');
+    inTx = false;
+  } catch (error) {
+    if (inTx) db.exec('ROLLBACK');
+    throw error;
+  } finally {
+    if (restoreFkOn) db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
 export function migrateSchema(db: DatabaseSync): void {
   let current = readSchemaVersion(db);
   if (!Number.isInteger(current) || current < 0) {
@@ -757,6 +993,10 @@ export function migrateSchema(db: DatabaseSync): void {
   if (current === 201) {
     upgradeV201ToV202(db);
     current = 202;
+  }
+  if (current === 202) {
+    upgradeV202ToV203(db);
+    current = 203;
   }
 
   assertStorageSchema(db);

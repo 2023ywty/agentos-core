@@ -715,8 +715,12 @@ export class GoalTeamService {
   exportGoalPatch(goalId: string) {
     return this.reducer.exportGoalPatch(goalId);
   }
-  applyGoalToBranch(goalId: string, branchName?: string) {
-    return this.reducer.applyGoalToBranch(goalId, branchName);
+  applyGoalToBranch(
+    goalId: string,
+    branchName?: string,
+    options?: { decidedBy?: string; allowPolicyOverride?: boolean; overrideReason?: string },
+  ) {
+    return this.reducer.applyGoalToBranch(goalId, branchName, options);
   }
 
   stopGoal(goalId: string): GoalDetailView {
@@ -788,45 +792,80 @@ export class GoalTeamService {
    * Decision #6 (v1.2-a) + v2.0-b Non-Destructive Adjudication: cascades child completion and
    * appends an immutable `run_adjudications` receipt for `amber`/`red` Goals without mutating verdicts.
    */
-  acceptGoal(goalId: string, decidedBy = 'owner', options: { adjudication?: AdjudicationInput; feedbackTag?: string } = {}): GoalDetailView {
+  acceptGoal(
+    goalId: string,
+    decidedBy = 'owner',
+    options: {
+      adjudication?: AdjudicationInput;
+      feedbackTag?: string;
+      allowPolicyOverride?: boolean;
+      overrideReason?: string;
+    } = {},
+  ): GoalDetailView {
     const goal = this.getGoal(goalId);
     if (!['review_required', 'partial_failed'].includes(goal.state)) {
       throw new CoreError(409, `Cannot accept goal in state: ${goal.state}`);
     }
-    let cascadedChildTasks = 0;
+    const latestTruth = this.getGoalDetail(goalId).totalTruth;
+    const childTargets: Array<{ taskId: string; runId: string }> = [];
     for (const n of readGoalNodes(this.core, goalId)) {
       if (n.state !== 'succeeded' || !n.task_id || !n.latest_run_id) continue;
       const taskRow = this.core.storage.db.prepare('SELECT id, state FROM tasks WHERE id = ?').get(n.task_id) as { id: string; state: string } | undefined;
       const runRow = this.core.storage.db.prepare('SELECT id, state FROM task_runs WHERE id = ?').get(n.latest_run_id) as { id: string; state: string } | undefined;
       if (taskRow?.state === 'review_required' && runRow?.state === 'succeeded') {
-        this.core.acceptDelivery(taskRow.id, runRow.id, decidedBy, undefined, { suppressNotify: true, skipGoalSync: true, skipAdjudication: true });
-        cascadedChildTasks += 1;
+        childTargets.push({ taskId: taskRow.id, runId: runRow.id });
       }
     }
-    const latestTruth = this.getGoalDetail(goalId).totalTruth;
+    const cascadedChildTasks = childTargets.length;
     this.core.storage.transaction(() => {
-      if (goal.verdict === 'amber' || goal.verdict === 'red' || options.adjudication) {
+      const ts = this.now();
+      const gateResult = goal.merged_tree_sha
+        ? this.core.policies.assertDeliveryHardGuardsInTx({
+            projectId: goal.project_id,
+            treeSha: goal.merged_tree_sha,
+            deliveredAt: ts,
+            targetKind: 'goal',
+            goalId: goal.id,
+            actor: decidedBy,
+            allowPolicyOverride: options.allowPolicyOverride,
+            overrideReason: options.overrideReason,
+          })
+        : { checkedCount: 0, overriddenRuleIds: [] as string[] };
+      const hasPolicyOverride = gateResult.overriddenRuleIds.length > 0;
+      if (goal.verdict === 'amber' || goal.verdict === 'red' || options.adjudication || hasPolicyOverride) {
         const targetVerdict = goal.verdict ?? latestTruth?.verdict ?? 'unverified';
         const targetVerdictDigest = latestTruth?.verdictDigest
           ?? canonicalDigest({ goalId: goal.id, treeSha: goal.merged_tree_sha, verdict: targetVerdict });
+        const overrideSuffix = hasPolicyOverride
+          ? `[policy_override: ${gateResult.overriddenRuleIds.length} P1 rule(s)] ${(options.overrideReason ?? '').trim()}`
+          : '';
+        const combinedRationale = [options.adjudication?.rationale ?? '', overrideSuffix].filter(Boolean).join(' ').trim();
         insertAdjudicationInTx(this.core.storage, this.core.events, this.now, {
           projectId: goal.project_id, targetKind: 'goal', goalId: goal.id,
           targetVerdict, targetVerdictDigest, action: 'accept_goal',
           category: options.adjudication?.category ?? defaultAdjudicationCategory(latestTruth?.reasons ?? []),
           dispositions: options.adjudication?.dispositions ?? [],
           knownLimits: options.adjudication?.knownLimits ?? '',
-          rationale: options.adjudication?.rationale ?? '',
+          rationale: combinedRationale,
           feedbackTag: options.feedbackTag ?? null, decidedBy,
         });
       }
       this.core.storage.db.prepare(
         "UPDATE goals SET state = 'completed', ended_at = COALESCE(ended_at, ?), version = version + 1 WHERE id = ?",
-      ).run(this.now(), goalId);
+      ).run(ts, goalId);
       this.core.events.emit({
         type: 'goal.completed', projectId: goal.project_id,
         payload: { goalId, decidedBy, verdict: goal.verdict, cascadedChildTasks },
       });
     });
+    for (const ct of childTargets) {
+      this.core.acceptDelivery(ct.taskId, ct.runId, decidedBy, undefined, {
+        suppressNotify: true,
+        skipGoalSync: true,
+        skipAdjudication: true,
+        skipPolicyGate: true,
+      });
+    }
     return this.getGoalDetail(goalId);
   }
 

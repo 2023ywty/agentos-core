@@ -179,6 +179,26 @@ export function renderRuntimeNodes(detail) {
         }),
       );
     }
+    if (['failed', 'blocked', 'blocked_safety', 'degraded'].includes(node.state)) {
+      actions.appendChild(
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          dataset: { action: 'node-compile-policy', nodeKey: node.node_key },
+          text: '编译为制度草稿',
+          onClick: () => hooks.openDraftPolicyModal({
+            projectId: goal.project_id,
+            mode: 'ai',
+            originKind: 'goal_node_failure',
+            originGoalId: goal.id,
+            originNodeId: node.id,
+            originTaskId: node.task_id || undefined,
+            originRunId: node.latest_run_id || undefined,
+            titleHint: `${goal.title} · ${node.node_key}`,
+          }),
+        }),
+      );
+    }
     if (node.task_id) {
       actions.appendChild(
         el('button', {

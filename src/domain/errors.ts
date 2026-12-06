@@ -16,7 +16,10 @@ export type DenialReason =
   | 'capability_unmeasurable'
   | 'capability_gate_blocked'
   | 'sandbox_unavailable'
-  | 'sandbox_image_missing';
+  | 'sandbox_image_missing'
+  | 'policy_guard_blocked'
+  | 'policy_downgrade_blocked'
+  | 'validation_leak_blocked';
 
 export class CoreError extends Error {
   constructor(

@@ -3,10 +3,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { z } from 'zod';
 import type { FeishuChannelService } from '../channels/feishu/service.js';
 import type { ControlPlane } from '../core/control-plane.js';
-import { frameGoalProblem } from '../core/goals/problem-framer.js';
 import { initDomesticPresets } from '../core/presets.js';
 import { CoreError } from '../domain/errors.js';
 import { attachRealtime } from './realtime.js';
+import { handleEvalRoutes } from './routes/evals.js';
+import { handleGoalRoutes } from './routes/goals.js';
+import { handlePolicyRoutes } from './routes/policies.js';
 import { SandboxContainerConfigSchema, Schemas } from './schemas.js';
 import { loadStaticAsset, resolveStaticRoute, STATIC_SECURITY_HEADERS } from './static-assets.js';
 
@@ -334,6 +336,7 @@ export async function startServer(
           schedules: core.scheduler.list(),
           evalSuites: core.evals.listSuites(),
           goals: core.goals.listGoals(),
+          policies: core.policies.getDigestSummary(),
           digest: core.buildAttentionDigest(),
           cursor: core.events.bounds().latest,
         }, requestId);
@@ -515,8 +518,22 @@ export async function startServer(
       match = /^\/api\/v1\/tasks\/([^/]+)\/accept$/.exec(path);
       if (method === 'POST' && match) {
         const input = await readJsonBody(req, Schemas.acceptDelivery);
+        const runRow = core.getRun(input.runId);
+        if (runRow.result_tree_sha) {
+          const project = core.projects.get(runRow.project_id);
+          await core.policies.ensureHardGuardAttestations({
+            projectId: project.id,
+            workspaceRoot: project.workspace_root,
+            baseSha: runRow.run_base,
+            treeSha: runRow.result_tree_sha,
+            targetKind: 'delivery',
+            runId: runRow.id,
+          });
+        }
         const result = core.acceptDelivery(match[1]!, input.runId, input.decidedBy, input.feedbackTag, {
           adjudication: input.adjudication,
+          allowPolicyOverride: input.allowPolicyOverride,
+          overrideReason: input.overrideReason,
         });
         sendJson(res, 200, result, requestId);
         return;
@@ -644,230 +661,10 @@ export async function startServer(
         return;
       }
 
-      if (method === 'GET' && path === '/api/v1/evals/suites') {
-        const projectId = url.searchParams.get('project') ?? undefined;
-        sendJson(res, 200, { suites: core.evals.listSuites(projectId) }, requestId);
-        return;
-      }
-      if (method === 'POST' && path === '/api/v1/evals/suites') {
-        const input = await readJsonBody(req, Schemas.evalSuiteCreate);
-        const created = core.evals.createSuite(input);
-        sendJson(res, 201, created, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/evals\/suites\/([^/]+)\/cases$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.evalCaseAdd);
-        const evalCase = 'fromTaskId' in input
-          ? await core.evals.importCaseFromTask(match[1]!, input.fromTaskId, input.checks)
-          : core.evals.addCase(match[1]!, input);
-        sendJson(res, 201, { evalCase }, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/evals\/suites\/([^/]+)\/run$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.evalBatchRun);
-        const started = await core.evals.runBatch(match[1]!, input);
-        sendJson(res, 202, started, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/evals\/suites\/([^/]+)$/.exec(path);
-      if (method === 'GET' && match) {
-        sendJson(res, 200, core.evals.getSuiteDetail(match[1]!), requestId);
-        return;
-      }
-      match = /^\/api\/v1\/evals\/batches\/([^/]+)\/grade$/.exec(path);
-      if (method === 'POST' && match) {
-        sendJson(res, 200, await core.evals.gradeBatch(match[1]!), requestId);
-        return;
-      }
-      match = /^\/api\/v1\/evals\/batches\/([^/]+)\/cancel$/.exec(path);
-      if (method === 'POST' && match) {
-        sendJson(res, 200, core.evals.cancelBatch(match[1]!, 'owner'), requestId);
-        return;
-      }
-      match = /^\/api\/v1\/evals\/batches\/([^/]+)$/.exec(path);
-      if (method === 'GET' && match) {
-        sendJson(res, 200, await core.evals.getBatchReport(match[1]!), requestId);
-        return;
-      }
-
-      if (method === 'GET' && path === '/api/v1/goals') {
-        const projectId = url.searchParams.get('project') ?? url.searchParams.get('projectId') ?? undefined;
-        sendJson(res, 200, { goals: core.goals.listGoals(projectId) }, requestId);
-        return;
-      }
-      if (method === 'POST' && path === '/api/v1/goals/frame') {
-        const input = await readJsonBody(req, Schemas.goalFrame);
-        sendJson(res, 200, frameGoalProblem(input), requestId);
-        return;
-      }
-      if (method === 'POST' && path === '/api/v1/goals') {
-        const input = await readJsonBody(req, Schemas.goalCreate);
-        const detail = await core.goals.createGoal(input);
-        sendJson(res, 201, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/plan$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalPlan);
-        const planned = await core.goals.planGoal(match[1]!, input);
-        sendJson(res, 200, planned, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/blueprint$/.exec(path);
-      if (method === 'POST' && match) {
-        const { version, ...rest } = await readJsonBody(req, Schemas.goalBlueprintUpdate);
-        const detail = core.goals.updateBlueprint(match[1]!, version, rest);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/approve$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalApprove);
-        const detail = await core.goals.approveAndStart(match[1]!, input.version);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/retry$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalNodeRetry);
-        const detail = await core.goals.retryNode(match[1]!, match[2]!, input);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/confirm$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalNodeConfirm);
-        const detail = await core.goals.confirmNodeArtifact(match[1]!, match[2]!, input);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/resume$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalNodeResume);
-        const resumed = await core.goals.resumeNode(match[1]!, match[2]!, input);
-        sendJson(res, 200, resumed, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/fork$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalNodeFork);
-        const forked = await core.goals.forkNodeFromCheckpoint(match[1]!, match[2]!, input);
-        sendJson(res, 200, forked, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/experiment$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalNodeExperiment);
-        const started = await core.goals.startNodeExperiment(match[1]!, match[2]!, input);
-        sendJson(res, 201, started, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/nodes\/([^/]+)\/skip$/.exec(path);
-      if (method === 'POST' && match) {
-        const detail = await core.goals.skipNode(match[1]!, match[2]!);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/diff$/.exec(path);
-      if (method === 'GET' && match) {
-        const diff = await core.goals.getGoalDiff(match[1]!);
-        sendJson(res, 200, diff, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/patch$/.exec(path);
-      if (method === 'GET' && match) {
-        const exported = await core.goals.exportGoalPatch(match[1]!);
-        res.writeHead(200, {
-          'Content-Type': 'text/plain; charset=utf-8',
-          'Content-Disposition': `attachment; filename="${exported.filename}"`,
-          'X-Request-Id': requestId,
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'no-store',
-        });
-        res.end(exported.patch, 'utf8');
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/apply-branch$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalApplyBranch);
-        const applied = await core.goals.applyGoalToBranch(match[1]!, input.branchName);
-        sendJson(res, 200, applied, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/reduce$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalReduce);
-        const detail = await core.goals.reduceGoal(match[1]!, input);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/fix-truth$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalFixTruth);
-        const detail = await core.goals.fixGoalTruth(match[1]!, input);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/verify$/.exec(path);
-      if (method === 'POST' && match) {
-        const detail = await core.goals.verifyGoalTruth(match[1]!);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/blind-review$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.blindReviewTrigger);
-        const detail = await core.goals.runGoalBlindReview(match[1]!, input.reviewerHarnessId);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/adjudications$/.exec(path);
-      if (method === 'GET' && match) {
-        sendJson(res, 200, { adjudications: core.listGoalAdjudications(match[1]!) }, requestId);
-        return;
-      }
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.adjudicationCreate);
-        const adjudication = core.goals.recordGoalAdjudication(match[1]!, input);
-        sendJson(res, 201, { adjudication }, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/summary\.md$/.exec(path);
-      if (method === 'GET' && match) {
-        const exported = core.goals.getFullSummaryMarkdown(match[1]!);
-        res.writeHead(200, {
-          'Content-Type': 'text/markdown; charset=utf-8',
-          'Content-Disposition': `attachment; filename="${exported.filename}"`,
-          'X-Request-Id': requestId,
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'no-store',
-        });
-        res.end(exported.markdown, 'utf8');
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/stop$/.exec(path);
-      if (method === 'POST' && match) {
-        const detail = core.goals.stopGoal(match[1]!);
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)\/accept$/.exec(path);
-      if (method === 'POST' && match) {
-        const input = await readJsonBody(req, Schemas.goalAccept);
-        const detail = core.goals.acceptGoal(match[1]!, input.decidedBy, {
-          adjudication: input.adjudication,
-          feedbackTag: input.feedbackTag,
-        });
-        sendJson(res, 200, detail, requestId);
-        return;
-      }
-      match = /^\/api\/v1\/goals\/([^/]+)$/.exec(path);
-      if (method === 'GET' && match) {
-        sendJson(res, 200, core.goals.getGoalDetail(match[1]!), requestId);
-        return;
-      }
+      const routeCtx = { req, res, method, path, url, requestId, core, readJsonBody, sendJson };
+      if (await handleEvalRoutes(routeCtx)) return;
+      if (await handlePolicyRoutes(routeCtx)) return;
+      if (await handleGoalRoutes(routeCtx)) return;
 
       if (method === 'GET' && path === '/api/v1/events') {
         const after = Number(url.searchParams.get('after') ?? '0');

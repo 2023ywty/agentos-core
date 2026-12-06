@@ -69,9 +69,16 @@ function printHelp(): void {
     '  run verify <runId> [--data-dir <dir>]',
     '  backup [list|create|verify <id>|restore <id> [--out <dir>]] [--data-dir <dir>]',
     '  eval suite-create --project <id> --name <name> --file <cases.json> [--data-dir <dir>]',
-    '  eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--data-dir <dir>]',
+    '  eval run <suiteId> --variants h1,h2 [--repeat 1..5] [--split all|development|validation] [--max-slots 1|2] [--wait] [--data-dir <dir>]',
+    '  eval compare --baseline <batchId> --candidate <batchId> [--data-dir <dir>]',
     '  eval report <batchId> [--data-dir <dir>]',
     '  eval cancel <batchId> [--data-dir <dir>]',
+    '  policy list [--project <id>] [--state <state>] [--priority P1|P2|P3|P4] [--data-dir <dir>]',
+    '  policy draft --project <id> [--mode ai|manual] [--run <id>] [--task <id>] [--harness <id>] [--file <rule.json>] [--data-dir <dir>]',
+    '  policy counterfactual <ruleId> [--run <id>] [--data-dir <dir>]',
+    '  policy activate <ruleId> --sha <64hex> [--receipt <file.json> | --waiver-reason <text>] [--actor <name>] [--data-dir <dir>]',
+    '  policy rollback <ruleId> --reason <text> [--restore-previous] [--actor <name>] [--data-dir <dir>]',
+    '  policy retire <ruleId> --reason <text> [--actor <name>] [--data-dir <dir>]',
     '  goal list [--project <id>] [--data-dir <dir>]',
     '  goal create --project <id> --title <t> --desc <d> [--harness <plannerId>] [--file <blueprint.json|->] [--max-slots <n>] [--data-dir <dir>]',
     '  goal plan <goalId> [--harness <id>] [--feedback <text>] [--data-dir <dir>]',
@@ -167,6 +174,23 @@ async function main(): Promise<void> {
       registry: { type: 'string' },
       'dsh-version': { type: 'string' },
       'node-image': { type: 'string' },
+      repeat: { type: 'string' },
+      split: { type: 'string' },
+      baseline: { type: 'string' },
+      candidate: { type: 'string' },
+      state: { type: 'string' },
+      priority: { type: 'string' },
+      mode: { type: 'string' },
+      run: { type: 'string' },
+      task: { type: 'string' },
+      goal: { type: 'string' },
+      node: { type: 'string' },
+      sha: { type: 'string' },
+      receipt: { type: 'string' },
+      'waiver-reason': { type: 'string' },
+      reason: { type: 'string' },
+      'restore-previous': { type: 'boolean' },
+      actor: { type: 'string' },
     },
   });
 
@@ -703,6 +727,8 @@ async function main(): Promise<void> {
       const started = await core.evals.runBatch(suiteId, {
         variants,
         maxSlots: values['max-slots'] ? Number(values['max-slots']) : 1,
+        repeatCount: values.repeat ? Number(values.repeat) : 1,
+        splitFilter: (values.split as 'all' | 'development' | 'validation' | undefined) ?? 'all',
         createdBy: 'cli-owner',
       });
       if (values.wait) {
@@ -712,6 +738,16 @@ async function main(): Promise<void> {
       } else {
         console.log(JSON.stringify(started, null, 2));
       }
+      return;
+    }
+
+    if (cmd === 'eval' && sub === 'compare') {
+      const baseline = values.baseline ?? positionals[2];
+      const candidate = values.candidate ?? positionals[3];
+      if (!baseline || !candidate) {
+        throw new Error('Usage: eval compare --baseline <batchId> --candidate <batchId>');
+      }
+      console.log(JSON.stringify(await core.evals.compareBatches(baseline, candidate), null, 2));
       return;
     }
 
@@ -985,6 +1021,95 @@ async function main(): Promise<void> {
       if (!goalId) throw new Error('Usage: goal accept <goalId>');
       console.log(JSON.stringify(core.goals.acceptGoal(goalId, 'cli-owner'), null, 2));
       return;
+    }
+
+    if (cmd === 'policy') {
+      if (sub === 'list' || !sub) {
+        const rules = core.policies.listRules({
+          projectId: values.project,
+          state: values.state as import('../domain/types.js').PolicyRuleState | 'all' | undefined,
+          priority: values.priority as import('../domain/types.js').PolicyRulePriority | undefined,
+        });
+        console.log(JSON.stringify({ rules, summary: core.policies.getDigestSummary(values.project) }, null, 2));
+        return;
+      }
+      if (sub === 'draft') {
+        if (!values.project) {
+          throw new Error('Usage: policy draft --project <id> [--mode ai|manual] [--run <id>] [--task <id>] [--harness <id>] [--file <rule.json>]');
+        }
+        const filePayload = values.file
+          ? (JSON.parse(readFileSync(resolve(values.file), 'utf8')) as Record<string, unknown>)
+          : {};
+        const rule = await core.policies.draftRule({
+          ...(filePayload as Record<string, unknown>),
+          projectId: values.project,
+          mode: (values.mode as 'ai' | 'manual' | undefined) ?? (filePayload.mode as 'ai' | 'manual' | undefined) ?? 'ai',
+          originRunId: values.run ?? (filePayload.originRunId as string | undefined),
+          originTaskId: values.task ?? (filePayload.originTaskId as string | undefined),
+          originGoalId: values.goal ?? (filePayload.originGoalId as string | undefined),
+          originNodeId: values.node ?? (filePayload.originNodeId as string | undefined),
+          draftHarnessId: values.harness ?? (filePayload.draftHarnessId as string | undefined),
+          preferredPriority: (values.priority as import('../domain/types.js').PolicyRulePriority | undefined),
+          feedbackTag: values.feedback ?? (filePayload.feedbackTag as string | undefined),
+          userNote: values.desc ?? (filePayload.userNote as string | undefined),
+          createdBy: values.actor ?? 'cli-owner',
+        });
+        console.log(JSON.stringify({ rule }, null, 2));
+        return;
+      }
+      if (sub === 'counterfactual') {
+        const ruleId = positionals[2];
+        if (!ruleId) throw new Error('Usage: policy counterfactual <ruleId> [--run <runId>]');
+        console.log(JSON.stringify(await core.policies.runCounterfactual(ruleId, {
+          runId: values.run,
+          actor: values.actor ?? 'cli-owner',
+        }), null, 2));
+        return;
+      }
+      if (sub === 'activate') {
+        const ruleId = positionals[2];
+        if (!ruleId || !values.sha) {
+          throw new Error('Usage: policy activate <ruleId> --sha <64hex> [--receipt <file.json> | --waiver-reason <text>]');
+        }
+        const replayReceipt = values.receipt
+          ? JSON.parse(readFileSync(resolve(values.receipt), 'utf8'))
+          : undefined;
+        const bootstrapWaiver = values['waiver-reason']
+          ? { enabled: true, reason: values['waiver-reason'] }
+          : undefined;
+        const rule = core.policies.activateRule(ruleId, {
+          expectedRuleSha: values.sha,
+          actor: values.actor ?? 'cli-owner',
+          replayReceipt,
+          bootstrapWaiver,
+        });
+        console.log(JSON.stringify({ rule }, null, 2));
+        return;
+      }
+      if (sub === 'rollback') {
+        const ruleId = positionals[2];
+        if (!ruleId || !values.reason) {
+          throw new Error('Usage: policy rollback <ruleId> --reason <text> [--restore-previous]');
+        }
+        console.log(JSON.stringify(core.policies.rollbackRule(ruleId, {
+          reason: values.reason,
+          restorePrevious: Boolean(values['restore-previous']),
+          actor: values.actor ?? 'cli-owner',
+        }), null, 2));
+        return;
+      }
+      if (sub === 'retire') {
+        const ruleId = positionals[2];
+        if (!ruleId || !values.reason) {
+          throw new Error('Usage: policy retire <ruleId> --reason <text>');
+        }
+        console.log(JSON.stringify({ rule: core.policies.retireRule(ruleId, {
+          reason: values.reason,
+          actor: values.actor ?? 'cli-owner',
+        }) }, null, 2));
+        return;
+      }
+      throw new Error('Usage: policy [list|draft|counterfactual|activate|rollback|retire]');
     }
 
     if (cmd === 'sandbox') {

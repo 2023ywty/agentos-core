@@ -813,9 +813,41 @@ describe('v2.0-b Truth Revolution (Honest green, Artifact checks, Tier 2 Blind R
       const migDbPath = join(migDir, 'agentos.sqlite');
       const v200Db = new DatabaseSync(migDbPath);
       try {
-        // Initialize full v201 then revert `run_truth_verdicts` + drop `run_adjudications` to reproduce an exact v200 DB
+        // Initialize full schema then drop v201/v203 objects to reproduce a v200 DB
+        v200Db.exec('PRAGMA foreign_keys = OFF;');
         v200Db.exec(SCHEMA_SQL);
-        v200Db.exec('DROP TABLE run_adjudications; DROP TABLE run_truth_verdicts;');
+        v200Db.exec('DROP TABLE policy_rule_events; DROP TABLE policy_rules; DROP TABLE run_adjudications; DROP TABLE run_truth_verdicts;');
+        v200Db.exec('DROP TABLE eval_batch_items; DROP TABLE eval_batches; DROP TABLE eval_cases;');
+        v200Db.exec(`
+          CREATE TABLE eval_cases (
+            id TEXT PRIMARY KEY NOT NULL, suite_id TEXT NOT NULL REFERENCES eval_suites(id),
+            ordinal INTEGER NOT NULL CHECK (ordinal >= 0), title TEXT NOT NULL, description TEXT NOT NULL,
+            acceptance TEXT NOT NULL DEFAULT '', acceptance_kind TEXT NOT NULL CHECK (acceptance_kind IN ('byte-review', 'evidence-review')),
+            paths_json TEXT NOT NULL CHECK (json_valid(paths_json)), checks_json TEXT NOT NULL CHECK (json_valid(checks_json)),
+            created_at INTEGER NOT NULL, UNIQUE (suite_id, ordinal)
+          ) STRICT;
+          CREATE TABLE eval_batches (
+            id TEXT PRIMARY KEY NOT NULL, suite_id TEXT NOT NULL REFERENCES eval_suites(id),
+            project_id TEXT NOT NULL REFERENCES projects(id), base_sha TEXT NOT NULL,
+            variants_json TEXT NOT NULL CHECK (json_valid(variants_json)),
+            max_slots INTEGER NOT NULL DEFAULT 1 CHECK (max_slots >= 1 AND max_slots <= 2),
+            state TEXT NOT NULL CHECK (state IN ('running', 'completed', 'cancelled')),
+            created_by TEXT NOT NULL, created_at INTEGER NOT NULL, completed_at INTEGER
+          ) STRICT;
+          CREATE TABLE eval_batch_items (
+            id TEXT PRIMARY KEY NOT NULL, batch_id TEXT NOT NULL REFERENCES eval_batches(id),
+            case_id TEXT NOT NULL REFERENCES eval_cases(id), variant_index INTEGER NOT NULL CHECK (variant_index >= 0),
+            variant_label TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id),
+            experiment_group_id TEXT REFERENCES experiment_groups(id), run_id TEXT NOT NULL UNIQUE REFERENCES task_runs(id),
+            grade_state TEXT NOT NULL CHECK (grade_state IN ('pending', 'passed', 'failed', 'error')),
+            passed_checks INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
+            total_checks INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
+            grade_json TEXT CHECK (grade_json IS NULL OR json_valid(grade_json)),
+            graded_at INTEGER, grading_claimed_at INTEGER,
+            UNIQUE (batch_id, case_id, variant_index)
+          ) STRICT;
+        `);
+        v200Db.exec('PRAGMA foreign_keys = ON;');
         v200Db.exec(`
           CREATE TABLE run_truth_verdicts (
             run_id TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(id),

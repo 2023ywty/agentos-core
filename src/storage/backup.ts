@@ -124,6 +124,25 @@ export function queryReferencedBlobShas(db: DatabaseSync): string[] {
     } catch { /* ignore */ }
   }
 
+  // Include PolicyCompiler raw trajectory, prompt & response audit blobs (v2.0-d).
+  const prRows = db
+    .prepare('SELECT source_blob_shas_json, draft_prompt_blob_sha, draft_response_blob_sha FROM policy_rules')
+    .all() as Array<{
+      source_blob_shas_json: string;
+      draft_prompt_blob_sha: string | null;
+      draft_response_blob_sha: string | null;
+    }>;
+  for (const r of prRows) {
+    addSha(r.draft_prompt_blob_sha);
+    addSha(r.draft_response_blob_sha);
+    try {
+      const list = JSON.parse(r.source_blob_shas_json) as unknown;
+      if (Array.isArray(list)) {
+        for (const item of list) addSha(item);
+      }
+    } catch { /* ignore malformed historical JSON */ }
+  }
+
   return [...shas].sort();
 }
 

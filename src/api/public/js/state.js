@@ -19,6 +19,11 @@ export const state = {
   suiteDetail: null,
   selectedBatchId: null,
   batchReport: null,
+  policyFilter: 'all',
+  policyRules: [],
+  policySummary: null,
+  selectedPolicyId: null,
+  policyDetail: null,
   selectedGoalId: null,
   goalDetail: null,
   goalDraftGoalId: null,
@@ -53,6 +58,8 @@ export const hooks = {
   renderHarnessesView: () => {},
   renderEvalSuitesList: () => {},
   renderEvalDetail: () => {},
+  renderPoliciesView: () => {},
+  openDraftPolicyModal: (_preset) => {},
   renderAuditView: () => {},
   connectWebSocket: () => {},
   closeWebSocket: () => {},
@@ -83,6 +90,11 @@ export function resetState() {
   state.suiteDetail = null;
   state.selectedBatchId = null;
   state.batchReport = null;
+  state.policyFilter = 'all';
+  state.policyRules = [];
+  state.policySummary = null;
+  state.selectedPolicyId = null;
+  state.policyDetail = null;
   state.selectedGoalId = null;
   state.goalDetail = null;
   state.goalDraftGoalId = null;

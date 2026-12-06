@@ -42,6 +42,7 @@ import { authorizeRepo, GitLedger } from '../workspace/git-ledger.js';
 import { validateScopedPaths } from '../workspace/scope-guard.js';
 import { DeliveryService } from './delivery-service.js';
 import { EvalBenchService } from './eval-bench.js';
+import { PolicyCompilerService } from './policy-compiler/service.js';
 import type { RunEventWriterOptions } from './event-writer.js';
 import {
   evaluateCapabilityGate,
@@ -118,6 +119,7 @@ export class ControlPlane {
   readonly scheduler: CronScheduler;
   readonly policy: SchedulingPolicy;
   readonly evals: EvalBenchService;
+  readonly policies: PolicyCompilerService;
   readonly goals: GoalTeamService;
   readonly worktrees: WorktreeGcService;
   readonly backups: BackupManager;
@@ -133,6 +135,7 @@ export class ControlPlane {
   private readonly lockLeaseMs: number;
   private readonly allowedRoots: string[];
   private readonly probingHarnesses = new Set<string>();
+  private lastPolicySweepAt = 0;
   private timer?: NodeJS.Timeout;
 
   constructor(
@@ -172,6 +175,8 @@ export class ControlPlane {
       approvalTtlMs: this.approvalTtlMs,
       getTask: (id) => this.getTask(id),
       getRun: (id) => this.getRun(id),
+      assertDeliveryHardGuardsInTx: (p) => this.policies.assertDeliveryHardGuardsInTx(p),
+      ensureHardGuardAttestations: (p) => this.policies.ensureHardGuardAttestations(p),
     });
     this.executor = new RunExecutor({
       storage: this.storage,
@@ -213,6 +218,14 @@ export class ControlPlane {
         });
       },
       eventWriterOptions: options.eventWriter,
+      policyHooks: {
+        formatSoftInstructions: (projectId, agentId, runId) =>
+          this.policies.formatActiveSoftInstructionsBlock(projectId, agentId, runId),
+        isEvalReplayRun: (runId) => this.policies.isEvalReplayRun(runId),
+        listActiveTruthChecks: (projectId) => this.policies.listActiveTruthChecks(projectId),
+        recordTruthCheckOutcomes: (p) => this.policies.recordTruthCheckOutcomes(p),
+        evaluateHardGuardsForSnapshot: (p) => this.policies.evaluateHardGuardsForSnapshot(p),
+      },
     });
     this.truth = new TruthGateService({
       storage: this.storage,
@@ -230,6 +243,13 @@ export class ControlPlane {
       listPendingTodos: (projectId) => this.listPendingTodos(projectId),
       acceptDelivery: (taskId, runId, decidedBy, feedbackTag, opts) =>
         this.acceptDelivery(taskId, runId, decidedBy, feedbackTag, opts),
+      policyHooks: {
+        isEvalReplayRun: (runId) => this.policies.isEvalReplayRun(runId),
+        listActiveTruthChecks: (projectId) => this.policies.listActiveTruthChecks(projectId),
+        recordTruthCheckOutcomes: (p) => this.policies.recordTruthCheckOutcomes(p),
+        evaluateHardGuardsForSnapshot: (p) => this.policies.evaluateHardGuardsForSnapshot(p),
+        getDigestSummary: (projectId) => this.policies.getDigestSummary(projectId),
+      },
     });
     this.scheduler = new CronScheduler(
       storage,
@@ -237,6 +257,7 @@ export class ControlPlane {
       this.now,
     );
     this.evals = new EvalBenchService(this, this.now);
+    this.policies = new PolicyCompilerService(this, this.now);
     this.goals = new GoalTeamService(this, this.maxConcurrentRuns, this.now);
     this.worktrees = new WorktreeGcService({
       storage: this.storage,
@@ -279,6 +300,11 @@ export class ControlPlane {
     this.scheduler.tick(restarting);
     this.locks.gcFreeLocks();
     this.worktrees.maybeAutoSweep(restarting);
+    const sweepNow = this.now();
+    if (restarting || sweepNow - this.lastPolicySweepAt >= 10 * 60_000) {
+      this.lastPolicySweepAt = sweepNow;
+      this.policies.sweepStaleRules();
+    }
     this.goals.advanceActiveGoals();
     this.kick();
   }
@@ -1139,6 +1165,9 @@ export class ControlPlane {
       skipGoalSync?: boolean;
       adjudication?: import('../domain/types.js').AdjudicationInput;
       skipAdjudication?: boolean;
+      skipPolicyGate?: boolean;
+      allowPolicyOverride?: boolean;
+      overrideReason?: string;
       goalId?: string | null;
       nodeId?: string | null;
     },
@@ -1218,7 +1247,13 @@ export class ControlPlane {
 
   applyRunToBranch(
     runId: string,
-    options: { branchName?: string; autoAccept?: boolean; decidedBy?: string } = {},
+    options: {
+      branchName?: string;
+      autoAccept?: boolean;
+      decidedBy?: string;
+      allowPolicyOverride?: boolean;
+      overrideReason?: string;
+    } = {},
   ) {
     return this.delivery.applyRunToBranch(runId, options);
   }

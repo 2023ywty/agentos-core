@@ -332,6 +332,28 @@ export function openAcceptModal(task, run, verdict = null) {
       ])
     : null;
 
+  const hasPolicyBlock = Boolean(
+    verdict?.reasons?.some((r) => typeof r === 'string' && r.startsWith('policy_guard_blocked:')),
+  );
+  const overrideCheck = el('input', { type: 'checkbox', dataset: { field: 'allow-policy-override' } });
+  const overrideReasonIn = el('textarea', {
+    rows: '2',
+    placeholder: '必填：人类覆写 P1 hard_guard 的明确理由（将计入 human_override_count 驱动 >35% 淘汰）...',
+    dataset: { field: 'policy-override-reason' },
+  });
+  const overrideBox = el('div', {
+    class: `adjudication-box stack-sm${hasPolicyBlock ? '' : ' hidden'}`,
+    dataset: { block: 'policy-override-form' },
+  }, [
+    el('strong', { text: 'P1 hard_guard 人工豁免（仅限人类操作者）' }),
+    el('p', {
+      class: 'text-sm muted',
+      text: '勾选并填写理由后将写入只增表 policy_rule_events (human_override)，累计覆写率 >35%（hit ≥ 5）将自动转 stale_review。Agent 身份一律 403 拒绝。',
+    }),
+    el('label', { class: 'checkbox-row' }, [overrideCheck, el('span', { text: '显式覆写本次 P1 hard_guard 拦截 (allowPolicyOverride)' })]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '覆写理由（≥ 3 字符）' }), overrideReasonIn]),
+  ]);
+
   const form = el('form', {
     class: 'stack-md',
     onSubmit: async (evt) => {
@@ -345,6 +367,10 @@ export function openAcceptModal(task, run, verdict = null) {
             rationale: rationaleInput.value.trim() || undefined,
           };
         }
+        if (overrideCheck.checked) {
+          body.allowPolicyOverride = true;
+          body.overrideReason = overrideReasonIn.value.trim();
+        }
         await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/accept`, {
           method: 'POST',
           body,
@@ -354,12 +380,16 @@ export function openAcceptModal(task, run, verdict = null) {
         await loadOverview({ quiet: true });
         await loadTaskDetail(task.id, { keepRun: true });
       } catch (err) {
+        if (String(err.message || '').includes('hard_guard') || err.denial === 'policy_guard_blocked') {
+          overrideBox.classList.remove('hidden');
+        }
         toast(err.message, 'danger');
       }
     },
   }, [
     el('p', { text: `确认将 Run #${run.attempt_no} (${run.harness_id}, tree ${shortSha(run.result_tree_sha)}) 标记为最终验收交付？` }),
     adjudicationBlock,
+    overrideBox,
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '反馈标签（可选）' }), tagSel]),
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
@@ -373,25 +403,40 @@ export function openApplyBranchModal(task, run) {
   const defaultBranch = `agentos/${task.id.slice(0, 8)}-${run.id.slice(0, 8)}`;
   const branchInput = el('input', { type: 'text', value: defaultBranch, required: true });
   const autoAcceptCheck = el('input', { type: 'checkbox', checked: task.state === 'review_required' });
+  const overrideCheck = el('input', { type: 'checkbox' });
+  const overrideReasonIn = el('textarea', { rows: '2', placeholder: '人类覆写 P1 hard_guard 的理由（≥ 3 字符）...' });
+  const overrideBox = el('div', { class: 'adjudication-box stack-sm hidden' }, [
+    el('strong', { text: 'P1 hard_guard 人工豁免' }),
+    el('label', { class: 'checkbox-row' }, [overrideCheck, el('span', { text: '显式覆写 P1 hard_guard (allowPolicyOverride)' })]),
+    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '覆写理由' }), overrideReasonIn]),
+  ]);
 
   const form = el('form', {
     class: 'stack-md',
     onSubmit: async (evt) => {
       evt.preventDefault();
       try {
+        const body = {
+          branchName: branchInput.value.trim(),
+          autoAccept: autoAcceptCheck.checked,
+          decidedBy: 'owner',
+        };
+        if (overrideCheck.checked) {
+          body.allowPolicyOverride = true;
+          body.overrideReason = overrideReasonIn.value.trim();
+        }
         const res = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/apply-branch`, {
           method: 'POST',
-          body: {
-            branchName: branchInput.value.trim(),
-            autoAccept: autoAcceptCheck.checked,
-            decidedBy: 'owner',
-          },
+          body,
         });
         closeModal();
         toast(`已原子提交至分支 ${res.branchName} (${shortSha(res.commitSha)})`, 'ok');
         await loadOverview({ quiet: true });
         await loadTaskDetail(task.id, { keepRun: true });
       } catch (err) {
+        if (String(err.message || '').includes('hard_guard') || err.denial === 'policy_guard_blocked') {
+          overrideBox.classList.remove('hidden');
+        }
         toast(err.message, 'danger');
       }
     },
@@ -401,6 +446,7 @@ export function openApplyBranchModal(task, run) {
     task.state !== 'completed'
       ? el('label', { class: 'checkbox-row' }, [autoAcceptCheck, el('span', { text: '同时自动验收当前交付 (autoAccept)' })])
       : null,
+    overrideBox,
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn btn-ghost', text: '取消', onClick: closeModal }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: '创建交付分支' }),

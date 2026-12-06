@@ -32,8 +32,8 @@ async function initTempGitRepo(root: string): Promise<string> {
 }
 
 describe('Slice 1: Pre-delivery Truth Gate, Attention Firewall, /digest & Cross-Platform Backup', () => {
-  it('initializes clean v202 schema with default truth_profile_json and rejects legacy v4 DBs', () => {
-    assert.equal(SCHEMA_VERSION, 202);
+  it('initializes clean v203 schema with default truth_profile_json and rejects legacy v4 DBs', () => {
+    assert.equal(SCHEMA_VERSION, 203);
     const legacy = new DatabaseSync(':memory:');
     try {
       legacy.exec(`PRAGMA user_version = 4; PRAGMA application_id = ${APPLICATION_ID};`);

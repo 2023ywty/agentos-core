@@ -1,9 +1,31 @@
 // Eval Bench modals (create suite, add case, import from historical task, launch batch replay).
 
 import { api } from '../api.js';
-import { closeModal, el, openModal, toast } from '../dom.js';
+import { clear, closeModal, el, openModal, shortSha, toast } from '../dom.js';
 import { hooks, state } from '../state.js';
 import { loadOverview, loadSuiteDetail } from '../store.js';
+
+function makeSplitSelect(defaultValue = 'development') {
+  const sel = el('select', { dataset: { field: 'case-split' } }, [
+    el('option', { value: 'development', text: 'development（开发集 · 允许反馈编译规则）' }),
+    el('option', { value: 'validation', text: 'validation（holdout 留出集 · 严禁泄漏给编译器）' }),
+  ]);
+  sel.value = defaultValue;
+  return sel;
+}
+
+function formatEvalCost(microUsd) {
+  if (microUsd === null || microUsd === undefined) return '未知';
+  if (microUsd === 0) return '$0';
+  const sign = microUsd < 0 ? '-' : '';
+  return `${sign}$${(Math.abs(microUsd) / 1_000_000).toFixed(4)}`;
+}
+
+function formatPctDelta(d) {
+  if (d === null || d === undefined) return '—';
+  const pct = (d * 100).toFixed(1);
+  return `${d > 0 ? '+' : ''}${pct}%`;
+}
 
 export function openNewEvalSuiteModal() {
   const ov = state.overview;
@@ -17,6 +39,7 @@ export function openNewEvalSuiteModal() {
   const nameInput = el('input', { type: 'text', required: true, placeholder: '例如：核心逻辑回归基准 v1' });
   const descInput = el('input', { type: 'text', placeholder: '评估目标说明（可选）' });
   const caseTitle = el('input', { type: 'text', required: true, placeholder: '首条用例标题，例如：修复加法函数' });
+  const caseSplitSel = makeSplitSelect('development');
   const caseDesc = el('textarea', { required: true, placeholder: '首条用例执行指令...' });
   const checkPath = el('input', { type: 'text', placeholder: '可选 file_changed 检查路径，如 src/math.ts' });
   const checkPattern = el('input', { type: 'text', placeholder: '可选 diff_contains 期望片段，如 return a + b' });
@@ -39,6 +62,7 @@ export function openNewEvalSuiteModal() {
               title: caseTitle.value.trim(),
               description: caseDesc.value.trim(),
               acceptanceKind: 'evidence-review',
+              split: caseSplitSel.value,
               checks,
             }],
           },
@@ -57,7 +81,10 @@ export function openNewEvalSuiteModal() {
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '评估集名称' }), nameInput]),
     ]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '说明（可选）' }), descInput]),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '首条基准用例标题' }), caseTitle]),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '首条基准用例标题' }), caseTitle]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '数据分区 (split)' }), caseSplitSel]),
+    ]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '首条用例指令' }), caseDesc]),
     el('div', { class: 'form-grid-2' }, [
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '宿主检查：变更文件（可选）' }), checkPath]),
@@ -73,6 +100,7 @@ export function openNewEvalSuiteModal() {
 
 export function openAddEvalCaseModal(suite) {
   const titleInput = el('input', { type: 'text', required: true, placeholder: '用例标题' });
+  const splitSel = makeSplitSelect('development');
   const descInput = el('textarea', { required: true, placeholder: '用例执行指令...' });
   const checksInput = el('textarea', {
     text: JSON.stringify([{ kind: 'no_ignored_touched' }], null, 2),
@@ -96,6 +124,7 @@ export function openAddEvalCaseModal(suite) {
             title: titleInput.value.trim(),
             description: descInput.value.trim(),
             acceptanceKind: 'evidence-review',
+            split: splitSel.value,
             checks,
           },
         });
@@ -108,7 +137,10 @@ export function openAddEvalCaseModal(suite) {
       }
     },
   }, [
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '用例标题' }), titleInput]),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '用例标题' }), titleInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '数据分区 (split)' }), splitSel]),
+    ]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '任务指令' }), descInput]),
     el('label', { class: 'field' }, [
       el('span', { class: 'field-label', text: '宿主检查列表 (JSON)' }),
@@ -133,6 +165,7 @@ export function openImportTaskCaseModal(suite) {
     return;
   }
   const taskSel = el('select', {}, tasks.map((t) => el('option', { value: t.id, text: `${t.title} (${t.state})` })));
+  const splitSel = makeSplitSelect('development');
   const checksInput = el('textarea', {
     placeholder: '可选：留空由后端根据 feedback_tag / 历史 Diff / 路径范围自动推断；若无法推断将返回 422 要求手动填写 EvalCheckSpec[] JSON',
   });
@@ -157,8 +190,8 @@ export function openImportTaskCaseModal(suite) {
         await api(`/api/v1/evals/suites/${encodeURIComponent(suite.id)}/cases`, {
           method: 'POST',
           body: explicitChecks
-            ? { fromTaskId: taskSel.value, checks: explicitChecks }
-            : { fromTaskId: taskSel.value },
+            ? { fromTaskId: taskSel.value, split: splitSel.value, checks: explicitChecks }
+            : { fromTaskId: taskSel.value, split: splitSel.value },
         });
         closeModal();
         toast('已将历史任务沉淀为回归用例', 'ok');
@@ -170,7 +203,10 @@ export function openImportTaskCaseModal(suite) {
     },
   }, [
     el('p', { class: 'text-sm muted', text: '将真实历史任务（包括曾被拒绝或打标的任务）转化为永久回归基准用例。系统拒绝生成仅含 no_ignored_touched 的空判据。' }),
-    el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '选择历史任务' }), taskSel]),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '选择历史任务' }), taskSel]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '数据分区 (split)' }), splitSel]),
+    ]),
     el('label', { class: 'field' }, [
       el('span', { class: 'field-label', text: '覆盖或补充宿主检查 JSON（可选）' }),
       checksInput,
@@ -198,6 +234,18 @@ export function openRunEvalBatchModal(detail) {
   const maxSlotsSel = el('select', {}, [
     el('option', { value: '1', text: '1 槽位（不抢占日常任务）' }),
     el('option', { value: '2', text: '2 槽位（双路并行加速）' }),
+  ]);
+  const repeatSel = el('select', { dataset: { field: 'eval-repeat-count' } }, [
+    el('option', { value: '1', text: '1 次（单次回放）' }),
+    el('option', { value: '3', text: '3 次（推荐 · pass-all@3 抗随机波动）' }),
+    el('option', { value: '2', text: '2 次' }),
+    el('option', { value: '4', text: '4 次' }),
+    el('option', { value: '5', text: '5 次（上限 · 稳健复测）' }),
+  ]);
+  const splitFilterSel = el('select', { dataset: { field: 'eval-split-filter' } }, [
+    el('option', { value: 'all', text: '全部用例 (all)' }),
+    el('option', { value: 'development', text: '仅 development 开发集' }),
+    el('option', { value: 'validation', text: '仅 validation (holdout 留出集)' }),
   ]);
   const rowsWrap = el('div', { class: 'stack-sm' });
   const variantInputs = [];
@@ -238,7 +286,13 @@ export function openRunEvalBatchModal(detail) {
         }));
         const res = await api(`/api/v1/evals/suites/${encodeURIComponent(detail.suite.id)}/run`, {
           method: 'POST',
-          body: { variants, maxSlots: Number(maxSlotsSel.value), createdBy: 'owner' },
+          body: {
+            variants,
+            maxSlots: Number(maxSlotsSel.value),
+            repeatCount: Number(repeatSel.value),
+            splitFilter: splitFilterSel.value,
+            createdBy: 'owner',
+          },
         });
         closeModal();
         toast(`已启动评估回放批次 (${res.itemCount} 个运行任务)`, 'ok');
@@ -250,7 +304,11 @@ export function openRunEvalBatchModal(detail) {
       }
     },
   }, [
-    el('p', { class: 'text-sm muted', text: `将在当前仓库 HEAD 上冻结统一 base_sha，回放全部 ${detail.cases.length} 条用例并通过能力闸门与宿主检查自动评分。` }),
+    el('p', { class: 'text-sm muted', text: `将在当前仓库 HEAD 上冻结统一 base_sha 与 input_fingerprint，每次重复均在独立 worktree 中回放。` }),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '重复次数 (repeat = 1..5)' }), repeatSel]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '用例分区过滤 (splitFilter)' }), splitFilterSel]),
+    ]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '并发槽位上限 (maxSlots)' }), maxSlotsSel]),
     rowsWrap,
     el('div', { class: 'row-between' }, [
@@ -269,4 +327,108 @@ export function openRunEvalBatchModal(detail) {
     ]),
   ]);
   openModal(`批量回放：${detail.suite.name}`, form);
+}
+
+export function openCompareEvalBatchesModal(detail) {
+  const batches = detail.batches ?? [];
+  if (batches.length < 2) {
+    toast('至少需要 2 个评估批次才可进行 A/B 对比', 'danger');
+    return;
+  }
+  const makeLabel = (b) =>
+    `${b.id.slice(0, 8)} · r${b.repeat_count ?? 1} · ${b.split_filter ?? 'all'} · fp:${shortSha(b.input_fingerprint)} (${b.state})`;
+  const baseSel = el('select', { dataset: { field: 'compare-baseline' } }, batches.map((b) => el('option', { value: b.id, text: makeLabel(b) })));
+  const candSel = el('select', { dataset: { field: 'compare-candidate' } }, batches.map((b) => el('option', { value: b.id, text: makeLabel(b) })));
+  baseSel.value = batches[1].id;
+  candSel.value = batches[0].id;
+
+  const resultBox = el('div', { class: 'stack-sm', dataset: { panel: 'eval-compare-result' } });
+
+  const runCompare = async () => {
+    clear(resultBox);
+    try {
+      const cmp = await api(
+        `/api/v1/evals/compare?baseline=${encodeURIComponent(baseSel.value)}&candidate=${encodeURIComponent(candSel.value)}`,
+      );
+      resultBox.appendChild(el('div', { class: 'row text-sm' }, [
+        el('span', { class: 'badge badge-ok', text: 'input_fingerprint 完全一致 · 可比' }),
+        el('code', { class: 'mono', text: `fp:${shortSha(cmp.inputFingerprint)}` }),
+        el('span', { class: 'mono muted', text: `repeat=${cmp.repeatCount} · split=${cmp.splitFilter}` }),
+      ]));
+      const rows = (cmp.variantDeltas ?? []).map((vd) => el('tr', {}, [
+        el('td', { text: vd.label }),
+        el('td', { class: 'mono', text: formatPctDelta(vd.singlePassRateDelta) }),
+        el('td', { class: 'mono', text: formatPctDelta(vd.passAllAtNDelta) }),
+        el('td', { class: 'mono', text: formatPctDelta(vd.flipRateDelta) }),
+        el('td', { class: 'mono', text: vd.costPerSolvedDeltaMicroUsd === null ? '—' : formatEvalCost(vd.costPerSolvedDeltaMicroUsd) }),
+        el('td', { class: 'mono', text: `${vd.errorMatrixDelta.falseRejections}/${vd.errorMatrixDelta.missedViolations}/${vd.errorMatrixDelta.executionFailures}` }),
+      ]));
+      resultBox.appendChild(el('div', { class: 'table-wrap' }, [
+        el('table', { class: 'data-table' }, [
+          el('thead', {}, [
+            el('tr', {}, [
+              el('th', { text: '变体' }),
+              el('th', { text: 'Δ 单次均分' }),
+              el('th', { text: `Δ pass-all@${cmp.repeatCount}` }),
+              el('th', { text: 'Δ 翻转率' }),
+              el('th', { text: 'Δ 单题成本' }),
+              el('th', { text: 'Δ 错误(误拒/漏检/故障)' }),
+            ]),
+          ]),
+          el('tbody', {}, rows),
+        ]),
+      ]));
+      const splitInfo = ['development', 'validation'].map((sp) => {
+        const s = cmp.splitBreakdown?.[sp];
+        if (!s || (s.baseline.itemCount === 0 && s.candidate.itemCount === 0)) return null;
+        return el('div', { class: 'text-sm mono' }, [
+          el('span', {
+            class: `badge ${sp === 'validation' ? 'badge-warn' : 'badge-neutral'} mono`,
+            text: sp === 'validation' ? 'validation (holdout 仅聚合)' : 'development',
+          }),
+          el('span', { text: ` Δ均分 ${formatPctDelta(s.singlePassRateDelta)} · Δpass-all ${formatPctDelta(s.passAllAtNDelta)} · Δ翻转 ${formatPctDelta(s.flipRateDelta)}` }),
+        ]);
+      });
+      resultBox.appendChild(el('div', { class: 'stack-sm' }, splitInfo));
+      resultBox.appendChild(el('pre', {
+        class: 'code-block mono text-sm',
+        text: JSON.stringify({
+          baselineBatchId: cmp.baselineBatchId,
+          candidateBatchId: cmp.candidateBatchId,
+          baselineSha: cmp.baselineSha,
+          candidateSha: cmp.candidateSha,
+          evaluatorSha: cmp.evaluatorDigest,
+        }, null, 2),
+      }));
+    } catch (err) {
+      resultBox.appendChild(el('div', { class: 'inline-error', dataset: { error: 'fingerprint-mismatch' }, role: 'alert', text: err.message || '对比被拒绝' }));
+    }
+  };
+
+  const form = el('form', {
+    class: 'stack-md',
+    onSubmit: async (evt) => {
+      evt.preventDefault();
+      await runCompare();
+    },
+  }, [
+    el('p', {
+      class: 'text-sm muted',
+      text: '强制校验 base_sha、用例集（含 split/checks）、repeat_count、max_slots、split_filter 与 evaluator_digest 指纹完全一致；错配返回 422 拒绝。',
+    }),
+    el('div', { class: 'form-grid-2' }, [
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '基线批次 (baseline)' }), baseSel]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '候选批次 (candidate)' }), candSel]),
+    ]),
+    el('div', { class: 'row' }, [
+      el('button', { type: 'submit', class: 'btn btn-primary btn-sm', dataset: { action: 'submit-eval-compare' }, text: '执行同指纹对比' }),
+    ]),
+    resultBox,
+    el('div', { class: 'modal-footer' }, [
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '关闭', onClick: closeModal }),
+    ]),
+  ]);
+
+  openModal(`A/B 批次对比：${detail.suite.name}`, form);
+  void runCompare();
 }

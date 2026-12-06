@@ -127,14 +127,24 @@ export async function evaluateGoalTotalTruth(
     : [];
   const modifiedProtectedTests = findModifiedProtectedTests(changedWithStatus, profile.protectedTestPaths);
 
-  const results = profile.checks.length > 0
+  const activeP2Rules = core.policies.listActiveTruthChecks(goal.project_id);
+  const p2StartIdx = profile.checks.length;
+  const mergedChecks: EvalCheckSpec[] = activeP2Rules.length > 0
+    ? [...profile.checks, ...activeP2Rules.map((r) => r.spec.check)]
+    : profile.checks;
+  const effectiveProfileWithP2 = {
+    ...effectiveProfile,
+    checks: mergedChecks,
+  };
+
+  const results = mergedChecks.length > 0
     ? await evaluateChecksAgainstSnapshot({
         ledger: core.ledger,
         workspaceRoot: project.workspace_root,
         runBase: goal.base_sha,
         resultTreeSha: mergedTreeSha,
         diff: { diff: diffText, changedFiles, ignoredTouched },
-        checks: profile.checks,
+        checks: mergedChecks,
         fallbackScopePaths: [],
         allowUnscopedPathsPass: true,
         treeEntries: targetEntries,
@@ -142,6 +152,23 @@ export async function evaluateGoalTotalTruth(
         verifierSandbox: profile.verifierSandbox,
       })
     : [];
+
+  if (activeP2Rules.length > 0) {
+    core.policies.recordTruthCheckOutcomes({
+      projectId: goal.project_id,
+      goalId: goal.id,
+      treeSha: mergedTreeSha,
+      outcomes: activeP2Rules.map((rule, i) => {
+        const r = results[p2StartIdx + i];
+        return {
+          ruleId: rule.ruleId,
+          ruleSha: rule.ruleSha,
+          passed: Boolean(r?.passed),
+          detail: r?.detail ?? 'missing result',
+        };
+      }),
+    });
+  }
 
   let blindReview: BlindReviewRecord | null = null;
   const autoTrigger = !options.skipBlindReview && shouldTriggerBlindReview(effectiveBlindPolicy, {
@@ -184,7 +211,7 @@ export async function evaluateGoalTotalTruth(
   }
 
   const computed = computeTruthVerdict({
-    profile: effectiveProfile,
+    profile: effectiveProfileWithP2,
     results,
     changedFiles,
     ignoredTouched,
@@ -194,6 +221,23 @@ export async function evaluateGoalTotalTruth(
     protectedTestsLocked: protectedTestBaseOids.length,
     blindReview,
   });
+  const passedKinds = new Set<EvalCheckSpec['kind']>(results.filter((r) => r.passed).map((r) => r.kind));
+  const guardEval = await core.policies.evaluateHardGuardsForSnapshot({
+    projectId: goal.project_id,
+    workspaceRoot: project.workspace_root,
+    baseSha: goal.base_sha,
+    treeSha: mergedTreeSha,
+    targetKind: 'goal',
+    goalId: goal.id,
+    passedCheckKinds: passedKinds,
+  });
+  if (!guardEval.passed) {
+    computed.verdict = 'red';
+    for (const b of guardEval.blockedRules) {
+      const reason = `policy_guard_blocked:${b.ruleKey}`;
+      if (!computed.reasons.includes(reason)) computed.reasons.push(reason);
+    }
+  }
   const contractDigest = computeContractDigest({
     kind: 'goal',
     title: goal.title,
@@ -201,7 +245,7 @@ export async function evaluateGoalTotalTruth(
     baseSha: goal.base_sha,
   });
   const evaluatorDigest = computeEvaluatorDigest({
-    checks: profile.checks,
+    checks: mergedChecks,
     sensitivePaths: profile.sensitivePaths,
     protectedTestPaths: profile.protectedTestPaths,
     protectedTestBaseOids,
@@ -776,10 +820,31 @@ export async function applyGoalMergedBranch(
   core: ControlPlane,
   goalId: string,
   branchName?: string,
+  options: { decidedBy?: string; allowPolicyOverride?: boolean; overrideReason?: string } = {},
 ): Promise<GoalApplyBranchResult> {
   const goal = readGoalOrThrow(core, goalId);
   if (!goal.merged_tree_sha) throw new CoreError(409, `Goal ${goalId.slice(0, 8)} has no merged_tree_sha to apply`);
   const project = core.projects.get(goal.project_id);
+  await core.policies.ensureHardGuardAttestations({
+    projectId: goal.project_id,
+    workspaceRoot: project.workspace_root,
+    baseSha: goal.base_sha,
+    treeSha: goal.merged_tree_sha,
+    targetKind: 'branch',
+    goalId: goal.id,
+  });
+  core.storage.transaction(() => {
+    core.policies.assertDeliveryHardGuardsInTx({
+      projectId: goal.project_id,
+      treeSha: goal.merged_tree_sha,
+      deliveredAt: Date.now(),
+      targetKind: 'branch',
+      goalId: goal.id,
+      actor: options.decidedBy ?? 'owner',
+      allowPolicyOverride: options.allowPolicyOverride,
+      overrideReason: options.overrideReason,
+    });
+  });
   const changedFiles = await core.ledger.listChangedFiles(project.workspace_root, goal.base_sha, goal.merged_tree_sha);
   if (changedFiles.length === 0) {
     throw new CoreError(409, `Goal ${goalId.slice(0, 8)} produced zero file changes; refusing empty branch commit`);

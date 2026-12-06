@@ -486,6 +486,31 @@ function renderRunActions(task, run, verdict = null) {
       onClick: () => openApplyBranchModal(task, run),
     }));
   }
+  const rejectedApp = (state.taskDetail?.approvals ?? []).find(
+    (a) => a.run_id === run.id && a.state === 'rejected',
+  );
+  const canCompilePolicy =
+    Boolean(rejectedApp)
+    || ['failed', 'interrupted', 'cancelled'].includes(run.state)
+    || (verdict && (verdict.verdict === 'red' || verdict.verdict === 'amber'));
+  if (canCompilePolicy) {
+    buttons.push(el('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-sm',
+      dataset: { action: 'compile-policy-draft', runId: run.id },
+      text: '编译为制度草稿',
+      onClick: () => hooks.openDraftPolicyModal({
+        projectId: task.project_id,
+        mode: 'ai',
+        originKind: rejectedApp ? 'approval_reject' : 'run_failure',
+        originRunId: run.id,
+        originTaskId: task.id,
+        originApprovalId: rejectedApp?.id,
+        feedbackTag: rejectedApp?.feedback_tag || undefined,
+        titleHint: task.title,
+      }),
+    }));
+  }
   return el('div', { class: 'row' }, buttons);
 }
 

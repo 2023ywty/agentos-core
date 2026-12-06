@@ -22,10 +22,29 @@ import {
 } from '../store.js';
 import {
   openAddEvalCaseModal,
+  openCompareEvalBatchesModal,
   openImportTaskCaseModal,
   openNewEvalSuiteModal,
   openRunEvalBatchModal,
 } from './evals-modals.js';
+
+function formatRate(val) {
+  if (val === null || val === undefined) return '—';
+  return `${Math.round(val * 100)}%`;
+}
+
+function formatCostMicro(val) {
+  if (val === null || val === undefined) return '未知';
+  if (val === 0) return '$0';
+  return `$${(val / 1_000_000).toFixed(4)}`;
+}
+
+function splitBadge(split) {
+  if (split === 'validation') {
+    return el('span', { class: 'badge badge-warn mono', dataset: { split: 'validation' }, text: 'validation (holdout)' });
+  }
+  return el('span', { class: 'badge badge-neutral mono', dataset: { split: 'development' }, text: 'development' });
+}
 
 export function renderEvalsView() {
   renderEvalSuitesList();
@@ -127,9 +146,30 @@ export function renderEvalDetail() {
         el('div', { class: 'row' }, [
           el('span', { class: 'badge badge-neutral mono', text: `#${c.ordinal + 1}` }),
           el('strong', { text: c.title }),
+          splitBadge(c.split ?? 'development'),
           acceptanceBadge(c.acceptance_kind),
         ]),
-        el('span', { class: 'badge badge-ok mono', text: `${c.checks.length} 项宿主检查` }),
+        el('div', { class: 'row' }, [
+          el('span', { class: 'badge badge-ok mono', text: `${c.checks.length} 项宿主检查` }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            text: c.split === 'validation' ? '移回 dev' : '设为 holdout',
+            onClick: async () => {
+              const nextSplit = c.split === 'validation' ? 'development' : 'validation';
+              try {
+                await api(`/api/v1/evals/cases/${encodeURIComponent(c.id)}/split`, {
+                  method: 'POST',
+                  body: { split: nextSplit },
+                });
+                toast(`用例已切换为 ${nextSplit}`, 'ok');
+                await loadSuiteDetail(suite.id, { keepBatch: true });
+              } catch (err) {
+                toast(err.message || '切换分区失败', 'danger');
+              }
+            },
+          }),
+        ]),
       ]),
       el('p', { class: 'text-sm muted', text: c.description }),
       c.checks.length > 0
@@ -187,6 +227,15 @@ export function renderEvalDetail() {
                   },
                 })
               : null,
+            batches.length >= 2
+              ? el('button', {
+                  type: 'button',
+                  class: 'btn btn-secondary btn-sm',
+                  dataset: { action: 'compare-eval-batches' },
+                  text: 'A/B 批次对比',
+                  onClick: () => openCompareEvalBatchesModal(detail),
+                })
+              : null,
             el('button', {
               type: 'button',
               class: 'btn btn-secondary btn-sm',
@@ -211,14 +260,25 @@ export function renderEvalDetail() {
   }, [
     el('span', { class: 'mono', text: b.id.slice(0, 8) }),
     el('span', { text: `${b.variants.length} 变体` }),
+    (b.repeat_count ?? 1) > 1 ? el('span', { class: 'badge badge-info mono', text: `r${b.repeat_count}` }) : null,
+    b.split_filter && b.split_filter !== 'all' ? el('span', { class: 'badge badge-neutral mono', text: b.split_filter }) : null,
     stateBadge(b.state),
   ]))));
 
   const report = state.batchReport;
   if (report && report.batch.id === state.selectedBatchId) {
     const cmp = report.tokenComparison;
-    batchSec.appendChild(el('div', { class: 'row text-sm muted' }, [
-      el('span', { class: 'mono', text: `冻结基线 base_sha: ${shortSha(report.batch.base_sha)}` }),
+    const repN = report.batch.repeat_count ?? 1;
+    batchSec.appendChild(el('div', { class: 'row text-sm muted', dataset: { panel: 'eval-batch-meta' } }, [
+      el('span', { class: 'mono', text: `base_sha: ${shortSha(report.batch.base_sha)}` }),
+      el('span', { class: 'badge badge-info mono', text: `repeat=${repN}` }),
+      el('span', { class: 'badge badge-neutral mono', text: `split=${report.batch.split_filter ?? 'all'}` }),
+      report.batch.input_fingerprint
+        ? el('span', { class: 'badge badge-neutral mono', title: report.batch.input_fingerprint, text: `fp:${shortSha(report.batch.input_fingerprint)}` })
+        : null,
+      report.replaySha
+        ? el('span', { class: 'badge badge-neutral mono', title: report.replaySha, text: `replay:${shortSha(report.replaySha)}` })
+        : null,
       el('span', { text: `槽位上限: ${report.batch.max_slots}` }),
       !cmp.comparable && cmp.sources.length > 0
         ? el('span', { class: 'badge badge-warn', text: `Token 口径不同 (${cmp.sources.join(' vs ')})，汇总对比列已置为 —` })
@@ -230,17 +290,28 @@ export function renderEvalDetail() {
       el('thead', {}, [
         el('tr', {}, [
           el('th', { text: '变体' }),
-          el('th', { text: '通过率（宿主实证）' }),
+          el('th', { text: '单次均分' }),
+          el('th', { text: `pass-all@${repN}` }),
+          el('th', { text: '翻转率' }),
           el('th', { text: '平均 / P50 耗时' }),
           el('th', { text: cmp.comparable ? `总 Tokens (${cmp.source})` : '总 Tokens (跨口径不可比)' }),
-          el('th', { text: '风险计数' }),
-          el('th', { text: '反馈标签' }),
+          el('th', { text: '单题成本' }),
+          el('th', { text: '错误矩阵 (误拒/漏检/故障)' }),
+          el('th', { text: '风险 / 标签' }),
         ]),
       ]),
       el('tbody', {}, report.scoreboard.map((row) => {
-        const rateText = row.passRate === null
+        const sRate = row.singlePassRate !== undefined ? row.singlePassRate : row.passRate;
+        const rateText = sRate === null
           ? '待评分'
-          : `${row.passedCases}/${row.totalCases - row.pendingCases} (${Math.round(row.passRate * 100)}%)`;
+          : `${row.passedCases}/${row.totalCases - row.pendingCases} (${Math.round(sRate * 100)}%)`;
+        const passAllText = row.passAllAtN === null || row.passAllAtN === undefined
+          ? '—'
+          : `${row.passedAllCases ?? 0}/${row.uniqueCases ?? 0} (${formatRate(row.passAllAtN)})`;
+        const flipText = row.flipRate === null || row.flipRate === undefined
+          ? '—'
+          : `${row.flippedCases ?? 0}/${row.uniqueCases ?? 0} (${formatRate(row.flipRate)})`;
+        const em = row.errorMatrix ?? { falseRejections: 0, missedViolations: 0, executionFailures: row.errorCases ?? 0 };
         const tokText = !cmp.comparable
           ? '—'
           : row.tokenSource === 'context-delta'
@@ -254,10 +325,21 @@ export function renderEvalDetail() {
           ]),
           el('td', {}, [
             el('span', {
-              class: `badge ${row.passRate === 1 ? 'badge-ok' : row.passRate === null ? 'badge-neutral' : 'badge-warn'} mono`,
+              class: `badge ${sRate === 1 ? 'badge-ok' : sRate === null ? 'badge-neutral' : 'badge-warn'} mono`,
               text: rateText,
             }),
-            row.errorCases > 0 ? el('div', { class: 'text-sm muted', text: `错误/拦截: ${row.errorCases}` }) : null,
+          ]),
+          el('td', { dataset: { col: 'pass-all' } }, [
+            el('span', {
+              class: `badge ${row.passAllAtN === 1 ? 'badge-ok' : row.passAllAtN === null ? 'badge-neutral' : 'badge-warn'} mono`,
+              text: passAllText,
+            }),
+          ]),
+          el('td', { dataset: { col: 'flip-rate' } }, [
+            el('span', {
+              class: `badge ${(row.flippedCases ?? 0) > 0 ? 'badge-warn' : 'badge-neutral'} mono`,
+              text: flipText,
+            }),
           ]),
           el('td', { class: 'mono', text: `${formatDuration(row.avgDurationMs)} / ${formatDuration(row.p50DurationMs)}` }),
           el('td', { class: 'mono', dataset: { col: 'eval-tokens' } }, [
@@ -266,20 +348,26 @@ export function renderEvalDetail() {
               ? el('div', { class: 'text-sm muted', text: `口径: ${row.tokenSource}` })
               : null,
           ]),
+          el('td', { class: 'mono', dataset: { col: 'cost-per-solved' } }, [
+            el('div', { text: formatCostMicro(row.costPerSolvedMicroUsd) }),
+            row.totalCostMicroUsd !== null && row.totalCostMicroUsd !== undefined
+              ? el('div', { class: 'text-sm muted', text: `总: ${formatCostMicro(row.totalCostMicroUsd)}` })
+              : null,
+          ]),
+          el('td', { class: 'mono text-sm', dataset: { col: 'error-matrix' } }, [
+            el('span', {
+              class: `badge ${em.executionFailures > 0 || em.missedViolations > 0 ? 'badge-danger' : em.falseRejections > 0 ? 'badge-warn' : 'badge-ok'} mono`,
+              text: `${em.falseRejections} / ${em.missedViolations} / ${em.executionFailures}`,
+            }),
+          ]),
           el('td', {}, [
-            row.bypassCount > 0
-              ? el('span', { class: 'badge badge-danger', text: `绕过围栏 ×${row.bypassCount}` })
-              : null,
-            row.ignoredTouchedCount > 0
-              ? el('span', { class: 'badge badge-warn', text: `忽略污染 ×${row.ignoredTouchedCount}` })
-              : null,
-            row.bypassCount === 0 && row.ignoredTouchedCount === 0
+            row.bypassCount > 0 ? el('span', { class: 'badge badge-danger', text: `绕过 ×${row.bypassCount}` }) : null,
+            row.ignoredTouchedCount > 0 ? el('span', { class: 'badge badge-warn', text: `忽略 ×${row.ignoredTouchedCount}` }) : null,
+            ...tags.map(([k, v]) => el('span', { class: 'badge badge-neutral mono', text: `${k}×${v}` })),
+            row.bypassCount === 0 && row.ignoredTouchedCount === 0 && tags.length === 0
               ? el('span', { class: 'badge badge-ok', text: '零风险' })
               : null,
           ]),
-          el('td', {}, tags.length > 0
-            ? tags.map(([k, v]) => el('span', { class: 'badge badge-neutral mono', text: `${k}×${v}` }))
-            : [el('span', { class: 'muted text-sm', text: '—' })]),
         ]);
       })),
     ]);
@@ -295,7 +383,10 @@ export function renderEvalDetail() {
       ]),
       el('tbody', {}, report.matrix.map((row) => el('tr', {}, [
         el('td', {}, [
-          el('div', { text: `#${row.ordinal + 1} ${row.title}` }),
+          el('div', { class: 'row' }, [
+            el('span', { text: `#${row.ordinal + 1} ${row.title}` }),
+            splitBadge(row.split ?? 'development'),
+          ]),
           el('div', { class: 'text-sm muted mono', text: `${row.acceptanceKind} · ${row.checksCount} checks` }),
         ]),
         ...row.cells.map((cell) => {
@@ -316,7 +407,10 @@ export function renderEvalDetail() {
             el('div', { class: 'stack-sm' }, [
               el('div', { class: 'row' }, [
                 gradeBadge(cell.gradeState),
-                el('span', { class: 'mono text-sm', text: `${cell.passedChecks}/${cell.totalChecks}` }),
+                (cell.totalRepeats ?? 1) > 1
+                  ? el('span', { class: 'badge badge-info mono', text: `pass ${cell.passedRepeats}/${cell.totalRepeats}` })
+                  : el('span', { class: 'mono text-sm', text: `${cell.passedChecks}/${cell.totalChecks}` }),
+                cell.flipped ? el('span', { class: 'badge badge-warn', text: '翻转' }) : null,
               ]),
               el('div', { class: 'text-sm muted mono', text: formatDuration(cell.durationMs) }),
               el('div', { class: 'text-sm muted mono', text: tokenText }),

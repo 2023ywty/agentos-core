@@ -621,7 +621,11 @@ export class GoalReducer {
     return exportGoalMergedPatch(this.deps.core, goalId);
   }
 
-  applyGoalToBranch(goalId: string, branchName?: string): Promise<GoalApplyBranchResult> {
-    return applyGoalMergedBranch(this.deps.core, goalId, branchName);
+  applyGoalToBranch(
+    goalId: string,
+    branchName?: string,
+    options?: { decidedBy?: string; allowPolicyOverride?: boolean; overrideReason?: string },
+  ): Promise<GoalApplyBranchResult> {
+    return applyGoalMergedBranch(this.deps.core, goalId, branchName, options);
   }
 }

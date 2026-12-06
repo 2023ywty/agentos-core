@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { PolicyRuleSpecSchema } from '../core/policy-compiler/types.js';
 import { ACCEPTANCE_KINDS, ADAPTER_KINDS, AGENT_ROLES, ENV_PLATFORMS } from '../domain/types.js';
 
 export const ScheduleRuleSchema = z.discriminatedUnion('kind', [
@@ -111,6 +112,7 @@ const EvalCaseInputSchema = z.object({
   description: z.string().trim().min(1).max(16_000),
   acceptance: z.string().max(8_000).optional(),
   acceptanceKind: z.enum(ACCEPTANCE_KINDS).optional(),
+  split: z.enum(['development', 'validation']).optional(),
   paths: z.array(z.string().trim().min(1).max(260)).max(64).optional(),
   checks: z.array(EvalCheckSchema).max(20).optional(),
 }).strict();
@@ -255,11 +257,15 @@ export const Schemas = {
     decidedBy: z.string().trim().min(1).max(120).default('owner'),
     feedbackTag: z.string().trim().min(1).max(64).optional(),
     adjudication: AdjudicationInputSchema.optional(),
+    allowPolicyOverride: z.boolean().optional(),
+    overrideReason: z.string().max(1_000).optional(),
   }).strict(),
   applyBranch: z.object({
     branchName: z.string().regex(/^[a-z0-9][a-z0-9/_-]{1,80}$/).optional(),
     autoAccept: z.boolean().default(false),
     decidedBy: z.string().trim().min(1).max(120).default('owner'),
+    allowPolicyOverride: z.boolean().optional(),
+    overrideReason: z.string().max(1_000).optional(),
   }).strict(),
   blindReviewTrigger: z.object({
     reviewerHarnessId: z.string().trim().min(1).max(64).nullable().optional(),
@@ -313,13 +319,19 @@ export const Schemas = {
   evalCaseAdd: z.union([
     z.object({
       fromTaskId: z.string().uuid(),
+      split: z.enum(['development', 'validation']).optional(),
       checks: z.array(EvalCheckSchema).max(20).optional(),
     }).strict(),
     EvalCaseInputSchema,
   ]),
+  evalCaseSplitUpdate: z.object({
+    split: z.enum(['development', 'validation']),
+  }).strict(),
   evalBatchRun: z.object({
     createdBy: z.string().trim().min(1).max(120).optional(),
     maxSlots: z.number().int().min(1).max(2).default(1),
+    repeatCount: z.number().int().min(1).max(5).default(1),
+    splitFilter: z.enum(['all', 'development', 'validation']).default('all'),
     variants: z.array(z.object({
       label: z.string().trim().min(1).max(120),
       harnessId: z.string().min(1).max(64),
@@ -427,9 +439,14 @@ export const Schemas = {
     decidedBy: z.string().trim().min(1).max(120).default('owner'),
     feedbackTag: z.string().trim().min(1).max(64).optional(),
     adjudication: AdjudicationInputSchema.optional(),
+    allowPolicyOverride: z.boolean().optional(),
+    overrideReason: z.string().max(1_000).optional(),
   }).strict(),
   goalApplyBranch: z.object({
     branchName: z.string().trim().min(1).max(80).optional(),
+    decidedBy: z.string().trim().min(1).max(120).optional(),
+    allowPolicyOverride: z.boolean().optional(),
+    overrideReason: z.string().max(1_000).optional(),
   }).strict(),
   goalReduce: z.object({
     resolverHarnessId: z.string().trim().min(1).max(64).optional(),
@@ -444,5 +461,69 @@ export const Schemas = {
   goalFixTruth: z.object({
     harnessId: z.string().trim().min(1).max(64).optional(),
     instruction: z.string().max(8_000).optional(),
+  }).strict(),
+  policyDraft: z.object({
+    projectId: z.string().uuid(),
+    mode: z.enum(['ai', 'manual']).default('ai'),
+    originKind: z.enum(['run_failure', 'approval_reject', 'adjudication', 'goal_node_failure', 'manual']).optional(),
+    originRunId: z.string().uuid().optional(),
+    originTaskId: z.string().uuid().optional(),
+    originApprovalId: z.string().uuid().optional(),
+    originGoalId: z.string().uuid().optional(),
+    originNodeId: z.string().trim().min(1).max(120).optional(),
+    evalCaseId: z.string().uuid().optional(),
+    evalBatchId: z.string().uuid().optional(),
+    feedbackTag: z.string().trim().min(1).max(64).optional(),
+    userNote: z.string().max(4_000).optional(),
+    draftHarnessId: z.string().trim().min(1).max(64).optional(),
+    preferredPriority: z.enum(['P1', 'P2', 'P3', 'P4']).optional(),
+    ruleKey: z.string().trim().min(2).max(100).optional(),
+    priority: z.enum(['P1', 'P2', 'P3', 'P4']).optional(),
+    title: z.string().trim().min(1).max(160).optional(),
+    rationale: z.string().max(2_000).optional(),
+    spec: PolicyRuleSpecSchema.optional(),
+    estSavePerHitMicroUsd: z.number().int().min(0).max(1_000_000_000).nullable().optional(),
+    compileCostMicroUsd: z.number().int().min(0).max(1_000_000_000).nullable().optional(),
+    skipAutoCounterfactual: z.boolean().optional(),
+    createdBy: z.string().trim().min(1).max(120).optional(),
+  }).strict(),
+  policyEdit: z.object({
+    priority: z.enum(['P1', 'P2', 'P3', 'P4']).optional(),
+    title: z.string().trim().min(1).max(160).optional(),
+    rationale: z.string().max(2_000).optional(),
+    spec: PolicyRuleSpecSchema.optional(),
+    estSavePerHitMicroUsd: z.number().int().min(0).max(1_000_000_000).nullable().optional(),
+    actor: z.string().trim().min(1).max(120).optional(),
+  }).strict(),
+  policyCounterfactual: z.object({
+    runId: z.string().uuid().optional(),
+    actor: z.string().trim().min(1).max(120).optional(),
+  }).strict(),
+  policyActivate: z.object({
+    expectedRuleSha: z.string().regex(/^[a-f0-9]{64}$/i, 'expectedRuleSha must be a 64-char SHA-256 hex digest'),
+    actor: z.string().trim().min(1).max(120).default('owner'),
+    passed: z.boolean().optional(),
+    replayReceipt: z.object({
+      baselineBatchId: z.string().uuid(),
+      candidateBatchId: z.string().uuid(),
+      baselineSha: z.string().regex(/^[a-f0-9]{64}$/i),
+      candidateSha: z.string().regex(/^[a-f0-9]{64}$/i),
+      ruleSha: z.string().regex(/^[a-f0-9]{64}$/i),
+      evaluatorSha: z.string().regex(/^[a-f0-9]{64}$/i),
+      passed: z.boolean().optional(),
+    }).strict().optional(),
+    bootstrapWaiver: z.object({
+      enabled: z.boolean(),
+      reason: z.string().max(1_000),
+    }).strict().optional(),
+  }).strict(),
+  policyRollback: z.object({
+    reason: z.string().trim().min(1).max(1_000),
+    restorePrevious: z.boolean().optional(),
+    actor: z.string().trim().min(1).max(120).default('owner'),
+  }).strict(),
+  policyRetire: z.object({
+    reason: z.string().trim().min(1).max(1_000),
+    actor: z.string().trim().min(1).max(120).default('owner'),
   }).strict(),
 };

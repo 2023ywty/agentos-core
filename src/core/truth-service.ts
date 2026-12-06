@@ -84,6 +84,41 @@ export interface TruthServiceDeps {
     feedbackTag?: string,
     options?: { suppressNotify?: boolean; adjudication?: AdjudicationInput },
   ) => unknown;
+  policyHooks?: {
+    isEvalReplayRun: (runId: string) => boolean;
+    listActiveTruthChecks: (projectId: string) => Array<{
+      ruleId: string;
+      ruleKey: string;
+      ruleSha: string;
+      title: string;
+      spec: import('../domain/types.js').PolicyTruthCheckSpec;
+    }>;
+    recordTruthCheckOutcomes: (params: {
+      projectId: string;
+      runId?: string | null;
+      goalId?: string | null;
+      treeSha: string;
+      outcomes: Array<{ ruleId: string; ruleSha: string; passed: boolean; detail: string }>;
+    }) => void;
+    evaluateHardGuardsForSnapshot: (params: {
+      projectId: string;
+      workspaceRoot: string;
+      baseSha: string;
+      treeSha: string;
+      targetKind: 'run' | 'goal' | 'delivery' | 'branch';
+      runId?: string | null;
+      passedCheckKinds?: ReadonlySet<EvalCheckSpec['kind']>;
+    }) => Promise<{
+      evaluated: number;
+      passed: boolean;
+      blockedRules: Array<{ ruleId: string; ruleKey: string; ruleSha: string; title: string; detail: string }>;
+    }>;
+    getDigestSummary: (projectId?: string) => {
+      draftCount: number;
+      staleCount: number;
+      staleRules: import('../domain/types.js').StalePolicyDigestItem[];
+    };
+  };
 }
 
 const DEFAULT_NEGATIVE_SCOPE: TruthNegativeScope = {
@@ -498,7 +533,7 @@ export class TruthGateService {
           ignoredTouched: baseDiff.ignoredTouched,
         };
 
-    let checksToRun: EvalCheckSpec[] = profile.checks;
+    let checksToRun: EvalCheckSpec[] = [...profile.checks];
     if (isArtifactDelivery) {
       let nodeChecks: EvalCheckSpec[] = [];
       if (goalNodeMeta?.checks_json) {
@@ -511,6 +546,14 @@ export class TruthGateService {
         ? []
         : profile.checks.filter((c) => c.kind === 'no_ignored_touched');
       checksToRun = [...lightweight, ...buildDefaultArtifactChecks(nodeChecks)];
+    }
+    const activeP2Rules =
+      !isArtifactDelivery && this.deps.policyHooks && !this.deps.policyHooks.isEvalReplayRun(run.id)
+        ? this.deps.policyHooks.listActiveTruthChecks(run.project_id)
+        : [];
+    const p2StartIdx = checksToRun.length;
+    if (activeP2Rules.length > 0) {
+      checksToRun = [...checksToRun, ...activeP2Rules.map((r) => r.spec.check)];
     }
 
     let goalBlindOverride: Partial<NonNullable<ProjectTruthProfile['blindReview']>> | undefined;
@@ -556,6 +599,23 @@ export class TruthGateService {
           verifierSandbox: profile.verifierSandbox,
         })
       : [];
+
+    if (activeP2Rules.length > 0 && this.deps.policyHooks) {
+      this.deps.policyHooks.recordTruthCheckOutcomes({
+        projectId: run.project_id,
+        runId: run.id,
+        treeSha: targetTreeSha,
+        outcomes: activeP2Rules.map((rule, i) => {
+          const r = results[p2StartIdx + i];
+          return {
+            ruleId: rule.ruleId,
+            ruleSha: rule.ruleSha,
+            passed: Boolean(r?.passed),
+            detail: r?.detail ?? 'missing result',
+          };
+        }),
+      });
+    }
 
     const prevVerdict = this.getRunTruthVerdict(run.id);
     let blindReview: BlindReviewRecord | null =
@@ -613,6 +673,25 @@ export class TruthGateService {
       protectedTestsLocked: protectedTestBaseOids.length,
       blindReview,
     });
+    if (this.deps.policyHooks) {
+      const passedKinds = new Set<EvalCheckSpec['kind']>(results.filter((r) => r.passed).map((r) => r.kind));
+      const guardEval = await this.deps.policyHooks.evaluateHardGuardsForSnapshot({
+        projectId: run.project_id,
+        workspaceRoot: project.workspace_root,
+        baseSha: run.run_base,
+        treeSha: targetTreeSha,
+        targetKind: 'run',
+        runId: run.id,
+        passedCheckKinds: passedKinds,
+      });
+      if (!guardEval.passed) {
+        computed.verdict = 'red';
+        for (const b of guardEval.blockedRules) {
+          const reason = `policy_guard_blocked:${b.ruleKey}`;
+          if (!computed.reasons.includes(reason)) computed.reasons.push(reason);
+        }
+      }
+    }
     const contractDigest = computeContractDigest({
       kind: 'task',
       title: task.title,
@@ -932,6 +1011,12 @@ export class TruthGateService {
       }
     }
 
+    const policyDigest = this.deps.policyHooks?.getDigestSummary(projectId) ?? {
+      draftCount: 0,
+      staleCount: 0,
+      staleRules: [],
+    };
+
     return {
       generatedAt: this.deps.now(),
       projectId: projectId ?? null,
@@ -944,6 +1029,8 @@ export class TruthGateService {
         interruptedTasks,
         suppressedNotifications: Number(suppressedRow.c),
         unknownUsageCount: Number(unknownUsageRow.c),
+        stalePolicyRules: policyDigest.staleCount,
+        draftPolicyRules: policyDigest.draftCount,
       },
       pendingApprovals: todos.slice(0, 15).map((a) => ({
         approvalId: a.id,
@@ -958,6 +1045,7 @@ export class TruthGateService {
       amberItems: amberItems.slice(0, 20),
       greenItems: greenItems.slice(0, 50),
       recentIssues,
+      stalePolicyRules: policyDigest.staleRules,
       goals: goalsSummary,
     };
   }

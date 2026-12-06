@@ -11,6 +11,7 @@ import {
   getFilteredTodos,
   loadAudit,
   loadGoalDetail,
+  loadPolicies,
   loadSuiteDetail,
   runInitDomesticPresets,
 } from './store.js';
@@ -21,6 +22,7 @@ import { openNewEvalSuiteModal } from './views/evals-modals.js';
 import { renderEvalsView } from './views/evals.js';
 import { openNewGoalModal, renderGoalsView } from './views/goals.js';
 import { openHarnessModal, renderHarnessesView } from './views/harnesses.js';
+import { openDraftPolicyModal, renderPoliciesView } from './views/policies.js';
 import { openNewProjectModal, renderProjectsView } from './views/projects.js';
 import { openNewTaskModal } from './views/workbench-modals.js';
 import { renderTaskDetail, renderTaskList } from './views/workbench.js';
@@ -58,6 +60,14 @@ export function renderChrome() {
   const evalSuites = getFilteredEvalSuites();
   const evalBadge = $('nav-evals-count');
   if (evalBadge) evalBadge.textContent = String(evalSuites.length);
+  const polBadge = $('nav-policies-count');
+  if (polBadge) {
+    const polSum = ov.policies ?? state.policySummary;
+    const attention = (polSum?.draftCount ?? 0) + (polSum?.staleCount ?? 0);
+    const totalShown = attention > 0 ? attention : (polSum?.activeCount ?? 0);
+    polBadge.textContent = String(totalShown);
+    polBadge.classList.toggle('nav-count-alert', (polSum?.staleCount ?? 0) > 0);
+  }
 
   renderHeaderActions();
 }
@@ -120,6 +130,14 @@ export function renderHeaderActions() {
       text: '+ 新建评估集',
       onClick: () => openNewEvalSuiteModal(),
     }));
+  } else if (state.view === 'policies') {
+    box.appendChild(el('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      dataset: { action: 'new-policy-draft' },
+      text: '+ 编译/起草规则',
+      onClick: () => openDraftPolicyModal(),
+    }));
   }
 }
 
@@ -147,6 +165,8 @@ export function switchView(view) {
     if (!state.selectedSuiteId && suites.length > 0) {
       void loadSuiteDetail(suites[0].id);
     }
+  } else if (view === 'policies') {
+    void loadPolicies();
   }
   renderActiveView();
 }
@@ -168,6 +188,8 @@ export function renderActiveView() {
     renderProjectsView();
   } else if (state.view === 'evals') {
     renderEvalsView();
+  } else if (state.view === 'policies') {
+    renderPoliciesView();
   } else if (state.view === 'audit') {
     renderAuditView();
   }

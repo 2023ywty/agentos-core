@@ -48,8 +48,8 @@ async function initTempGitRepo(root: string): Promise<string> {
 }
 
 describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
-  it('initializes clean v202 schema (34 STRICT tables), rejects legacy v5 DBs, and enforces DAG edge invariants', () => {
-    assert.equal(SCHEMA_VERSION, 202);
+  it('initializes clean v203 schema (36 STRICT tables), rejects legacy v5 DBs, and enforces DAG edge invariants', () => {
+    assert.equal(SCHEMA_VERSION, 203);
     const legacy = new DatabaseSync(':memory:');
     try {
       legacy.exec(`PRAGMA user_version = 5; PRAGMA application_id = ${APPLICATION_ID};`);
@@ -72,7 +72,7 @@ describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
       const countRow = db
         .prepare("SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .get() as { cnt: number };
-      assert.equal(Number(countRow.cnt), 34);
+      assert.equal(Number(countRow.cnt), 36);
 
       const proj = db.prepare('SELECT name, version, truth_profile_json FROM projects WHERE id = ?').get('p-v5') as {
         name: string;

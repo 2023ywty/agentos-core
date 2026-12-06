@@ -1,27 +1,42 @@
 import { randomUUID } from 'node:crypto';
 import type { ControlPlane } from './control-plane.js';
+import {
+  assertDevelopmentOnlySplit,
+  computeBatchComparison,
+  computeBatchReplaySha,
+  computeEvalEvaluatorDigest,
+  computeEvalInputFingerprint,
+  computeSplitBreakdown,
+  computeVariantMetrics,
+  normalizeEvalRepeatCount,
+  normalizeEvalSplit,
+  normalizeEvalSplitFilter,
+  type EvalBatchComparison,
+  type EvalJoinedItem,
+  type EvalVariantScoreboardRow,
+} from './eval-metrics.js';
 import { evaluateTokenComparison, inferAcceptanceKind } from './gates.js';
 import { resolveRunGateAndTier } from './run-sandbox-helper.js';
 import { evaluateChecksAgainstSnapshot, validateCheckSpecs } from './truth-grader.js';
 import { CoreError } from '../domain/errors.js';
-import {
-  currentEnvPlatform,
-  type AcceptanceKind,
-  type EvalBatchItemRow,
-  type EvalBatchRow,
-  type EvalCaseRow,
-  type EvalCheckResult,
-  type EvalCheckSpec,
-  type EvalGradeState,
-  type EvalSuiteRow,
-  type EvalVariantSpec,
-  type TaskRunRow,
-  type TokenUsageSource,
-  type WriteEnforcementMode,
+import type {
+  AcceptanceKind,
+  EvalBatchItemRow,
+  EvalBatchRow,
+  EvalCaseRow,
+  EvalCaseSplit,
+  EvalCheckResult,
+  EvalCheckSpec,
+  EvalGradeState,
+  EvalSplitFilter,
+  EvalSuiteRow,
+  EvalVariantSpec,
 } from '../domain/types.js';
 import { validateScopedPaths } from '../workspace/scope-guard.js';
 
 export type { EvalCheckResult } from '../domain/types.js';
+export type { EvalBatchComparison, EvalVariantScoreboardRow } from './eval-metrics.js';
+export { MAX_EVAL_REPEAT_COUNT, assertDevelopmentOnlySplit } from './eval-metrics.js';
 
 const DEFAULT_GRADING_CLAIM_LEASE_MS = 120_000; // Renewed periodically by heartbeat during grading; stale claims recover in 2 min
 const DEFAULT_GRADING_HEARTBEAT_MS = 15_000;
@@ -31,6 +46,7 @@ export interface EvalCaseInput {
   description: string;
   acceptance?: string;
   acceptanceKind?: AcceptanceKind;
+  split?: EvalCaseSplit;
   paths?: string[];
   checks?: EvalCheckSpec[];
 }
@@ -40,39 +56,6 @@ export interface EvalSuiteCreateInput {
   name: string;
   description?: string;
   cases: EvalCaseInput[];
-}
-
-export interface EvalVariantScoreboardRow {
-  variantIndex: number;
-  label: string;
-  harnessId: string;
-  agentId: string | null;
-  agentVersion: number | null;
-  totalCases: number;
-  passedCases: number;
-  failedCases: number;
-  errorCases: number;
-  pendingCases: number;
-  passRate: number | null;
-  avgDurationMs: number | null;
-  p50DurationMs: number | null;
-  totalTokenIn: number | null;
-  totalTokenOut: number | null;
-  tokenSource: TokenUsageSource | null;
-  bypassCount: number;
-  ignoredTouchedCount: number;
-  unknownUsageCount: number;
-  interruptedCount: number;
-  feedbackTags: Record<string, number>;
-}
-
-function median(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[mid]!
-    : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
 export class EvalBenchService {
@@ -141,13 +124,106 @@ export class EvalBenchService {
     });
   }
 
+  updateCaseSplit(caseId: string, split: EvalCaseSplit): EvalCaseRow {
+    const normalized = normalizeEvalSplit(split);
+    const existing = this.core.storage.db
+      .prepare('SELECT * FROM eval_cases WHERE id = ?')
+      .get(caseId) as EvalCaseRow | undefined;
+    if (!existing) throw new CoreError(404, `Eval case not found: ${caseId}`);
+    if (existing.split === normalized) return existing;
+    const ts = this.now();
+    return this.core.storage.transaction(() => {
+      this.core.storage.db
+        .prepare('UPDATE eval_cases SET split = ? WHERE id = ?')
+        .run(normalized, caseId);
+      this.core.storage.db
+        .prepare('UPDATE eval_suites SET version = version + 1, updated_at = ? WHERE id = ?')
+        .run(ts, existing.suite_id);
+      return this.core.storage.db
+        .prepare('SELECT * FROM eval_cases WHERE id = ?')
+        .get(caseId) as unknown as EvalCaseRow;
+    });
+  }
+
+  /** Counts all persisted eval cases across all suites belonging to `projectId` (used by PolicyCompiler D11 gate). */
+  countProjectCases(projectId: string): number {
+    const row = this.core.storage.db.prepare(`
+      SELECT COUNT(*) AS c
+      FROM eval_cases c
+      JOIN eval_suites s ON s.id = c.suite_id
+      WHERE s.project_id = ?
+    `).get(projectId) as { c: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  /** Code-level holdout check: blocks reading/compiling from any run produced by a `validation` eval case. */
+  assertRunNotInValidationSplit(runId: string, context: string): void {
+    const row = this.core.storage.db.prepare(`
+      SELECT c.split AS split, c.id AS case_id, i.batch_id AS batch_id
+      FROM eval_batch_items i
+      JOIN eval_cases c ON c.id = i.case_id
+      WHERE i.run_id = ?
+      LIMIT 1
+    `).get(runId) as { split: string; case_id: string; batch_id: string } | undefined;
+    if (row && row.split !== 'development') {
+      this.core.audit.denied('runtime', `holdout:${context}`, 'validation_leak_blocked', { runId });
+      assertDevelopmentOnlySplit(row.split, `${context} (run ${runId.slice(0, 8)} / case ${row.case_id.slice(0, 8)})`);
+    }
+  }
+
+  /** Code-level holdout check: blocks reading/compiling from any task linked to a `validation` eval case. */
+  assertTaskNotInValidationSplit(taskId: string, context: string): void {
+    const row = this.core.storage.db.prepare(`
+      SELECT c.split AS split, c.id AS case_id, i.run_id AS run_id
+      FROM eval_batch_items i
+      JOIN eval_cases c ON c.id = i.case_id
+      WHERE i.task_id = ? AND c.split != 'development'
+      LIMIT 1
+    `).get(taskId) as { split: string; case_id: string; run_id: string } | undefined;
+    if (row) {
+      this.core.audit.denied('runtime', `holdout:${context}`, 'validation_leak_blocked', { runId: row.run_id });
+      assertDevelopmentOnlySplit(row.split, `${context} (task ${taskId.slice(0, 8)} / case ${row.case_id.slice(0, 8)})`);
+    }
+  }
+
+  /** Code-level holdout check for direct eval case references. */
+  assertCaseNotValidationSplit(caseId: string, context: string): void {
+    const row = this.core.storage.db
+      .prepare('SELECT id, split FROM eval_cases WHERE id = ?')
+      .get(caseId) as { id: string; split: string } | undefined;
+    if (row && row.split !== 'development') {
+      this.core.audit.denied('runtime', `holdout:${context}`, 'validation_leak_blocked');
+      assertDevelopmentOnlySplit(row.split, `${context} (case ${row.id.slice(0, 8)})`);
+    }
+  }
+
+  /** Code-level holdout check for batch failure inspection / drafting (rejects if batch contains any `validation` item). */
+  assertBatchHasNoValidationLeak(batchId: string, context: string): void {
+    const row = this.core.storage.db.prepare(`
+      SELECT c.split AS split, c.id AS case_id, i.run_id AS run_id
+      FROM eval_batch_items i
+      JOIN eval_cases c ON c.id = i.case_id
+      WHERE i.batch_id = ? AND c.split != 'development'
+      LIMIT 1
+    `).get(batchId) as { split: string; case_id: string; run_id: string } | undefined;
+    if (row) {
+      this.core.audit.denied('runtime', `holdout:${context}`, 'validation_leak_blocked', { runId: row.run_id });
+      assertDevelopmentOnlySplit(row.split, `${context} (batch ${batchId.slice(0, 8)})`);
+    }
+  }
+
   /**
    * Turns a historical task into a regression eval case.
    * Infers substantive checks (`file_changed` / `diff_contains`) from the task's diff, `scopePaths`,
    * and `approvals.feedback_tag` when `explicitChecks` are not supplied.
    * Fail-closed: rejects with 422 if no substantive assertion can be inferred (refuses empty/trivial checks).
    */
-  async importCaseFromTask(suiteId: string, taskId: string, explicitChecks?: EvalCheckSpec[]): Promise<EvalCaseRow> {
+  async importCaseFromTask(
+    suiteId: string,
+    taskId: string,
+    explicitChecks?: EvalCheckSpec[],
+    split?: EvalCaseSplit,
+  ): Promise<EvalCaseRow> {
     const suite = this.getSuite(suiteId);
     const detail = this.core.getTaskDetail(taskId);
     if (detail.task.project_id !== suite.project_id) {
@@ -219,6 +295,7 @@ export class EvalBenchService {
       description: detail.task.description,
       acceptance,
       acceptanceKind: detail.task.acceptance_kind,
+      split: normalizeEvalSplit(split),
       paths: detail.scopePaths,
       checks,
     });
@@ -226,13 +303,14 @@ export class EvalBenchService {
 
   private insertCaseTx(suiteId: string, ordinal: number, input: EvalCaseInput, ts: number): EvalCaseRow {
     const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
+    const split = normalizeEvalSplit(input.split);
     const scopedPaths = validateScopedPaths(input.paths ?? [], acceptanceKind === 'evidence-review');
     const normalizedChecks = validateCheckSpecs(input.checks ?? [], scopedPaths);
     const id = randomUUID();
     this.core.storage.db.prepare(`
       INSERT INTO eval_cases (
-        id, suite_id, ordinal, title, description, acceptance, acceptance_kind, paths_json, checks_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, suite_id, ordinal, title, description, acceptance, acceptance_kind, split, paths_json, checks_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       suiteId,
@@ -241,6 +319,7 @@ export class EvalBenchService {
       input.description.trim(),
       (input.acceptance ?? '').trim(),
       acceptanceKind,
+      split,
       JSON.stringify(scopedPaths),
       JSON.stringify(normalizedChecks),
       ts,
@@ -294,28 +373,52 @@ export class EvalBenchService {
 
   /**
    * Launches a multi-variant batch replay on a single frozen `base_sha`.
-   * Every variant run passes through the real `SchedulingPolicy`, locks, and `evaluateCapabilityGate`.
+   * Supports `repeatCount` (`1..5`, independent task/worktree/run per repeat) and `splitFilter`.
+   * Persists deterministic `evaluator_digest` & `input_fingerprint` for apples-to-apples A/B comparison.
    */
   async runBatch(
     suiteId: string,
     input: {
       variants: EvalVariantSpec[];
       maxSlots?: number;
+      repeatCount?: number;
+      splitFilter?: EvalSplitFilter;
       createdBy?: string;
     },
   ): Promise<{ batch: EvalBatchRow; itemCount: number; runIds: string[] }> {
     if (!input.variants || input.variants.length < 1 || input.variants.length > 8) {
       throw new CoreError(422, 'Eval batch requires between 1 and 8 variants');
     }
+    const repeatCount = normalizeEvalRepeatCount(input.repeatCount);
+    const splitFilter = normalizeEvalSplitFilter(input.splitFilter);
     const detail = this.getSuiteDetail(suiteId);
-    if (detail.cases.length === 0) {
-      throw new CoreError(422, 'Eval suite has no cases to run');
+    const targetCases = splitFilter === 'all'
+      ? detail.cases
+      : detail.cases.filter((c) => c.split === splitFilter);
+    if (targetCases.length === 0) {
+      throw new CoreError(
+        422,
+        splitFilter === 'all'
+          ? 'Eval suite has no cases to run'
+          : `Eval suite has no '${splitFilter}' cases to run`,
+      );
     }
 
     const project = detail.project;
     const baseSha = await this.core.ledger.headSha(project.workspace_root);
     const maxSlots = Math.max(1, Math.min(2, input.maxSlots ?? 1));
     const createdBy = input.createdBy?.trim() || 'owner';
+    const { profile: truthProfile } = this.core.projects.getTruthProfile(project.id);
+    const evaluatorDigest = computeEvalEvaluatorDigest(targetCases, truthProfile.verifierSandbox);
+    const inputFingerprint = computeEvalInputFingerprint({
+      suiteId: detail.suite.id,
+      baseSha,
+      repeatCount,
+      maxSlots,
+      splitFilter,
+      cases: targetCases,
+      evaluatorDigest,
+    });
     const normalizedVariants: EvalVariantSpec[] = input.variants.map((v, idx) => ({
       label: v.label?.trim() || `${v.harnessId}#${idx + 1}`,
       harnessId: v.harnessId,
@@ -338,7 +441,7 @@ export class EvalBenchService {
         agentRequireApproval = agent.requireApproval;
       }
 
-      const distinctKinds = [...new Set(detail.cases.map((c) => c.acceptance_kind))];
+      const distinctKinds = [...new Set(targetCases.map((c) => c.acceptance_kind))];
       let firstProbe = true;
       for (const acceptanceKind of distinctKinds) {
         let resolved;
@@ -399,8 +502,10 @@ export class EvalBenchService {
     this.core.storage.transaction(() => {
       this.core.storage.db.prepare(`
         INSERT INTO eval_batches (
-          id, suite_id, project_id, base_sha, variants_json, max_slots, state, created_by, created_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL)
+          id, suite_id, project_id, base_sha, variants_json, max_slots,
+          repeat_count, split_filter, evaluator_digest, input_fingerprint,
+          state, created_by, created_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL)
       `).run(
         batchId,
         detail.suite.id,
@@ -408,43 +513,51 @@ export class EvalBenchService {
         baseSha,
         JSON.stringify(normalizedVariants),
         maxSlots,
+        repeatCount,
+        splitFilter,
+        evaluatorDigest,
+        inputFingerprint,
         createdBy,
         ts,
       );
 
-      for (const evalCase of detail.cases) {
-        const enqueued = this.core.enqueueEvalCaseRunsTx({
-          projectId: project.id,
-          baseSha,
-          title: `[Eval:${detail.suite.name}] ${evalCase.title}`,
-          description: evalCase.description,
-          acceptance: evalCase.acceptance,
-          acceptanceKind: evalCase.acceptance_kind,
-          paths: evalCase.paths,
-          variants: normalizedVariants,
-          maxSlots,
-          createdBy,
-        });
+      for (const evalCase of targetCases) {
+        for (let ri = 1; ri <= repeatCount; ri += 1) {
+          const repeatSuffix = repeatCount > 1 ? ` (r${ri}/${repeatCount})` : '';
+          const enqueued = this.core.enqueueEvalCaseRunsTx({
+            projectId: project.id,
+            baseSha,
+            title: `[Eval:${detail.suite.name}] ${evalCase.title}${repeatSuffix}`,
+            description: evalCase.description,
+            acceptance: evalCase.acceptance,
+            acceptanceKind: evalCase.acceptance_kind,
+            paths: evalCase.paths,
+            variants: normalizedVariants,
+            maxSlots,
+            createdBy,
+          });
 
-        for (let vi = 0; vi < normalizedVariants.length; vi += 1) {
-          const runId = enqueued.runIds[vi]!;
-          allRunIds.push(runId);
-          this.core.storage.db.prepare(`
-            INSERT INTO eval_batch_items (
-              id, batch_id, case_id, variant_index, variant_label, task_id, experiment_group_id,
-              run_id, grade_state, passed_checks, total_checks, grade_json, graded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL)
-          `).run(
-            randomUUID(),
-            batchId,
-            evalCase.id,
-            vi,
-            normalizedVariants[vi]!.label,
-            enqueued.taskId,
-            enqueued.experimentGroupId,
-            runId,
-            evalCase.checks.length,
-          );
+          for (let vi = 0; vi < normalizedVariants.length; vi += 1) {
+            const runId = enqueued.runIds[vi]!;
+            allRunIds.push(runId);
+            this.core.storage.db.prepare(`
+              INSERT INTO eval_batch_items (
+                id, batch_id, case_id, variant_index, repeat_index, variant_label, task_id, experiment_group_id,
+                run_id, grade_state, passed_checks, total_checks, grade_json, graded_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL)
+            `).run(
+              randomUUID(),
+              batchId,
+              evalCase.id,
+              vi,
+              ri,
+              normalizedVariants[vi]!.label,
+              enqueued.taskId,
+              enqueued.experimentGroupId,
+              runId,
+              evalCase.checks.length,
+            );
+          }
         }
       }
 
@@ -454,7 +567,11 @@ export class EvalBenchService {
         payload: {
           batchId,
           suiteId: detail.suite.id,
-          caseCount: detail.cases.length,
+          caseCount: targetCases.length,
+          repeatCount,
+          splitFilter,
+          inputFingerprint,
+          evaluatorDigest,
           variantCount: normalizedVariants.length,
           runCount: allRunIds.length,
         },
@@ -562,7 +679,7 @@ export class EvalBenchService {
     const pendingItems = this.core.storage.db.prepare(`
       SELECT * FROM eval_batch_items
       WHERE batch_id = ? AND grade_state = 'pending'
-      ORDER BY case_id ASC, variant_index ASC
+      ORDER BY case_id ASC, variant_index ASC, repeat_index ASC
     `).all(batch.id) as unknown as EvalBatchItemRow[];
 
     let gradedNow = 0;
@@ -728,37 +845,23 @@ export class EvalBenchService {
 
     const items = this.core.storage.db.prepare(`
       SELECT i.*,
+             c.split AS case_split,
              r.state AS run_state, r.harness_id, r.harness_version, r.harness_bin_version,
              r.interrupted, r.started_at, r.duration_ms, r.token_in, r.token_out, r.token_source,
              r.cost_micro_usd, r.write_enforcement,
              r.result_tree_sha, r.error AS run_error
       FROM eval_batch_items i
+      JOIN eval_cases c ON c.id = i.case_id
       JOIN task_runs r ON r.id = i.run_id
       WHERE i.batch_id = ?
-      ORDER BY i.case_id ASC, i.variant_index ASC
-    `).all(batch.id) as unknown as Array<
-      EvalBatchItemRow & {
-        run_state: TaskRunRow['state'];
-        harness_id: string;
-        harness_version: number;
-        harness_bin_version: string;
-        interrupted: number;
-        started_at: number | null;
-        duration_ms: number | null;
-        token_in: number | null;
-        token_out: number | null;
-        token_source: TokenUsageSource | null;
-        cost_micro_usd: number | null;
-        write_enforcement: WriteEnforcementMode | null;
-        result_tree_sha: string | null;
-        run_error: string | null;
-      }
-    >;
+      ORDER BY i.case_id ASC, i.variant_index ASC, i.repeat_index ASC
+    `).all(batch.id) as unknown as EvalJoinedItem[];
 
-    // Gather ignoredTouched counts and feedback_tags per run
+    // Gather ignoredTouched counts, feedback_tags, and human false-positive overrides per run
     const runIds = items.map((it) => it.run_id);
     const ignoredByRun = new Map<string, number>();
     const tagsByRun = new Map<string, string[]>();
+    const humanOverrideRuns = new Set<string>();
     if (runIds.length > 0) {
       const placeholders = runIds.map(() => '?').join(',');
       const ignRows = this.core.storage.db.prepare(`
@@ -779,118 +882,143 @@ export class EvalBenchService {
         arr.push(t.feedback_tag);
         tagsByRun.set(t.run_id, arr);
       }
+
+      const adjRows = this.core.storage.db.prepare(`
+        SELECT run_id, action, dispositions_json FROM run_adjudications
+        WHERE run_id IN (${placeholders})
+      `).all(...runIds) as Array<{ run_id: string; action: string; dispositions_json: string }>;
+      for (const a of adjRows) {
+        if (a.action === 'manual_waiver' || a.dispositions_json.includes('"false_positive"')) {
+          humanOverrideRuns.add(a.run_id);
+        }
+      }
+
+      const ovRows = this.core.storage.db.prepare(`
+        SELECT DISTINCT run_id FROM policy_rule_events
+        WHERE run_id IN (${placeholders}) AND event_kind = 'human_override'
+      `).all(...runIds) as Array<{ run_id: string }>;
+      for (const o of ovRows) humanOverrideRuns.add(o.run_id);
     }
 
     const tokenComparison = evaluateTokenComparison(items.map((it) => ({ token_source: it.token_source })));
+    const repeatCount = Math.max(1, batch.repeat_count ?? 1);
 
-    const scoreboard: EvalVariantScoreboardRow[] = variants.map((v, idx) => {
-      const vItems = items.filter((it) => it.variant_index === idx);
-      const passedCases = vItems.filter((it) => it.grade_state === 'passed').length;
-      const failedCases = vItems.filter((it) => it.grade_state === 'failed').length;
-      const errorCases = vItems.filter((it) => it.grade_state === 'error').length;
-      const pendingCases = vItems.filter((it) => it.grade_state === 'pending').length;
-      const gradedTotal = passedCases + failedCases + errorCases;
-      // Exclude permanently interrupted runs from latency averages/medians so crash/timeout gaps never pollute timing.
-      const durations = vItems
-        .filter((it) => it.interrupted === 0)
-        .map((it) => it.duration_ms)
-        .filter((d): d is number => typeof d === 'number');
-      const avgDurationMs = durations.length > 0
-        ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
-        : null;
-
-      const vTokCmp = evaluateTokenComparison(vItems.map((it) => ({ token_source: it.token_source })));
-      let totalTokenIn: number | null = null;
-      let totalTokenOut: number | null = null;
-      if (vTokCmp.comparable) {
-        totalTokenIn = vItems.reduce((acc, it) => acc + (it.token_in ?? 0), 0);
-        totalTokenOut = vItems.reduce((acc, it) => acc + (it.token_out ?? 0), 0);
-      }
-
-      const feedbackTags: Record<string, number> = {};
-      let bypassCount = 0;
-      let ignoredTouchedCount = 0;
-      let unknownUsageCount = 0;
-      let interruptedCount = 0;
-      for (const it of vItems) {
-        if (it.write_enforcement === 'worktree-only-unverified') bypassCount += 1;
-        if ((ignoredByRun.get(it.run_id) ?? 0) > 0) ignoredTouchedCount += 1;
-        if (it.interrupted === 1) interruptedCount += 1;
-        if (
-          ['succeeded', 'failed', 'interrupted', 'cancelled'].includes(it.run_state)
-          && it.started_at !== null
-          && it.token_source === null
-          && it.cost_micro_usd === null
-        ) {
-          unknownUsageCount += 1;
-        }
-        for (const tag of tagsByRun.get(it.run_id) ?? []) {
-          feedbackTags[tag] = (feedbackTags[tag] ?? 0) + 1;
-        }
-      }
-
-      return {
+    const scoreboard: EvalVariantScoreboardRow[] = variants.map((v, idx) =>
+      computeVariantMetrics({
+        variant: v,
         variantIndex: idx,
-        label: v.label,
-        harnessId: v.harnessId,
-        agentId: v.agentId ?? null,
-        agentVersion: v.agentVersion ?? null,
-        totalCases: vItems.length,
-        passedCases,
-        failedCases,
-        errorCases,
-        pendingCases,
-        passRate: gradedTotal > 0 ? Number((passedCases / gradedTotal).toFixed(4)) : null,
-        avgDurationMs,
-        p50DurationMs: median(durations),
-        totalTokenIn,
-        totalTokenOut,
-        tokenSource: vTokCmp.source ?? (vTokCmp.sources.length > 1 ? 'mixed' : null),
-        bypassCount,
-        ignoredTouchedCount,
-        unknownUsageCount,
-        interruptedCount,
-        feedbackTags,
-      };
-    });
+        items: items.filter((it) => it.variant_index === idx),
+        repeatCount,
+        ignoredByRun,
+        tagsByRun,
+        humanOverrideRuns,
+      }),
+    );
 
-    const matrix = cases.map((c) => ({
+    const splitBreakdown = computeSplitBreakdown(items, repeatCount, humanOverrideRuns);
+    const caseIdsInBatch = new Set(items.map((it) => it.case_id));
+    const reportCases = caseIdsInBatch.size > 0
+      ? cases.filter((c) => caseIdsInBatch.has(c.id))
+      : cases;
+
+    const matrix = reportCases.map((c) => ({
       caseId: c.id,
       ordinal: c.ordinal,
       title: c.title,
+      split: c.split,
       acceptanceKind: c.acceptance_kind,
       checksCount: (JSON.parse(c.checks_json) as EvalCheckSpec[]).length,
       cells: variants.map((_v, idx) => {
-        const it = items.find((x) => x.case_id === c.id && x.variant_index === idx);
-        if (!it) return null;
+        const cellItems = items
+          .filter((x) => x.case_id === c.id && x.variant_index === idx)
+          .sort((a, b) => a.repeat_index - b.repeat_index);
+        if (cellItems.length === 0) return null;
+        const primary = cellItems[0]!;
+        const passedRepeats = cellItems.filter((x) => x.grade_state === 'passed').length;
+        const failedRepeats = cellItems.filter((x) => x.grade_state === 'failed').length;
+        const errorRepeats = cellItems.filter((x) => x.grade_state === 'error').length;
+        const pendingRepeats = cellItems.filter((x) => x.grade_state === 'pending').length;
+        const passedAll = pendingRepeats === 0 && passedRepeats === cellItems.length && cellItems.length >= repeatCount;
+        const passedAny = passedRepeats > 0;
+        const flipped = repeatCount >= 2 && passedRepeats > 0 && (failedRepeats + errorRepeats) > 0;
+        const aggregateGradeState: EvalGradeState = pendingRepeats > 0
+          ? 'pending'
+          : errorRepeats > 0
+            ? 'error'
+            : failedRepeats > 0
+              ? 'failed'
+              : 'passed';
         return {
-          itemId: it.id,
+          itemId: primary.id,
           variantIndex: idx,
-          variantLabel: it.variant_label,
-          taskId: it.task_id,
-          runId: it.run_id,
-          runState: it.run_state,
-          gradeState: it.grade_state,
-          passedChecks: it.passed_checks,
-          totalChecks: it.total_checks,
-          durationMs: it.duration_ms,
-          tokenIn: it.token_in,
-          tokenOut: it.token_out,
-          tokenSource: it.token_source,
-          writeEnforcement: it.write_enforcement,
-          treeSha: it.result_tree_sha,
-          grade: it.grade_json ? JSON.parse(it.grade_json) : null,
+          variantLabel: primary.variant_label,
+          taskId: primary.task_id,
+          runId: primary.run_id,
+          runState: primary.run_state,
+          gradeState: cellItems.length === 1 ? primary.grade_state : aggregateGradeState,
+          passedChecks: primary.passed_checks,
+          totalChecks: primary.total_checks,
+          durationMs: primary.duration_ms,
+          tokenIn: primary.token_in,
+          tokenOut: primary.token_out,
+          tokenSource: primary.token_source,
+          costMicroUsd: primary.cost_micro_usd,
+          writeEnforcement: primary.write_enforcement,
+          treeSha: primary.result_tree_sha,
+          grade: primary.grade_json ? JSON.parse(primary.grade_json) : null,
+          split: c.split,
+          repeatCount,
+          totalRepeats: cellItems.length,
+          passedRepeats,
+          failedRepeats,
+          errorRepeats,
+          pendingRepeats,
+          passedAll,
+          passedAny,
+          flipped,
+          repeats: cellItems.map((it) => ({
+            repeatIndex: it.repeat_index,
+            itemId: it.id,
+            taskId: it.task_id,
+            runId: it.run_id,
+            runState: it.run_state,
+            gradeState: it.grade_state,
+            passedChecks: it.passed_checks,
+            totalChecks: it.total_checks,
+            durationMs: it.duration_ms,
+            tokenIn: it.token_in,
+            tokenOut: it.token_out,
+            tokenSource: it.token_source,
+            costMicroUsd: it.cost_micro_usd,
+            writeEnforcement: it.write_enforcement,
+            treeSha: it.result_tree_sha,
+            grade: it.grade_json ? JSON.parse(it.grade_json) : null,
+          })),
         };
       }),
     }));
 
+    const replaySha = computeBatchReplaySha(batch, items);
+
     return {
+      replaySha,
       batch: { ...batch, variants },
       suite,
       project,
       tokenComparison,
       scoreboard,
+      splitBreakdown,
       matrix,
     };
+  }
+
+  /**
+   * Compares two Eval batches after enforcing exact `input_fingerprint` equality (422 on mismatch).
+   * Returns aggregate split breakdown without leaking per-case `validation` failure details.
+   */
+  async compareBatches(baselineBatchId: string, candidateBatchId: string): Promise<EvalBatchComparison> {
+    const baseline = await this.getBatchReport(baselineBatchId);
+    const candidate = await this.getBatchReport(candidateBatchId);
+    return computeBatchComparison(baseline, candidate);
   }
 }

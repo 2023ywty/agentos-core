@@ -911,16 +911,65 @@ describe('v2.0-c T1 Docker Sandbox Isolation (D7 / D8 / D9)', () => {
     assert.deepEqual(rec.removedVolumes, ['agentos-vol-cooling', 'agentos-vol-orphan']);
   });
 
-  it('upgrades v200 -> v201 -> v202 losslessly with byte-identical sqlite_schema, zero FK violations, and backup v2 round-trip', () => {
-    assert.equal(SCHEMA_VERSION, 202);
-    const dir = mkdtempSync(join(tmpdir(), 'agentos-v202-mig-'));
-    const restoreDir = mkdtempSync(join(tmpdir(), 'agentos-v202-rst-'));
+  it('upgrades v200 -> v201 -> v202 -> v203 losslessly with byte-identical sqlite_schema, zero FK violations, and backup v2 round-trip', () => {
+    assert.equal(SCHEMA_VERSION, 203);
+    const dir = mkdtempSync(join(tmpdir(), 'agentos-v203-mig-'));
+    const restoreDir = mkdtempSync(join(tmpdir(), 'agentos-v203-rst-'));
     const dbPath = join(dir, 'agentos.sqlite');
     try {
       const db = new DatabaseSync(dbPath);
       db.exec('PRAGMA foreign_keys = OFF');
       db.exec(SCHEMA_SQL);
-      // Revert to exact v200 layout (no run_adjudications, old run_truth_verdicts, old task_runs without sandbox_tier)
+      // Revert to exact v200 layout (no policy_rules*, no run_adjudications, old eval_*, old run_truth_verdicts, old task_runs)
+      db.exec('DROP TABLE policy_rule_events');
+      db.exec('DROP TABLE policy_rules');
+      db.exec('DROP TABLE eval_batch_items');
+      db.exec('DROP TABLE eval_batches');
+      db.exec('DROP TABLE eval_cases');
+      db.exec(`
+        CREATE TABLE eval_cases (
+          id              TEXT PRIMARY KEY NOT NULL,
+          suite_id        TEXT NOT NULL REFERENCES eval_suites(id),
+          ordinal         INTEGER NOT NULL CHECK (ordinal >= 0),
+          title           TEXT NOT NULL,
+          description     TEXT NOT NULL,
+          acceptance      TEXT NOT NULL DEFAULT '',
+          acceptance_kind TEXT NOT NULL CHECK (acceptance_kind IN ('byte-review', 'evidence-review')),
+          paths_json      TEXT NOT NULL CHECK (json_valid(paths_json)),
+          checks_json     TEXT NOT NULL CHECK (json_valid(checks_json)),
+          created_at      INTEGER NOT NULL,
+          UNIQUE (suite_id, ordinal)
+        ) STRICT;
+        CREATE TABLE eval_batches (
+          id            TEXT PRIMARY KEY NOT NULL,
+          suite_id      TEXT NOT NULL REFERENCES eval_suites(id),
+          project_id    TEXT NOT NULL REFERENCES projects(id),
+          base_sha      TEXT NOT NULL,
+          variants_json TEXT NOT NULL CHECK (json_valid(variants_json)),
+          max_slots     INTEGER NOT NULL DEFAULT 1 CHECK (max_slots >= 1 AND max_slots <= 2),
+          state         TEXT NOT NULL CHECK (state IN ('running', 'completed', 'cancelled')),
+          created_by    TEXT NOT NULL,
+          created_at    INTEGER NOT NULL,
+          completed_at  INTEGER
+        ) STRICT;
+        CREATE TABLE eval_batch_items (
+          id                  TEXT PRIMARY KEY NOT NULL,
+          batch_id            TEXT NOT NULL REFERENCES eval_batches(id),
+          case_id             TEXT NOT NULL REFERENCES eval_cases(id),
+          variant_index       INTEGER NOT NULL CHECK (variant_index >= 0),
+          variant_label       TEXT NOT NULL,
+          task_id             TEXT NOT NULL REFERENCES tasks(id),
+          experiment_group_id TEXT REFERENCES experiment_groups(id),
+          run_id              TEXT NOT NULL UNIQUE REFERENCES task_runs(id),
+          grade_state         TEXT NOT NULL CHECK (grade_state IN ('pending', 'passed', 'failed', 'error')),
+          passed_checks       INTEGER NOT NULL DEFAULT 0 CHECK (passed_checks >= 0),
+          total_checks        INTEGER NOT NULL DEFAULT 0 CHECK (total_checks >= 0),
+          grade_json          TEXT CHECK (grade_json IS NULL OR json_valid(grade_json)),
+          graded_at           INTEGER,
+          grading_claimed_at  INTEGER,
+          UNIQUE (batch_id, case_id, variant_index)
+        ) STRICT;
+      `);
       db.exec('DROP TABLE run_adjudications');
       db.exec('DROP TABLE run_truth_verdicts');
       db.exec(`
@@ -999,7 +1048,7 @@ describe('v2.0-c T1 Docker Sandbox Isolation (D7 / D8 / D9)', () => {
       ).run(ts);
 
       migrateSchema(db);
-      assert.equal(assertStorageSchema(db), 202);
+      assert.equal(assertStorageSchema(db), 203);
       assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
 
       const runRow = db.prepare("SELECT sandbox_tier, write_enforcement FROM task_runs WHERE id = 'r1'").get() as {
@@ -1023,11 +1072,11 @@ describe('v2.0-c T1 Docker Sandbox Isolation (D7 / D8 / D9)', () => {
         sandbox: new SandboxManager({ t1Provider: makeOfflineT1Provider() }),
       });
       const created = core.backups.create(storage.db);
-      assert.equal(created.manifest.schemaVersion, 202);
+      assert.equal(created.manifest.schemaVersion, 203);
       assert.equal(core.backups.verify(created.manifest.id).ok, true);
       core.backups.restore(created.manifest.id, restoreDir);
       const rDb = new DatabaseSync(join(restoreDir, 'agentos.sqlite'), { readOnly: true });
-      assert.equal(assertStorageSchema(rDb), 202);
+      assert.equal(assertStorageSchema(rDb), 203);
       rDb.close();
       storage.close();
     } finally {

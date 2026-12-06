@@ -402,6 +402,18 @@ export interface EvalSuiteRow {
   updated_at: number;
 }
 
+export type EvalCaseSplit = 'development' | 'validation';
+export type EvalSplitFilter = 'all' | EvalCaseSplit;
+
+export interface EvalErrorMatrix {
+  /** Human explicitly overrode a failed check / verdict (false positive rejection). */
+  falseRejections: number;
+  /** Run claimed `succeeded` with a snapshot, yet deterministic host check(s) failed. */
+  missedViolations: number;
+  /** Crash, timeout, cancellation, interruption, or missing snapshot — NEVER counted as a valid rejection. */
+  executionFailures: number;
+}
+
 export interface EvalCaseRow {
   id: string;
   suite_id: string;
@@ -410,6 +422,7 @@ export interface EvalCaseRow {
   description: string;
   acceptance: string;
   acceptance_kind: AcceptanceKind;
+  split: EvalCaseSplit;
   paths_json: string;
   checks_json: string;
   created_at: number;
@@ -425,6 +438,10 @@ export interface EvalBatchRow {
   base_sha: string;
   variants_json: string;
   max_slots: number;
+  repeat_count: number;
+  split_filter: EvalSplitFilter;
+  evaluator_digest: string;
+  input_fingerprint: string;
   state: EvalBatchState;
   created_by: string;
   created_at: number;
@@ -436,6 +453,7 @@ export interface EvalBatchItemRow {
   batch_id: string;
   case_id: string;
   variant_index: number;
+  repeat_index: number;
   variant_label: string;
   task_id: string;
   experiment_group_id: string | null;
@@ -714,6 +732,288 @@ export interface GoalAttentionDigestSummary {
   items: GoalAttentionDigestItem[];
 }
 
+export type PolicyRulePriority = 'P1' | 'P2' | 'P3' | 'P4';
+export type PolicyRuleKind = 'hard_guard' | 'truth_check' | 'eval_case' | 'soft_instruction_pr';
+export type PolicyRuleState = 'draft' | 'active' | 'stale_review' | 'retired' | 'rolled_back';
+export type PolicyVerificationState =
+  | 'unverified_suggestion'
+  | 'counterfactual_verified'
+  | 'eval_verified'
+  | 'bootstrap_waived';
+export type PolicyOriginKind =
+  | 'run_failure'
+  | 'approval_reject'
+  | 'adjudication'
+  | 'goal_node_failure'
+  | 'manual';
+export type PolicyDraftMode = 'ai' | 'manual';
+export type PolicyRuleEventKind =
+  | 'drafted'
+  | 'edited'
+  | 'counterfactual'
+  | 'activated'
+  | 'rolled_back'
+  | 'retired'
+  | 'stale_flagged'
+  | 'guard_checked'
+  | 'guard_blocked'
+  | 'human_override'
+  | 'truth_checked'
+  | 'truth_failed'
+  | 'instruction_applied'
+  | 'eval_case_materialized';
+
+export type PolicyHardGuardSpec =
+  | {
+      kind: 'hard_guard';
+      guardType: 'forbid_path_pattern';
+      patterns: string[];
+      message?: string;
+    }
+  | {
+      kind: 'hard_guard';
+      guardType: 'forbid_diff_pattern';
+      patterns: string[];
+      isRegex?: boolean;
+      pathPatterns?: string[];
+      message?: string;
+    }
+  | {
+      kind: 'hard_guard';
+      guardType: 'require_diff_with_file';
+      triggerPatterns: string[];
+      requiredPatterns: string[];
+      message?: string;
+    }
+  | {
+      kind: 'hard_guard';
+      guardType: 'forbid_protected_test_mutation';
+      testPatterns?: string[];
+      message?: string;
+    }
+  | {
+      kind: 'hard_guard';
+      guardType: 'require_check_kind';
+      checkKinds: Array<EvalCheckSpec['kind']>;
+      message?: string;
+    };
+
+export interface PolicyTruthCheckSpec {
+  kind: 'truth_check';
+  check: EvalCheckSpec;
+  severity?: 'red' | 'amber';
+}
+
+export interface PolicyEvalCaseSpec {
+  kind: 'eval_case';
+  suiteId?: string | null;
+  suiteName?: string;
+  caseTitle: string;
+  description: string;
+  acceptance?: string;
+  acceptanceKind?: AcceptanceKind;
+  split?: EvalCaseSplit;
+  paths?: string[];
+  checks: EvalCheckSpec[];
+}
+
+export interface PolicySoftInstructionSpec {
+  kind: 'soft_instruction_pr';
+  targetAgentIds?: string[];
+  heading?: string;
+  instruction: string;
+}
+
+export type PolicyRuleSpec =
+  | PolicyHardGuardSpec
+  | PolicyTruthCheckSpec
+  | PolicyEvalCaseSpec
+  | PolicySoftInstructionSpec;
+
+export interface PolicyCounterfactualReceipt {
+  targetRunId: string;
+  treeSha: string;
+  baseSha: string;
+  ruleSha: string;
+  wouldHaveCaught: boolean;
+  detail: string;
+  causalNote: string;
+  checkedAt: number;
+}
+
+export interface PolicyPromotionReceipt {
+  mode: 'eval_replay' | 'bootstrap_waiver';
+  verifiedAt: number;
+  verifiedBy: string;
+  evalCasesCountAtActivation: number;
+  ruleSha: string;
+  baselineBatchId?: string;
+  candidateBatchId?: string;
+  baselineSha?: string;
+  candidateSha?: string;
+  evaluatorSha?: string;
+  inputFingerprint?: string;
+  baselinePassedItems?: number;
+  candidatePassedItems?: number;
+  totalItems?: number;
+  waiverReason?: string;
+}
+
+export interface PolicyPaybackSummary {
+  compileCostMicroUsd: number | null;
+  estSavePerHitMicroUsd: number | null;
+  hitCount: number;
+  blockedCount: number;
+  humanOverrideCount: number;
+  overrideRate: number | null;
+  effectiveBlocks: number;
+  hitsToBreakEven: number | null;
+  netSavedMicroUsd: number | null;
+}
+
+export interface PolicyRuleRow {
+  id: string;
+  project_id: string;
+  rule_key: string;
+  version: number;
+  priority: PolicyRulePriority;
+  kind: PolicyRuleKind;
+  title: string;
+  rationale: string;
+  state: PolicyRuleState;
+  verification_state: PolicyVerificationState;
+  spec_json: string;
+  rule_sha: string;
+  origin_kind: PolicyOriginKind;
+  origin_run_id: string | null;
+  origin_task_id: string | null;
+  origin_approval_id: string | null;
+  origin_goal_id: string | null;
+  origin_node_id: string | null;
+  feedback_tag: string | null;
+  source_blob_shas_json: string;
+  draft_mode: PolicyDraftMode;
+  draft_harness_id: string | null;
+  draft_prompt_blob_sha: string | null;
+  draft_response_blob_sha: string | null;
+  compile_cost_micro_usd: number | null;
+  est_save_per_hit_micro_usd: number | null;
+  counterfactual_json: string | null;
+  promotion_receipt_json: string | null;
+  materialized_case_id: string | null;
+  previous_rule_id: string | null;
+  received_on: number;
+  valid_from: number | null;
+  released_at: number | null;
+  release_tombstone: string | null;
+  stale_reason: string | null;
+  hit_count: number;
+  blocked_count: number;
+  human_override_count: number;
+  last_hit_at: number | null;
+  created_by: string;
+  approved_by: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PolicyRuleRecord {
+  id: string;
+  projectId: string;
+  ruleKey: string;
+  version: number;
+  priority: PolicyRulePriority;
+  kind: PolicyRuleKind;
+  title: string;
+  rationale: string;
+  state: PolicyRuleState;
+  verificationState: PolicyVerificationState;
+  spec: PolicyRuleSpec;
+  ruleSha: string;
+  originKind: PolicyOriginKind;
+  originRunId: string | null;
+  originTaskId: string | null;
+  originApprovalId: string | null;
+  originGoalId: string | null;
+  originNodeId: string | null;
+  feedbackTag: string | null;
+  sourceBlobShas: string[];
+  draftMode: PolicyDraftMode;
+  draftHarnessId: string | null;
+  draftPromptBlobSha: string | null;
+  draftResponseBlobSha: string | null;
+  compileCostMicroUsd: number | null;
+  estSavePerHitMicroUsd: number | null;
+  counterfactual: PolicyCounterfactualReceipt | null;
+  promotionReceipt: PolicyPromotionReceipt | null;
+  materializedCaseId: string | null;
+  previousRuleId: string | null;
+  receivedOn: number;
+  validFrom: number | null;
+  releasedAt: number | null;
+  releaseTombstone: string | null;
+  staleReason: string | null;
+  hitCount: number;
+  blockedCount: number;
+  humanOverrideCount: number;
+  lastHitAt: number | null;
+  createdBy: string;
+  approvedBy: string | null;
+  createdAt: number;
+  updatedAt: number;
+  payback: PolicyPaybackSummary;
+  diffPreview?: string | null;
+}
+
+export interface PolicyRuleEventRow {
+  id: string;
+  rule_id: string;
+  project_id: string;
+  rule_sha: string;
+  event_kind: PolicyRuleEventKind;
+  target_kind: 'run' | 'goal' | 'delivery' | 'branch' | 'rule' | null;
+  run_id: string | null;
+  goal_id: string | null;
+  tree_sha: string | null;
+  accepted: number | null;
+  checked_at: number;
+  actor: string;
+  detail_json: string;
+}
+
+export interface PolicyRuleEventRecord {
+  id: string;
+  ruleId: string;
+  projectId: string;
+  ruleSha: string;
+  eventKind: PolicyRuleEventKind;
+  targetKind: 'run' | 'goal' | 'delivery' | 'branch' | 'rule' | null;
+  runId: string | null;
+  goalId: string | null;
+  treeSha: string | null;
+  accepted: boolean | null;
+  checkedAt: number;
+  actor: string;
+  detail: Record<string, unknown>;
+}
+
+export interface StalePolicyDigestItem {
+  ruleId: string;
+  projectId: string;
+  projectName: string;
+  ruleKey: string;
+  version: number;
+  priority: PolicyRulePriority;
+  kind: PolicyRuleKind;
+  title: string;
+  staleReason: string;
+  hitCount: number;
+  humanOverrideCount: number;
+  overrideRate: number | null;
+  lastHitAt: number | null;
+  validFrom: number | null;
+}
+
 export interface AttentionDigest {
   generatedAt: number;
   projectId: string | null;
@@ -726,6 +1026,8 @@ export interface AttentionDigest {
     interruptedTasks: number;
     suppressedNotifications: number;
     unknownUsageCount: number;
+    stalePolicyRules: number;
+    draftPolicyRules: number;
   };
   pendingApprovals: Array<{
     approvalId: string;
@@ -740,6 +1042,7 @@ export interface AttentionDigest {
   amberItems: AttentionDigestItem[];
   greenItems: AttentionDigestItem[];
   recentIssues: AttentionDigestItem[];
+  stalePolicyRules: StalePolicyDigestItem[];
   goals?: GoalAttentionDigestSummary;
 }
 
