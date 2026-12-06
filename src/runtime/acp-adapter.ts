@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, posix, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { CoreError } from '../domain/errors.js';
 import { normalizePathForKey } from '../domain/resource-key.js';
 import type { HarnessRevision } from '../domain/types.js';
+import { resolveHarnessContainerSpec } from '../sandbox/index.js';
 import { isPathWithin } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
 import {
@@ -58,7 +59,16 @@ const MAX_PARTIAL_SUMMARY_CHARS = 32_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_CHARS = 256 * 1024;
 
-function toRelativeWorktreePath(worktreePath: string, rawPath: string): string {
+function toRelativeWorktreePath(worktreePath: string, rawPath: string, posixRoot?: string): string {
+  if (posixRoot) {
+    const normRoot = posix.normalize(posixRoot).replace(/\/+$/, '') || '/';
+    const cleaned = rawPath.replace(/\\/g, '/');
+    const abs = cleaned.startsWith('/') ? posix.normalize(cleaned) : posix.normalize(posix.join(normRoot, cleaned));
+    if (abs !== normRoot && !abs.startsWith(`${normRoot}/`)) {
+      throw new CoreError(422, `Path escapes container workspace boundary: ${rawPath}`, 'file_scope');
+    }
+    return abs === normRoot ? '' : abs.slice(normRoot.length + 1);
+  }
   const normRoot = normalizePathForKey(worktreePath);
   const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(worktreePath, rawPath);
   const normAbs = normalizePathForKey(abs);
@@ -142,6 +152,11 @@ export class AcpAdapter implements RuntimeAdapter {
         !input.capabilities.measured ? 'capability_unmeasured' : 'capability_gate_blocked',
       );
     }
+    const lease = input.sandboxLease;
+    const isT1 = lease?.tier === 'T1-container';
+    const effectiveCwd = isT1 ? lease.workspacePath : input.worktreePath;
+    const posixRoot = isT1 ? lease.workspacePath : undefined;
+    const effectOpts = posixRoot ? { posixRoot } : undefined;
     const env = buildChildEnv(input.harnessRevision.envRefs);
     env.CODEBUDDY_SKIP_GIT_BASH_CHECK = '1';
     const rawTimeout = input.harnessRevision.policy.timeoutMs;
@@ -151,10 +166,19 @@ export class AcpAdapter implements RuntimeAdapter {
       ? 0
       : (rawIdle ?? (timeoutMs > 0 ? Math.min(DEFAULT_IDLE_TIMEOUT_MS, timeoutMs) : DEFAULT_IDLE_TIMEOUT_MS));
     const maxBytes = input.harnessRevision.policy.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-    const child = spawnSupervised(input.harnessRevision.binOrUrl, input.harnessRevision.args, {
-      cwd: input.worktreePath,
-      env,
-    });
+    const child = isT1
+      ? (() => {
+          const spec = resolveHarnessContainerSpec(input.harnessRevision);
+          return lease.spawnProcess(spec.command, spec.args, {
+            envRefs: input.harnessRevision.envRefs,
+            extraEnv: { CODEBUDDY_SKIP_GIT_BASH_CHECK: '1' },
+            cwd: effectiveCwd,
+          });
+        })()
+      : spawnSupervised(input.harnessRevision.binOrUrl, input.harnessRevision.args, {
+          cwd: input.worktreePath,
+          env,
+        });
 
     const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
     const terminals = new Map<string, ManagedTerminal>();
@@ -302,7 +326,7 @@ export class AcpAdapter implements RuntimeAdapter {
             const cached = toolCallId ? knownToolCalls.get(toolCallId) : undefined;
             const toolName = String(toolCall.title ?? cached?.toolName ?? toolCall.kind ?? toolCall.name ?? 'tool_call');
             const toolArgs = toolCall.rawInput ?? toolCall.arguments ?? cached?.rawInput ?? params;
-            const effectClass = classifyEffectClass(toolName, toolArgs, input.worktreePath);
+            const effectClass = classifyEffectClass(toolName, toolArgs, input.worktreePath, effectOpts);
             const options = Array.isArray(params.options)
               ? (params.options as Array<{ optionId?: string; kind?: string }>)
               : [];
@@ -369,7 +393,7 @@ export class AcpAdapter implements RuntimeAdapter {
 
           case 'fs/read_text_file': {
             const rawPath = String(params.path ?? '');
-            const rel = toRelativeWorktreePath(input.worktreePath, rawPath);
+            const rel = toRelativeWorktreePath(input.worktreePath, rawPath, posixRoot);
             const callId = `fs-read-${req.id}`;
             input.onEvent({
               kind: 'tool_call',
@@ -379,7 +403,9 @@ export class AcpAdapter implements RuntimeAdapter {
               effectClass: 'in-worktree',
               evidenceSource: 'client-executed',
             });
-            const content = await readFile(resolve(input.worktreePath, rel), 'utf8');
+            const content = isT1
+              ? await lease.readFile(rel)
+              : await readFile(resolve(input.worktreePath, rel), 'utf8');
             input.onEvent({
               kind: 'tool_result',
               callId,
@@ -394,7 +420,7 @@ export class AcpAdapter implements RuntimeAdapter {
           case 'fs/write_text_file': {
             const rawPath = String(params.path ?? '');
             const content = String(params.content ?? '');
-            const rel = toRelativeWorktreePath(input.worktreePath, rawPath);
+            const rel = toRelativeWorktreePath(input.worktreePath, rawPath, posixRoot);
             const scopeCheck = checkPathScope(rel, input.allowedPaths, input.acceptanceKind);
             const callId = `fs-write-${req.id}`;
             input.onEvent({
@@ -420,7 +446,11 @@ export class AcpAdapter implements RuntimeAdapter {
               sendRaw({ jsonrpc: '2.0', id: req.id, result: {} });
               return;
             }
-            await safeWriteTextFile(input.worktreePath, scopeCheck.normalized, content);
+            if (isT1) {
+              await lease.writeFile(scopeCheck.normalized, content);
+            } else {
+              await safeWriteTextFile(input.worktreePath, scopeCheck.normalized, content);
+            }
             input.onEvent({
               kind: 'tool_result',
               callId,
@@ -436,7 +466,7 @@ export class AcpAdapter implements RuntimeAdapter {
             const command = String(params.command ?? '');
             const cmdArgs = Array.isArray(params.args) ? params.args.map(String) : [];
             const fullCmd = [command, ...cmdArgs].join(' ').trim();
-            const effectClass = classifyEffectClass('terminal/create', fullCmd, input.worktreePath);
+            const effectClass = classifyEffectClass('terminal/create', fullCmd, input.worktreePath, effectOpts);
             const callId = `term-${req.id}`;
             input.onEvent({
               kind: 'tool_call',
@@ -464,7 +494,12 @@ export class AcpAdapter implements RuntimeAdapter {
             }
             input.permissions.assertWriteFence();
             const termId = randomUUID();
-            const proc = spawnSupervised(command, cmdArgs, { cwd: input.worktreePath, env });
+            const proc = isT1
+              ? lease.spawnProcess(command, cmdArgs, {
+                  envRefs: input.harnessRevision.envRefs,
+                  cwd: effectiveCwd,
+                })
+              : spawnSupervised(command, cmdArgs, { cwd: input.worktreePath, env });
             let out = '';
             let truncated = false;
             const append = (chunk: Buffer): void => {
@@ -591,7 +626,7 @@ export class AcpAdapter implements RuntimeAdapter {
         const toolCallId = String(update.toolCallId ?? randomUUID());
         const toolName = String(update.title ?? update.kind ?? 'tool');
         const toolArgs = update.rawInput ?? {};
-        const effectClass = classifyEffectClass(toolName, toolArgs, input.worktreePath);
+        const effectClass = classifyEffectClass(toolName, toolArgs, input.worktreePath, effectOpts);
         const callStatus = String(update.status ?? '');
         knownToolCalls.set(toolCallId, { toolName, rawInput: toolArgs });
         input.onEvent({
@@ -752,7 +787,7 @@ export class AcpAdapter implements RuntimeAdapter {
       if (input.nativeSessionId && input.resumeMode === 'session_load' && input.capabilities.sessionLoad) {
         const loaded = await call<{ configOptions?: unknown[] }>('session/load', {
           sessionId: input.nativeSessionId,
-          cwd: input.worktreePath,
+          cwd: effectiveCwd,
           mcpServers: [],
         });
         sessionConfigOptions = Array.isArray(loaded?.configOptions) ? loaded.configOptions : [];
@@ -760,13 +795,13 @@ export class AcpAdapter implements RuntimeAdapter {
       } else if (input.nativeSessionId && input.resumeMode === 'session_resume' && input.capabilities.sessionResume) {
         const resumed = await call<{ configOptions?: unknown[] }>('session/resume', {
           sessionId: input.nativeSessionId,
-          cwd: input.worktreePath,
+          cwd: effectiveCwd,
         });
         sessionConfigOptions = Array.isArray(resumed?.configOptions) ? resumed.configOptions : [];
         nativeSessionId = input.nativeSessionId;
       } else {
         const created = await call<{ sessionId?: string; configOptions?: unknown[] }>('session/new', {
-          cwd: input.worktreePath,
+          cwd: effectiveCwd,
           mcpServers: [],
         });
         sessionConfigOptions = Array.isArray(created?.configOptions) ? created.configOptions : [];

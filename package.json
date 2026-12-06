@@ -21,6 +21,7 @@
     "daemon:tray": "tsc && node dist/src/cli/main.js daemon tray",
     "daemon:autostart": "tsc && node dist/src/cli/main.js daemon autostart",
     "init-presets": "tsc && node dist/src/cli/main.js init-presets",
+    "sandbox:build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-t1-images.ps1",
     "probe:win32": "tsc && node dist/probes/exp-b-win32-platform.js",
     "probe:acp": "tsc && node dist/probes/exp-a-acp-protocol.js",
     "probe:proposal": "tsc && node dist/probes/exp-c-proposal-live.js",

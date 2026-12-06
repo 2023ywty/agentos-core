@@ -22,6 +22,16 @@ import {
 } from '../domain/types.js';
 import type { RuntimeAdapterRegistry } from '../runtime/adapter.js';
 import { probeHarnessRevision, type CapabilityProbeReport } from '../runtime/capability-prober.js';
+import {
+  DEFAULT_DSH_IMAGE,
+  DEFAULT_VERIFIER_IMAGE,
+  resolveHarnessContainerSpec,
+  SandboxManager,
+  type SandboxGcResult,
+  type SandboxHealthReport,
+  type SandboxReconcileResult,
+  type SandboxResourceSummary,
+} from '../sandbox/index.js';
 import { EventLedger, SecurityAudit } from '../storage/audit.js';
 import { BackupManager } from '../storage/backup.js';
 import { createBlobStore, type BlobStore } from '../storage/blob-store.js';
@@ -37,6 +47,7 @@ import {
   evaluateCapabilityGate,
   evaluateTokenComparison,
   inferAcceptanceKind,
+  isT1RequiredByHint,
   type CapabilityGateResult,
 } from './gates.js';
 import { GoalTeamService } from './goals/service.js';
@@ -66,6 +77,10 @@ export interface ControlPlaneOptions {
   autoStartTimer?: boolean;
   worktreeGc?: Partial<WorktreeGcConfig>;
   eventWriter?: RunEventWriterOptions;
+  /** Optional Windows WSL2 distro hosting Docker (`wsl -d <distro> -- docker`). */
+  dockerWslDistro?: string | null;
+  /** Optional injected `SandboxManager` (primarily for deterministic unit testing). */
+  sandbox?: SandboxManager;
 }
 
 export interface SubmitTaskInput {
@@ -107,6 +122,7 @@ export class ControlPlane {
   readonly worktrees: WorktreeGcService;
   readonly backups: BackupManager;
   readonly blobs: BlobStore;
+  readonly sandbox: SandboxManager;
 
   private readonly delivery: DeliveryService;
   private readonly truth: TruthGateService;
@@ -142,6 +158,11 @@ export class ControlPlane {
     this.ledger = new GitLedger();
     this.policy = new SchedulingPolicy(storage);
     this.blobs = createBlobStore(this.storage.directory, this.now);
+    this.sandbox = options.sandbox ?? new SandboxManager({
+      storageDirectory: this.storage.directory,
+      wslDistro: options.dockerWslDistro,
+      now: this.now,
+    });
     this.delivery = new DeliveryService({
       storage: this.storage,
       projects: this.projects,
@@ -155,6 +176,7 @@ export class ControlPlane {
     this.executor = new RunExecutor({
       storage: this.storage,
       blobs: this.blobs,
+      sandbox: this.sandbox,
       projects: this.projects,
       harnesses: this.harnesses,
       agents: this.agents,
@@ -198,6 +220,7 @@ export class ControlPlane {
       harnesses: this.harnesses,
       adapters: this.adapters,
       blobs: this.blobs,
+      sandbox: this.sandbox,
       ledger: this.ledger,
       events: this.events,
       now: this.now,
@@ -218,6 +241,7 @@ export class ControlPlane {
     this.worktrees = new WorktreeGcService({
       storage: this.storage,
       blobs: this.blobs,
+      sandbox: this.sandbox,
       projects: this.projects,
       locks: this.locks,
       events: this.events,
@@ -229,6 +253,10 @@ export class ControlPlane {
     this.backups = new BackupManager(this.storage.directory, this.now);
 
     reconcileOnBoot(this.storage, this.locks, this.events, this.now);
+    // Non-blocking boot orphan container/volume cleanup (silently skipped when Docker is stopped).
+    if (this.storage.directory !== ':memory:' || options.sandbox) {
+      void this.reconcileSandboxes().catch(() => {});
+    }
     if (options.autoStartTimer) this.start();
   }
 
@@ -262,6 +290,80 @@ export class ControlPlane {
     }
     await this.executor.shutdown();
     await this.worktrees.waitForIdle();
+    await this.sandbox.close();
+  }
+
+  private activeRunIdSet(): Set<string> {
+    const rows = this.storage.db
+      .prepare("SELECT id FROM task_runs WHERE state IN ('starting', 'running', 'waiting_approval')")
+      .all() as Array<{ id: string }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
+  async reconcileSandboxes(): Promise<SandboxReconcileResult> {
+    const res = await this.sandbox.reconcileOrphans(this.activeRunIdSet());
+    if (!res.skipped && (res.removedContainers.length > 0 || res.removedVolumes.length > 0)) {
+      this.events.emit({
+        type: 'system.sandbox_reconciled',
+        payload: {
+          removedContainers: res.removedContainers.length,
+          removedVolumes: res.removedVolumes.length,
+          errors: res.errors.length,
+        },
+      });
+    }
+    return res;
+  }
+
+  async getSandboxStatus(options: { refresh?: boolean } = {}): Promise<{
+    health: SandboxHealthReport;
+    resources: SandboxResourceSummary;
+    securityBoundary: string;
+  }> {
+    const configuredImages = this.harnesses
+      .list()
+      .filter((h) => h.policy.sandboxMode === 'container' || h.policy.container?.image)
+      .map((h) => resolveHarnessContainerSpec(h).image);
+    const projectImages = this.projects
+      .list()
+      .map((p) => {
+        try {
+          const parsed = p.truth_profile_json ? (JSON.parse(p.truth_profile_json) as { verifierSandbox?: { image?: string } }) : null;
+          return parsed?.verifierSandbox?.image?.trim() || '';
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean);
+    const wanted = [...new Set([DEFAULT_DSH_IMAGE, DEFAULT_VERIFIER_IMAGE, ...configuredImages, ...projectImages])];
+    const health = await this.sandbox.checkT1Health(wanted, { fresh: options.refresh === true });
+    const cooldownMs = this.worktrees.getConfig().orphanCooldownMinutes * 60_000;
+    const resources = await this.sandbox.inspectResources(this.activeRunIdSet(), cooldownMs);
+    return { health, resources, securityBoundary: this.sandbox.securityBoundary };
+  }
+
+  async gcSandboxes(options: { dryRun?: boolean } = {}): Promise<{
+    result: SandboxGcResult;
+    resources: SandboxResourceSummary;
+  }> {
+    const cooldownMs = this.worktrees.getConfig().orphanCooldownMinutes * 60_000;
+    const active = this.activeRunIdSet();
+    const result = await this.sandbox.gcOrphans(active, {
+      dryRun: options.dryRun === true,
+      minAgeMs: cooldownMs,
+    });
+    if (!result.dryRun && !result.skipped && (result.removedContainers.length > 0 || result.removedVolumes.length > 0)) {
+      this.events.emit({
+        type: 'system.sandbox_gc_completed',
+        payload: {
+          removedContainers: result.removedContainers.length,
+          removedVolumes: result.removedVolumes.length,
+          errors: result.errors.length,
+        },
+      });
+    }
+    const resources = await this.sandbox.inspectResources(active, cooldownMs);
+    return { result, resources };
   }
 
   async registerProject(inputPath: string, name?: string) {
@@ -273,13 +375,62 @@ export class ControlPlane {
 
   async submitTask(input: SubmitTaskInput, idempotencyKey: string): Promise<{ taskId: string; runId: string; sessionId: string }> {
     const project = this.projects.get(input.projectId);
+    const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
+    // Decision D9 fast-fail 409 preflight on dispatch when T1 Docker is strictly required (skipped on idempotent replay).
+    const existingIdem = this.storage.db
+      .prepare('SELECT 1 FROM idempotency_keys WHERE request_key = ?')
+      .get(idempotencyKey);
+    if (!existingIdem && acceptanceKind === 'evidence-review') {
+      const agent = input.agentId
+        ? input.agentVersion !== undefined
+          ? this.agents.select(input.agentId, input.agentVersion, project.id)
+          : this.agents.current(input.agentId)
+        : undefined;
+      const targetHarnessId = input.harnessId ?? agent?.defaultHarnessId;
+      if (targetHarnessId && !agent?.requireApproval) {
+        const harness = this.harnesses.current(targetHarnessId);
+        if (
+          harness.enabled
+          && harness.policy.requireClientWriteFence !== true
+          && (
+            harness.policy.sandboxMode === 'container'
+            || harness.policy.allowDirectDiskWrite === true
+            || harness.policy.allowUnmeasured === true
+          )
+        ) {
+          const caps = this.harnesses.listCapabilities(harness.harnessId);
+          const hint = isT1RequiredByHint(harness, caps);
+          if (hint.required) {
+            const spec = resolveHarnessContainerSpec(harness);
+            const health = await this.sandbox.checkT1Health([spec.image], { fresh: true });
+            if (!health.available) {
+              this.audit.denied('runtime', 'submit_task', 'sandbox_unavailable');
+              throw new CoreError(
+                409,
+                `T1 Docker sandbox required for ${harness.harnessId} (${hint.reason}), but Docker daemon is unavailable. Start Docker Desktop (Linux containers) or pass --wsl <distro> and retry.`,
+                'sandbox_unavailable',
+                'sandbox_unavailable',
+              );
+            }
+            if (health.images[spec.image] === false) {
+              this.audit.denied('runtime', 'submit_task', 'sandbox_image_missing');
+              throw new CoreError(
+                409,
+                `T1 Docker image '${spec.image}' not found locally for ${harness.harnessId}. Build it with scripts/build-t1-images.ps1 (or 'agentos sandbox build') and retry.`,
+                'sandbox_image_missing',
+                'sandbox_image_missing',
+              );
+            }
+          }
+        }
+      }
+    }
     const headSha = input.approvalBaseOverride && input.runBaseOverride
       ? input.approvalBaseOverride
       : await this.ledger.headSha(project.workspace_root);
     const approvalBase = input.approvalBaseOverride ?? headSha;
     const runBase = input.runBaseOverride ?? approvalBase;
     if (runBase !== approvalBase) {
-      const acceptanceKind = input.acceptanceKind ?? inferAcceptanceKind(input.paths);
       await this.ledger.assertBaseLineage(project.workspace_root, acceptanceKind, approvalBase, runBase);
     }
     const result = this.enqueueTaskWithBase(input, idempotencyKey, approvalBase, runBase);
@@ -1177,6 +1328,12 @@ export class ControlPlane {
       adapters: this.adapters.listKinds(),
       dataDir: this.storage.directory,
       probingHarnesses: [...this.probingHarnesses],
+      sandbox: {
+        backend: this.sandbox.t1.backend,
+        wslDistro: this.sandbox.wslDistro,
+        instanceTag: this.sandbox.instanceTag,
+        cachedHealth: this.sandbox.getCachedT1Health(),
+      },
     };
   }
 
@@ -1201,6 +1358,7 @@ export class ControlPlane {
       const report = await probeHarnessRevision(harness, this.adapters, {
         artifactDir,
         timeoutMs: options.timeoutMs,
+        sandbox: this.sandbox,
       });
 
       let capabilities: MeasuredCapabilities | null = null;

@@ -48,8 +48,8 @@ async function initTempGitRepo(root: string): Promise<string> {
 }
 
 describe('v1.1-a: Multi-Agent Goal Team Engine', () => {
-  it('initializes clean v201 schema (34 STRICT tables), rejects legacy v5 DBs, and enforces DAG edge invariants', () => {
-    assert.equal(SCHEMA_VERSION, 201);
+  it('initializes clean v202 schema (34 STRICT tables), rejects legacy v5 DBs, and enforces DAG edge invariants', () => {
+    assert.equal(SCHEMA_VERSION, 202);
     const legacy = new DatabaseSync(':memory:');
     try {
       legacy.exec(`PRAGMA user_version = 5; PRAGMA application_id = ${APPLICATION_ID};`);

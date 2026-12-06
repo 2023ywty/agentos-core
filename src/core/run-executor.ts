@@ -3,8 +3,8 @@ import { canonicalDigest } from '../domain/canonical-json.js';
 import { CoreError } from '../domain/errors.js';
 import { sessionResourceKey, worktreeResourceKey } from '../domain/resource-key.js';
 import {
-  currentEnvPlatform,
   type ApprovalRow,
+  type SandboxTier,
   type SessionRow,
   type TaskRow,
   type TaskRunRow,
@@ -26,8 +26,9 @@ import { parseProjectTruthProfile, type AgentRegistry, type HarnessRegistry, typ
 import type { GitLedger } from '../workspace/git-ledger.js';
 import { checkPathScope, safeWriteTextFile } from '../workspace/scope-guard.js';
 import { RunEventWriter, type RunEventWriterOptions } from './event-writer.js';
-import { evaluateCapabilityGate } from './gates.js';
 import { isPathWithinScope } from '../workspace/scope-guard.js';
+import { resolveHarnessContainerSpec, type SandboxLease, type SandboxManager } from '../sandbox/index.js';
+import { assertAllowedRunGate, captureRunSnapshot, resolveRunGateAndTier } from './run-sandbox-helper.js';
 import { buildDefaultArtifactChecks, buildGroundedReworkNote } from './artifact-verifier.js';
 import {
   mergeBlindReviewPolicy,
@@ -69,6 +70,7 @@ interface ActiveExecution {
 export interface RunExecutorDeps {
   storage: StorageDatabase;
   blobs: BlobStore;
+  sandbox: SandboxManager;
   projects: ProjectRegistry;
   harnesses: HarnessRegistry;
   agents: AgentRegistry;
@@ -335,6 +337,8 @@ export class RunExecutor {
     let baselineIgnored = new Set<string>();
     let worktreeReady = false;
     let writeEnforcement: WriteEnforcementMode | null = null;
+    let sandboxTier: SandboxTier = 'T0-worktree';
+    let sandboxLease: SandboxLease | null = null;
     let pendingCkpt: Promise<void> = Promise.resolve();
 
     const activeElapsedMs = (endTs: number): number =>
@@ -360,30 +364,42 @@ export class RunExecutor {
       worktreeReady = true;
       baselineIgnored = await ledger.listIgnoredFiles(session.worktree_path);
 
-      // 3. Probe harness binary version, fail-closed capability lookup, and active capability gate
+      // 3. Probe harness binary version, fail-closed capability lookup, and active capability + T1 sandbox gate (D9)
       const adapter = adapters.get(harness.adapterKind);
-      const binVersion = await adapter.probeBinaryVersion(harness);
-      const caps = harnesses.lookupCapabilities(harness.harnessId, binVersion, currentEnvPlatform());
+      const resolvedGate = await resolveRunGateAndTier({
+        harness,
+        adapter,
+        harnesses,
+        sandbox: this.deps.sandbox,
+        acceptanceKind: task.acceptance_kind,
+        agentRequireApproval: agent?.requireApproval ?? false,
+        freshHealth: true,
+      });
+      const binVersion = resolvedGate.binVersion;
+      const caps = resolvedGate.capabilities;
 
       storage.db.prepare(
         'UPDATE task_runs SET harness_bin_version = ? WHERE id = ?',
       ).run(binVersion, run.id);
 
-      const gate = evaluateCapabilityGate({
-        adapterKind: harness.adapterKind,
-        acceptanceKind: task.acceptance_kind,
-        capabilities: caps,
-        harnessPolicy: harness.policy,
-        agentRequireApproval: agent?.requireApproval ?? false,
-      });
-      if (!gate.allowed) {
-        throw new CoreError(409, gate.reason, gate.denial);
+      const allowed = assertAllowedRunGate(resolvedGate.gate, 409);
+      writeEnforcement = allowed.writeEnforcement;
+      sandboxTier = allowed.sandboxTier;
+
+      if (sandboxTier === 'T1-container') {
+        const spec = resolveHarnessContainerSpec(harness);
+        sandboxLease = await this.deps.sandbox.provision('T1-container', {
+          runId: run.id,
+          role: 'agent',
+          hostMirrorPath: session.worktree_path,
+          image: spec.image,
+          container: harness.policy.container,
+        });
       }
-      writeEnforcement = gate.writeEnforcement;
 
       storage.db.prepare(
-        "UPDATE task_runs SET state = 'running', write_enforcement = ? WHERE id = ?",
-      ).run(writeEnforcement, run.id);
+        "UPDATE task_runs SET state = 'running', write_enforcement = ?, sandbox_tier = ? WHERE id = ?",
+      ).run(writeEnforcement, sandboxTier, run.id);
 
       const ckptEvery = harness.policy.checkpointEveryToolCalls ?? 5;
 
@@ -398,14 +414,16 @@ export class RunExecutor {
           const approvalId = randomUUID();
 
           // Take an automatic checkpoint before suspending for human approval
-          const ckpt = await ledger.captureSnapshot(
-            project.workspace_root,
-            session.worktree_path,
-            run.id,
-            this.eventWriter.nextSeq(run.id),
-            prevCkptCommit,
-            { baselineIgnored },
-          );
+          const ckpt = await captureRunSnapshot({
+            ledger,
+            sandboxLease,
+            repoRoot: project.workspace_root,
+            worktreePath: session.worktree_path,
+            runId: run.id,
+            seq: this.eventWriter.nextSeq(run.id),
+            prevCommitSha: prevCkptCommit,
+            baselineIgnored,
+          });
           prevCkptCommit = ckpt.ckptCommitSha;
           this.eventWriter.append(
             run.id,
@@ -487,6 +505,8 @@ export class RunExecutor {
             fsDelegate: caps.fsDelegate,
             directDiskWriteBypass: caps.directDiskWriteBypass,
             writeEnforcement,
+            sandboxTier,
+            ...(sandboxLease?.image ? { containerImage: sandboxLease.image } : {}),
           });
         } else if (ev.kind === 'message') {
           this.eventWriter.appendMessageDelta(run.id, ev.evidenceSource ?? 'agent-claimed', ev.textDelta);
@@ -507,14 +527,16 @@ export class RunExecutor {
           });
           if (task.acceptance_kind === 'evidence-review' && ckptEvery > 0 && toolCallCounter > 0 && toolCallCounter % ckptEvery === 0) {
             pendingCkpt = pendingCkpt.then(async () => {
-              const snap = await ledger.captureSnapshot(
-                project.workspace_root,
-                session.worktree_path,
-                run.id,
-                this.eventWriter.nextSeq(run.id),
-                prevCkptCommit,
-                { baselineIgnored },
-              );
+              const snap = await captureRunSnapshot({
+                ledger,
+                sandboxLease,
+                repoRoot: project.workspace_root,
+                worktreePath: session.worktree_path,
+                runId: run.id,
+                seq: this.eventWriter.nextSeq(run.id),
+                prevCommitSha: prevCkptCommit,
+                baselineIgnored,
+              });
               prevCkptCommit = snap.ckptCommitSha;
               this.eventWriter.append(
                 run.id,
@@ -571,6 +593,7 @@ export class RunExecutor {
         harnessRevision: harness,
         capabilities: caps,
         permissions,
+        sandboxLease: sandboxLease ?? undefined,
         onEvent,
         signal,
       });
@@ -647,6 +670,8 @@ export class RunExecutor {
               allowUnscopedPathsPass: true,
               artifactText: output.summary,
               treeEntries: baseEntries,
+              sandbox: this.deps.sandbox,
+              verifierSandbox: profile.verifierSandbox,
               signal,
             });
             let blindReview: UpsertRunTruthVerdictParams['blindReview'] = null;
@@ -666,7 +691,15 @@ export class RunExecutor {
                       .get(task.id) as { c: number }).c,
                   );
               blindReview = await runBlindReview(
-                { harnesses: this.deps.harnesses.list(), adapters: this.deps.adapters, ledger, blobs: this.deps.blobs, now },
+                {
+              harnesses: this.deps.harnesses.list(),
+              adapters: this.deps.adapters,
+              ledger,
+              blobs: this.deps.blobs,
+              sandbox: this.deps.sandbox,
+              listCapabilities: (id) => this.deps.harnesses.listCapabilities(id),
+              now,
+            },
                 {
                   deliveryMode: 'artifact',
                   title: task.title,
@@ -906,14 +939,16 @@ export class RunExecutor {
       locks.assertFence(sessKey, run.id, sessToken);
       locks.assertFence(wtKey, run.id, wtToken);
 
-      const finalSnap = await ledger.captureSnapshot(
-        project.workspace_root,
-        session.worktree_path,
-        run.id,
-        this.eventWriter.nextSeq(run.id),
-        prevCkptCommit,
-        { baselineIgnored },
-      );
+      const finalSnap = await captureRunSnapshot({
+        ledger,
+        sandboxLease,
+        repoRoot: project.workspace_root,
+        worktreePath: session.worktree_path,
+        runId: run.id,
+        seq: this.eventWriter.nextSeq(run.id),
+        prevCommitSha: prevCkptCommit,
+        baselineIgnored,
+      });
 
       // Slice 1 + v1.2-a Decision #5: Pre-delivery automatic truth gate for `evidence-review` runs.
       // - Eval Bench replay runs & Goal merge/truth-fix resolver runs skip auto-truth (graded by their owners).
@@ -1023,6 +1058,8 @@ export class RunExecutor {
               allowUnscopedPathsPass: true,
               artifactText: output.summary,
               treeEntries: targetEntries,
+              sandbox: this.deps.sandbox,
+              verifierSandbox: profile.verifierSandbox,
               signal,
             })
           : [];
@@ -1047,7 +1084,15 @@ export class RunExecutor {
               );
           const isArtifactMode = goalNodeTruthMeta?.output_mode === 'artifact';
           blindReview = await runBlindReview(
-            { harnesses: this.deps.harnesses.list(), adapters: this.deps.adapters, ledger, blobs: this.deps.blobs, now },
+            {
+              harnesses: this.deps.harnesses.list(),
+              adapters: this.deps.adapters,
+              ledger,
+              blobs: this.deps.blobs,
+              sandbox: this.deps.sandbox,
+              listCapabilities: (id) => this.deps.harnesses.listCapabilities(id),
+              now,
+            },
             {
               deliveryMode: isArtifactMode ? 'artifact' : 'code',
               title: task.title,
@@ -1264,14 +1309,19 @@ export class RunExecutor {
         await pendingCkpt.catch(() => {});
         if (worktreeReady && writeEnforcement !== 'readonly-proposal') {
           try {
-            const snap = await ledger.captureSnapshot(
-              project.workspace_root,
-              session.worktree_path,
-              run.id,
-              this.eventWriter.nextSeq(run.id),
-              prevCkptCommit,
-              { baselineIgnored },
-            );
+            if (sandboxLease?.tier === 'T1-container') {
+              await sandboxLease.stopProcesses().catch(() => {});
+            }
+            const snap = await captureRunSnapshot({
+              ledger,
+              sandboxLease,
+              repoRoot: project.workspace_root,
+              worktreePath: session.worktree_path,
+              runId: run.id,
+              seq: this.eventWriter.nextSeq(run.id),
+              prevCommitSha: prevCkptCommit,
+              baselineIgnored,
+            });
             prevCkptCommit = snap.ckptCommitSha;
             timeoutTreeSha = snap.treeSha;
             this.eventWriter.append(
@@ -1306,14 +1356,19 @@ export class RunExecutor {
         await pendingCkpt.catch(() => {});
         if (worktreeReady && writeEnforcement !== 'readonly-proposal') {
           try {
-            const snap = await ledger.captureSnapshot(
-              project.workspace_root,
-              session.worktree_path,
-              run.id,
-              this.eventWriter.nextSeq(run.id),
-              prevCkptCommit,
-              { baselineIgnored },
-            );
+            if (sandboxLease?.tier === 'T1-container') {
+              await sandboxLease.stopProcesses().catch(() => {});
+            }
+            const snap = await captureRunSnapshot({
+              ledger,
+              sandboxLease,
+              repoRoot: project.workspace_root,
+              worktreePath: session.worktree_path,
+              runId: run.id,
+              seq: this.eventWriter.nextSeq(run.id),
+              prevCommitSha: prevCkptCommit,
+              baselineIgnored,
+            });
             prevCkptCommit = snap.ckptCommitSha;
             abortTreeSha = snap.treeSha;
             this.eventWriter.append(
@@ -1345,6 +1400,10 @@ export class RunExecutor {
         this.failRun(run, msg, startTs, partialSummary, usageSummary, suspendedApprovalMs);
       }
     } finally {
+      if (sandboxLease) {
+        await sandboxLease.destroy().catch(() => {});
+        sandboxLease = null;
+      }
       this.eventWriter.flush(run.id);
       clearInterval(leaseTimer);
       if (!keepLocksSuspended) {

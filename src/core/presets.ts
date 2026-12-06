@@ -117,6 +117,15 @@ export function buildDomesticPresets(toolsRoot = process.cwd()): DomesticPresetS
         policy: {
           model: 'deepseek-flash',
           modelFamily: 'deepseek',
+          sandboxMode: 'container',
+          container: {
+            image: 'agentos-t1-dsh:v1',
+            command: 'dsh',
+            cpus: 2,
+            memoryMb: 2048,
+            pidsLimit: 512,
+            tmpfsMb: 256,
+          },
           timeoutMs: 1_800_000,
           idleTimeoutMs: 180_000,
           autoApproveInWorktree: true,

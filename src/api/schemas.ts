@@ -68,6 +68,31 @@ export const BlindReviewOverrideSchema = z.object({
   maxReviewRounds: z.number().int().min(0).max(2).optional(),
 }).strict();
 
+const SAFE_IMAGE_REGEX = /^[a-z0-9][a-z0-9._\/:@-]{0,200}$/i;
+
+export const SandboxContainerConfigSchema = z.object({
+  image: z.string().trim().regex(SAFE_IMAGE_REGEX, 'Invalid Docker image reference').optional(),
+  command: z.string().trim().min(1).max(160).optional(),
+  args: z.array(z.string().max(512)).max(64).optional(),
+  cpus: z.number().min(0.25).max(16).optional(),
+  memoryMb: z.number().int().min(256).max(32_768).optional(),
+  pidsLimit: z.number().int().min(64).max(4096).optional(),
+  tmpfsMb: z.number().int().min(32).max(4096).optional(),
+  shmMb: z.number().int().min(32).max(4096).optional(),
+  extraHosts: z.boolean().optional(),
+  secretProxyEndpoint: z.string().trim().max(512).optional(),
+}).strict();
+
+export const VerifierSandboxPolicySchema = z.object({
+  mode: z.enum(['worktree', 'container']).default('worktree'),
+  image: z.string().trim().regex(SAFE_IMAGE_REGEX, 'Invalid Docker image reference').optional(),
+  mountLinkDirsReadOnly: z.boolean().optional(),
+  cpus: z.number().min(0.25).max(16).optional(),
+  memoryMb: z.number().int().min(256).max(32_768).optional(),
+  pidsLimit: z.number().int().min(64).max(4096).optional(),
+  tmpfsMb: z.number().int().min(32).max(4096).optional(),
+}).strict();
+
 export const AdjudicationDispositionSchema = z.object({
   ref: z.string().trim().min(1).max(200),
   status: z.enum(['waived', 'deferred', 'false_positive', 'acknowledged']),
@@ -307,6 +332,9 @@ export const Schemas = {
     includeRetentionWindow: z.boolean().default(false),
     includeReviewRequired: z.boolean().default(false),
   }).strict(),
+  sandboxGc: z.object({
+    dryRun: z.boolean().default(false),
+  }).strict(),
   worktreeGcConfig: z.object({
     autoEnabled: z.boolean().optional(),
     retentionHours: z.number().min(0).max(8760).optional(),
@@ -322,6 +350,7 @@ export const Schemas = {
     notifyMode: z.enum(['exception_only', 'all']).optional(),
     allowBypassGreen: z.boolean().optional(),
     blindReview: BlindReviewPolicySchema.optional(),
+    verifierSandbox: VerifierSandboxPolicySchema.optional(),
   }).strict(),
   batchAcceptGreen: z.object({
     projectId: z.string().uuid().optional(),

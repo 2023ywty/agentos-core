@@ -1,5 +1,5 @@
 import { tmpdir } from 'node:os';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, posix } from 'node:path';
 import { CoreError, type DenialReason } from '../domain/errors.js';
 import type {
   AcceptanceKind,
@@ -9,6 +9,7 @@ import type {
   HarnessRevision,
   MeasuredCapabilities,
 } from '../domain/types.js';
+import type { SandboxLease } from '../sandbox/types.js';
 import { isPathWithin } from '../workspace/git-ledger.js';
 
 export interface ProposedEdit {
@@ -81,6 +82,8 @@ export interface RuntimeRunInput {
   harnessRevision: HarnessRevision;
   capabilities: MeasuredCapabilities;
   permissions: PermissionBridge;
+  /** Optional provisioned sandbox lease (`T1-container` routes process spawn & fs/terminal callbacks inside Docker). */
+  sandboxLease?: SandboxLease;
   onEvent: (event: RuntimeStreamEvent) => void;
   signal: AbortSignal;
 }
@@ -180,6 +183,7 @@ export function classifyEffectClass(
   toolName: string,
   args: unknown,
   worktreePath: string,
+  options?: { posixRoot?: string },
 ): EffectClass {
   const lowerName = toolName.toLowerCase();
   if (EXTERNAL_TOOL_NAMES.has(lowerName) || /(web|http|fetch|push|publish|send|mail|slack|feishu)/i.test(lowerName)) {
@@ -201,13 +205,26 @@ export function classifyEffectClass(
       (args as { path?: unknown; file_path?: unknown; cwd?: unknown }).path ??
       (args as { file_path?: unknown }).file_path ??
       (args as { cwd?: unknown }).cwd;
-    if (typeof candidatePath === 'string' && isAbsolute(candidatePath)) {
-      if (!isPathWithin(worktreePath, candidatePath)) {
-        // Allow pure read-only reads of harness scratch files inside os.tmpdir() (e.g. %TEMP%\dsh-...)
-        if (READONLY_FILE_TOOL_RE.test(lowerName) && isPathWithin(tmpdir(), candidatePath)) {
+    if (typeof candidatePath === 'string') {
+      if (options?.posixRoot && candidatePath.startsWith('/')) {
+        const normRoot = posix.normalize(options.posixRoot).replace(/\/+$/, '') || '/';
+        const normCand = posix.normalize(candidatePath);
+        if (normCand === normRoot || normCand.startsWith(`${normRoot}/`)) {
+          return 'in-worktree';
+        }
+        if (READONLY_FILE_TOOL_RE.test(lowerName) && (normCand === '/tmp' || normCand.startsWith('/tmp/'))) {
           return 'in-worktree';
         }
         return 'external-effect';
+      }
+      if (isAbsolute(candidatePath)) {
+        if (!isPathWithin(worktreePath, candidatePath)) {
+          // Allow pure read-only reads of harness scratch files inside os.tmpdir() (e.g. %TEMP%\dsh-...)
+          if (READONLY_FILE_TOOL_RE.test(lowerName) && isPathWithin(tmpdir(), candidatePath)) {
+            return 'in-worktree';
+          }
+          return 'external-effect';
+        }
       }
     }
   }

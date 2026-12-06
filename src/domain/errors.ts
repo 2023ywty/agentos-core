@@ -14,7 +14,9 @@ export type DenialReason =
   | 'external_effect_denied'
   | 'capability_unmeasured'
   | 'capability_unmeasurable'
-  | 'capability_gate_blocked';
+  | 'capability_gate_blocked'
+  | 'sandbox_unavailable'
+  | 'sandbox_image_missing';
 
 export class CoreError extends Error {
   constructor(

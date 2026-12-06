@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ControlPlane } from './control-plane.js';
-import { evaluateCapabilityGate, evaluateTokenComparison, inferAcceptanceKind } from './gates.js';
+import { evaluateTokenComparison, inferAcceptanceKind } from './gates.js';
+import { resolveRunGateAndTier } from './run-sandbox-helper.js';
 import { evaluateChecksAgainstSnapshot, validateCheckSpecs } from './truth-grader.js';
 import { CoreError } from '../domain/errors.js';
 import {
@@ -322,9 +323,7 @@ export class EvalBenchService {
       agentVersion: v.agentVersion,
     }));
 
-    // Pre-flight validation + active Capability Gate check BEFORE creating any batch/task/run rows!
-    const binVersionCache = new Map<string, string>();
-    const envPlatform = currentEnvPlatform();
+    // Pre-flight validation + active Capability Gate & T1 Sandbox check BEFORE creating any batch/task/run rows!
     for (const v of normalizedVariants) {
       const harness = this.core.harnesses.current(v.harnessId);
       if (!harness.enabled) throw new CoreError(409, `Harness disabled: ${v.harnessId}`, 'harness_scope');
@@ -339,10 +338,21 @@ export class EvalBenchService {
         agentRequireApproval = agent.requireApproval;
       }
 
-      let binVersion = binVersionCache.get(harness.harnessId);
-      if (!binVersion) {
+      const distinctKinds = [...new Set(detail.cases.map((c) => c.acceptance_kind))];
+      let firstProbe = true;
+      for (const acceptanceKind of distinctKinds) {
+        let resolved;
         try {
-          binVersion = await adapter.probeBinaryVersion(harness);
+          resolved = await resolveRunGateAndTier({
+            harness,
+            adapter,
+            harnesses: this.core.harnesses,
+            sandbox: this.core.sandbox,
+            acceptanceKind,
+            agentRequireApproval,
+            freshHealth: firstProbe,
+          });
+          firstProbe = false;
         } catch (err) {
           this.core.audit.denied('runtime', 'eval_run_batch', 'capability_unmeasurable');
           throw new CoreError(
@@ -351,7 +361,19 @@ export class EvalBenchService {
             'capability_unmeasurable',
           );
         }
-        if (harness.adapterKind === 'acp' && (!binVersion || binVersion === 'unknown')) {
+        if (
+          !resolved.gate.allowed
+          && (resolved.gate.denial === 'sandbox_unavailable' || resolved.gate.denial === 'sandbox_image_missing')
+        ) {
+          this.core.audit.denied('runtime', 'eval_run_batch', resolved.gate.denial);
+          throw new CoreError(
+            409,
+            `Variant "${v.label}" (${harness.harnessId}) blocked by T1 Sandbox Gate: ${resolved.gate.reason}`,
+            resolved.gate.denial,
+            resolved.gate.denial,
+          );
+        }
+        if (harness.adapterKind === 'acp' && (!resolved.binVersion || resolved.binVersion === 'unknown')) {
           this.core.audit.denied('runtime', 'eval_run_batch', 'capability_unmeasurable');
           throw new CoreError(
             422,
@@ -359,21 +381,13 @@ export class EvalBenchService {
             'capability_unmeasurable',
           );
         }
-        binVersionCache.set(harness.harnessId, binVersion);
-      }
-      const caps = this.core.harnesses.lookupCapabilities(harness.harnessId, binVersion, envPlatform);
-
-      for (const evalCase of detail.cases) {
-        const gate = evaluateCapabilityGate({
-          adapterKind: harness.adapterKind,
-          acceptanceKind: evalCase.acceptance_kind,
-          capabilities: caps,
-          harnessPolicy: harness.policy,
-          agentRequireApproval,
-        });
-        if (!gate.allowed) {
-          this.core.audit.denied('runtime', 'eval_run_batch', gate.denial);
-          throw new CoreError(422, `Variant "${v.label}" (${harness.harnessId}) blocked by Capability Gate: ${gate.reason}`, gate.denial);
+        if (!resolved.gate.allowed) {
+          this.core.audit.denied('runtime', 'eval_run_batch', resolved.gate.denial);
+          throw new CoreError(
+            422,
+            `Variant "${v.label}" (${harness.harnessId}) blocked by Capability Gate: ${resolved.gate.reason}`,
+            resolved.gate.denial,
+          );
         }
       }
     }
@@ -631,6 +645,7 @@ export class EvalBenchService {
         }
 
         const diff = await this.core.getRunDiff(run.id);
+        const { profile: evalTruthProfile } = this.core.projects.getTruthProfile(project.id);
         const results: EvalCheckResult[] = await evaluateChecksAgainstSnapshot({
           ledger: this.core.ledger,
           workspaceRoot: project.workspace_root,
@@ -640,6 +655,8 @@ export class EvalBenchService {
           checks,
           fallbackScopePaths: casePaths,
           allowUnscopedPathsPass: false,
+          sandbox: this.core.sandbox,
+          verifierSandbox: evalTruthProfile.verifierSandbox,
           signal: leaseAbort.signal,
           shouldStop: () => leaseLost,
           onAfterCheck: () => {

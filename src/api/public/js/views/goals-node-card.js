@@ -229,6 +229,9 @@ export function renderRuntimeNodes(detail) {
       el('span', { class: 'badge badge-neutral mono', text: node.output_mode }),
       el('span', { class: 'badge badge-neutral mono', text: node.context_mode }),
       el('span', { class: 'badge badge-neutral mono', text: node.harness_id }),
+      (runs.some((r) => r.sandbox_tier === 'T1-container') || harnessObj?.policy?.sandboxMode === 'container')
+        ? el('span', { class: 'badge badge-info mono', text: 'T1' })
+        : null,
       harnessObj?.policy?.modelFamily
         ? el('span', { class: 'badge badge-neutral mono', text: `family:${harnessObj.policy.modelFamily}` })
         : null,

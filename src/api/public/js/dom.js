@@ -93,10 +93,21 @@ export function writeEnforcementBadge(mode) {
   if (mode === 'client-fenced') {
     return el('span', { class: 'badge badge-ok', text: 'client-fenced · 宿主写围栏' });
   }
+  if (mode === 'container-isolated') {
+    return el('span', { class: 'badge badge-ok', text: 'container-isolated · T1 容器强隔离' });
+  }
   if (mode === 'readonly-proposal') {
     return el('span', { class: 'badge badge-info', text: 'readonly-proposal · 审批前零写盘' });
   }
   return el('span', { class: 'badge badge-danger', text: 'worktree-only-unverified · 绕过写围栏' });
+}
+
+export function sandboxTierBadge(tier) {
+  if (!tier) return null;
+  if (tier === 'T1-container') {
+    return el('span', { class: 'badge badge-info mono', text: 'T1-container' });
+  }
+  return el('span', { class: 'badge badge-neutral mono', text: 'T0-worktree' });
 }
 
 export function formatCountdown(expiresAt) {

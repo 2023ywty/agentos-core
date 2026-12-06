@@ -10,6 +10,7 @@ import type { BlobStats, BlobStore } from '../storage/blob-store.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { ResourceLockManager } from '../storage/locks.js';
 import type { ProjectRegistry } from '../storage/registries.js';
+import type { SandboxManager, SandboxResourceSummary } from '../sandbox/index.js';
 import { GitLedger, isPathWithin } from '../workspace/git-ledger.js';
 import { runGit } from '../workspace/safe-git.js';
 
@@ -81,6 +82,8 @@ export interface WorktreeGcResult {
   prunedProjects: number;
   blobsRemovedCount: number;
   blobsReclaimedBytes: number;
+  containersRemovedCount?: number;
+  volumesRemovedCount?: number;
 }
 
 export interface StorageOverviewReport {
@@ -91,6 +94,7 @@ export interface StorageOverviewReport {
   logsBytes: number;
   blobsBytes: number;
   blobs: BlobStats;
+  sandbox?: SandboxResourceSummary;
   totalManagedBytes: number;
   warning: boolean;
   config: WorktreeGcConfig;
@@ -125,6 +129,7 @@ export interface WorktreeGcOptions {
 export interface WorktreeGcDeps {
   storage: StorageDatabase;
   blobs?: BlobStore;
+  sandbox?: SandboxManager;
   projects: ProjectRegistry;
   locks: ResourceLockManager;
   events: EventLedger;
@@ -678,10 +683,16 @@ export class WorktreeGcService {
         ? config.orphanCooldownMinutes * 60_000
         : Math.max(config.retentionHours * 3_600_000, config.orphanCooldownMinutes * 60_000);
 
+      const activeRunIds = this.activeRunIdSet();
+      const sandboxMinAgeMs = config.orphanCooldownMinutes * 60_000;
+
       if (dryRun) {
         const blobPreview = this.deps.blobs
           ? this.deps.blobs.gcOrphans(this.referencedBlobShas(), { minAgeMs: blobMinAgeMs, now: ts, dryRun: true })
           : { candidateCount: 0, removedCount: 0, reclaimedBytes: 0, skippedCount: 0, errors: [] };
+        const sandboxPreview = this.deps.sandbox
+          ? await this.deps.sandbox.gcOrphans(activeRunIds, { dryRun: true, minAgeMs: sandboxMinAgeMs }).catch(() => null)
+          : null;
         return {
           ranAt: ts,
           trigger,
@@ -697,6 +708,8 @@ export class WorktreeGcService {
           prunedProjects: 0,
           blobsRemovedCount: blobPreview.candidateCount,
           blobsReclaimedBytes: blobPreview.reclaimedBytes,
+          containersRemovedCount: sandboxPreview?.candidateContainers ?? 0,
+          volumesRemovedCount: sandboxPreview?.candidateVolumes ?? 0,
         };
       }
 
@@ -831,6 +844,15 @@ export class WorktreeGcService {
         errors.push({ path: `blobs/${bErr.sha256.slice(0, 2)}/${bErr.sha256}.txt`, message: bErr.message });
       }
 
+      const sandboxGc = this.deps.sandbox
+        ? await this.deps.sandbox.gcOrphans(activeRunIds, { dryRun: false, minAgeMs: sandboxMinAgeMs }).catch(() => null)
+        : null;
+      if (sandboxGc) {
+        for (const sErr of sandboxGc.errors) {
+          errors.push({ path: `sandbox/${sErr.target}`, message: sErr.message });
+        }
+      }
+
       const result: WorktreeGcResult = {
         ranAt: ts,
         trigger,
@@ -846,10 +868,18 @@ export class WorktreeGcService {
         prunedProjects,
         blobsRemovedCount: blobGc.removedCount,
         blobsReclaimedBytes: blobGc.reclaimedBytes,
+        containersRemovedCount: sandboxGc?.removedContainers.length ?? 0,
+        volumesRemovedCount: sandboxGc?.removedVolumes.length ?? 0,
       };
 
       this.writeStateJson(LAST_RESULT_STATE_KEY, result);
-      if (result.removedCount > 0 || result.blobsRemovedCount > 0 || trigger === 'manual') {
+      if (
+        result.removedCount > 0
+        || result.blobsRemovedCount > 0
+        || (result.containersRemovedCount ?? 0) > 0
+        || (result.volumesRemovedCount ?? 0) > 0
+        || trigger === 'manual'
+      ) {
         this.deps.events.emit({
           type: 'system.worktree_gc_completed',
           payload: {
@@ -858,6 +888,8 @@ export class WorktreeGcService {
             reclaimedBytes: result.reclaimedBytes,
             blobsRemovedCount: result.blobsRemovedCount,
             blobsReclaimedBytes: result.blobsReclaimedBytes,
+            containersRemovedCount: result.containersRemovedCount ?? 0,
+            volumesRemovedCount: result.volumesRemovedCount ?? 0,
             skippedCount: result.skippedCount,
             errorCount: result.errors.length,
           },
@@ -867,6 +899,23 @@ export class WorktreeGcService {
     } finally {
       this.gcInFlight = false;
     }
+  }
+
+  private activeRunIdSet(): Set<string> {
+    const rows = this.deps.storage.db
+      .prepare("SELECT id FROM task_runs WHERE state IN ('starting', 'running', 'waiting_approval')")
+      .all() as Array<{ id: string }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
+  async inspectWithSandbox(): Promise<StorageOverviewReport> {
+    const base = this.inspect();
+    if (!this.deps.sandbox) return base;
+    const cooldownMs = base.config.orphanCooldownMinutes * 60_000;
+    const sandbox = await this.deps.sandbox
+      .inspectResources(this.activeRunIdSet(), cooldownMs)
+      .catch(() => undefined);
+    return sandbox ? { ...base, sandbox } : base;
   }
 
   /**

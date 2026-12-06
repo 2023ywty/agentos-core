@@ -18,8 +18,10 @@ import { sanitizeErrorForAgent } from '../runtime/log-rotator.js';
 import { parseJsonPayload } from '../runtime/proposal-adapter.js';
 import type { BlobStore } from '../storage/blob-store.js';
 import { MAX_BLIND_REVIEW_ROUNDS } from '../storage/registries.js';
+import { resolveHarnessContainerSpec, type SandboxLease, type SandboxManager } from '../sandbox/index.js';
 import type { GitLedger } from '../workspace/git-ledger.js';
 import { computeRunCostMicroUsd, UsageAccumulator } from './run-accounting.js';
+import { isT1RequiredByHint } from './gates.js';
 
 const BlindReviewFindingSchema = z.object({
   severity: z.enum(['P0', 'P1', 'P2', 'info']),
@@ -462,6 +464,9 @@ export interface RunBlindReviewDeps {
   adapters: RuntimeAdapterRegistry;
   ledger: GitLedger;
   blobs?: BlobStore;
+  sandbox?: SandboxManager;
+  /** Optional capability lookup used to enforce Decision D9 (`bypass=1` ACP reviewers MUST run in `T1-container`). */
+  listCapabilities?: (harnessId: string) => ReadonlyArray<MeasuredCapabilities>;
   now: () => number;
 }
 
@@ -573,6 +578,42 @@ export async function runBlindReview(
       }
     } else {
       const adapter = deps.adapters.get(reviewer.adapterKind);
+      // Decision D9: never run a `bypass=1`, unmeasured, or `sandboxMode=container` ACP reviewer on the T0 host worktree!
+      let useT1Reviewer = false;
+      let reviewerImage: string | undefined;
+      if (reviewer.adapterKind !== 'fake') {
+        const recorded = deps.listCapabilities ? deps.listCapabilities(reviewer.harnessId) : [];
+        const hint = isT1RequiredByHint(reviewer, recorded);
+        const hasFenced = recorded.some((c) => c.measured && c.fsDelegate && !c.directDiskWriteBypass);
+        if (hint.required || !hasFenced) {
+          useT1Reviewer = true;
+          const spec = resolveHarnessContainerSpec(reviewer);
+          reviewerImage = spec.image;
+          if (!deps.sandbox) {
+            throw new CoreError(
+              409,
+              `sandbox_unavailable: ACP blind reviewer '${reviewer.harnessId}' requires T1 Docker isolation (${hint.reason || 'not proven client-fenced'})`,
+              'sandbox_unavailable',
+            );
+          }
+          const health = await deps.sandbox.checkT1Health([spec.image], { fresh: true });
+          if (!health.available) {
+            throw new CoreError(
+              409,
+              `sandbox_unavailable: ACP blind reviewer '${reviewer.harnessId}' requires T1 Docker (${hint.reason || 'not proven client-fenced'}), but Docker is unavailable.`,
+              'sandbox_unavailable',
+            );
+          }
+          if (health.images[spec.image] === false) {
+            throw new CoreError(
+              409,
+              `sandbox_image_missing: T1 Docker image '${spec.image}' not found for ACP blind reviewer '${reviewer.harnessId}'.`,
+              'sandbox_image_missing',
+            );
+          }
+        }
+      }
+
       const readOnlyBridge: PermissionBridge = {
         async requestToolApproval() {
           return 'deny';
@@ -584,10 +625,10 @@ export async function runBlindReview(
       const readOnlyCaps: MeasuredCapabilities = {
         harnessId: reviewer.harnessId,
         versionId: 'blind-reviewer',
-        env: currentEnvPlatform(),
+        env: useT1Reviewer ? 'linux' : currentEnvPlatform(),
         measured: false,
         fsDelegate: false,
-        directDiskWriteBypass: false,
+        directDiskWriteBypass: useT1Reviewer,
         terminalDelegate: false,
         sessionLoad: false,
         sessionResume: false,
@@ -603,37 +644,58 @@ export async function runBlindReview(
           input.workspaceRoot,
           input.baseSha,
           input.targetTreeSha,
-          async (checkoutDir) => adapter.run({
-            runId: `blind-review-${randomUUID().slice(0, 8)}`,
-            worktreePath: checkoutDir,
-            instruction: prompt,
-            agentInstructions: '',
-            skills: [],
-            acceptanceKind: 'evidence-review',
-            allowedPaths: [],
-            nativeSessionId: null,
-            resumeMode: 'fresh',
-            capabilities: readOnlyCaps,
-            harnessRevision: {
-              ...reviewer,
-              policy: {
-                ...reviewer.policy,
-                sandboxMode: 'readonly',
-                autoApproveInWorktree: false,
-                externalEffectDefault: 'deny',
-                timeoutMs: reviewer.policy.timeoutMs === 0
-                  ? 0
-                  : Math.min(reviewer.policy.timeoutMs ?? 180_000, 300_000),
-              },
-            },
-            signal: controller.signal,
-            onEvent: (ev) => {
-              if (ev.kind === 'usage') {
-                usageAcc.record(ev);
+          async (checkoutDir) => {
+            const reviewRunId = `blind-review-${randomUUID().slice(0, 8)}`;
+            let lease: SandboxLease | undefined;
+            if (useT1Reviewer && deps.sandbox) {
+              lease = await deps.sandbox.provision('T1-container', {
+                runId: reviewRunId,
+                role: 'blind-reviewer',
+                hostMirrorPath: checkoutDir,
+                image: reviewerImage,
+                readOnlyWorkspace: true,
+                container: reviewer.policy.container,
+              });
+            }
+            try {
+              return await adapter.run({
+                runId: reviewRunId,
+                worktreePath: checkoutDir,
+                instruction: prompt,
+                agentInstructions: '',
+                skills: [],
+                acceptanceKind: 'evidence-review',
+                allowedPaths: [],
+                nativeSessionId: null,
+                resumeMode: 'fresh',
+                capabilities: readOnlyCaps,
+                sandboxLease: lease,
+                harnessRevision: {
+                  ...reviewer,
+                  policy: {
+                    ...reviewer.policy,
+                    sandboxMode: useT1Reviewer ? 'container' : 'readonly',
+                    autoApproveInWorktree: false,
+                    externalEffectDefault: 'deny',
+                    timeoutMs: reviewer.policy.timeoutMs === 0
+                      ? 0
+                      : Math.min(reviewer.policy.timeoutMs ?? 180_000, 300_000),
+                  },
+                },
+                signal: controller.signal,
+                onEvent: (ev) => {
+                  if (ev.kind === 'usage') {
+                    usageAcc.record(ev);
+                  }
+                },
+                permissions: readOnlyBridge,
+              });
+            } finally {
+              if (lease) {
+                await lease.destroy().catch(() => {});
               }
-            },
-            permissions: readOnlyBridge,
-          }),
+            }
+          },
         );
         rawText = out.summary;
         const snap = usageAcc.snapshot(reviewer.policy);

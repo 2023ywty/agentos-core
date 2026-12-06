@@ -148,17 +148,31 @@ export async function loadBackups(options = {}) {
   }
 }
 
+export async function loadSandboxStatus(options = {}) {
+  try {
+    const qs = options.refresh ? '?refresh=1' : '';
+    const res = await api(`/api/v1/system/sandbox${qs}`);
+    if (!state.authenticated) return;
+    state.sandboxStatus = res ?? null;
+    if (state.view === 'audit') hooks.renderAuditView();
+  } catch (err) {
+    if (!options.quiet && state.authenticated) toast(err.message || '加载 T1 沙箱状态失败', 'danger');
+  }
+}
+
 export async function loadAudit(options = {}) {
   try {
-    const [auditRes, storageRes, backupRes] = await Promise.all([
+    const [auditRes, storageRes, backupRes, sandboxRes] = await Promise.all([
       api('/api/v1/audit?limit=100'),
       api('/api/v1/system/storage').catch(() => null),
       api('/api/v1/system/backups').catch(() => null),
+      api('/api/v1/system/sandbox').catch(() => null),
     ]);
     if (!state.authenticated) return;
     state.auditEntries = auditRes.entries ?? [];
     if (storageRes?.storage) state.storageOverview = storageRes.storage;
     if (backupRes) state.backupsOverview = backupRes;
+    if (sandboxRes) state.sandboxStatus = sandboxRes;
     if (state.view === 'audit') hooks.renderAuditView();
   } catch (err) {
     if (!options.quiet && state.authenticated) toast(err.message || '加载审计日志失败', 'danger');

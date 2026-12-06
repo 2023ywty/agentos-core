@@ -138,6 +138,8 @@ export async function evaluateGoalTotalTruth(
         fallbackScopePaths: [],
         allowUnscopedPathsPass: true,
         treeEntries: targetEntries,
+        sandbox: core.sandbox,
+        verifierSandbox: profile.verifierSandbox,
       })
     : [];
 
@@ -152,7 +154,15 @@ export async function evaluateGoalTotalTruth(
       ? options.reviewerHarnessId
       : (effectiveBlindPolicy?.reviewerHarnessId ?? null);
     blindReview = await runBlindReview(
-      { harnesses: core.harnesses.list(), adapters: core.adapters, ledger: core.ledger, blobs: core.blobs, now },
+      {
+        harnesses: core.harnesses.list(),
+        adapters: core.adapters,
+        ledger: core.ledger,
+        blobs: core.blobs,
+        sandbox: core.sandbox,
+        listCapabilities: (id) => core.harnesses.listCapabilities(id),
+        now,
+      },
       {
         deliveryMode: 'code',
         title: goal.title,
@@ -323,7 +333,15 @@ export async function evaluateNonWorkspaceGoalTruth(
       ? options.reviewerHarnessId
       : (effectiveBlindPolicy?.reviewerHarnessId ?? null);
     blindReview = await runBlindReview(
-      { harnesses: core.harnesses.list(), adapters: core.adapters, ledger: core.ledger, blobs: core.blobs, now },
+      {
+        harnesses: core.harnesses.list(),
+        adapters: core.adapters,
+        ledger: core.ledger,
+        blobs: core.blobs,
+        sandbox: core.sandbox,
+        listCapabilities: (id) => core.harnesses.listCapabilities(id),
+        now,
+      },
       {
         deliveryMode: 'artifact',
         title: goal.title,

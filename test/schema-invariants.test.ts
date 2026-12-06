@@ -32,7 +32,7 @@ describe('Schema v200 single-version invariants & canonical digest', () => {
     const storage = openMemoryStorage();
     try {
       assert.equal(assertStorageSchema(storage.db), SCHEMA_VERSION);
-      assert.equal(SCHEMA_VERSION, 201);
+      assert.equal(SCHEMA_VERSION, 202);
       const countRow = storage.db
         .prepare("SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .get() as { cnt: number };

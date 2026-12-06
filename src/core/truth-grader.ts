@@ -1,3 +1,5 @@
+import { existsSync, statSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import { canonicalDigest } from '../domain/canonical-json.js';
 import { CoreError } from '../domain/errors.js';
 import type {
@@ -8,10 +10,12 @@ import type {
   ProjectTruthProfile,
   TruthNegativeScope,
   TruthVerdictLevel,
+  VerifierSandboxPolicy,
   WriteEnforcementMode,
 } from '../domain/types.js';
 import { buildChildEnv, killProcessTree, spawnSupervised } from '../runtime/process-supervisor.js';
-import type { GitLedger } from '../workspace/git-ledger.js';
+import { resolveVerifierImage, type ReadOnlyBindMount, type SandboxManager } from '../sandbox/index.js';
+import { isPathWithin, type GitLedger } from '../workspace/git-ledger.js';
 import { isPathWithinScope, normalizeObservedRepoPath, validateScopedPaths } from '../workspace/scope-guard.js';
 import {
   verifyArtifactMinStructure,
@@ -295,6 +299,10 @@ export interface EvaluateChecksParams {
   artifactText?: string;
   /** Optional pre-fetched `listTreeEntries(workspaceRoot, resultTreeSha)` map to avoid repeated git ls-tree calls. */
   treeEntries?: ReadonlyMap<string, string>;
+  /** Optional `SandboxManager` used when `verifierSandbox.mode === 'container'` (strict `--network none`). */
+  sandbox?: SandboxManager;
+  /** Optional Verifier container policy from `ProjectTruthProfile.verifierSandbox`. */
+  verifierSandbox?: VerifierSandboxPolicy;
   signal?: AbortSignal;
   shouldStop?: () => boolean;
   onAfterCheck?: () => void;
@@ -311,6 +319,8 @@ export async function evaluateChecksAgainstSnapshot(params: EvaluateChecksParams
     fallbackScopePaths,
     allowUnscopedPathsPass = false,
     artifactText = '',
+    sandbox,
+    verifierSandbox,
     signal,
     shouldStop,
     onAfterCheck,
@@ -399,6 +409,111 @@ export async function evaluateChecksAgainstSnapshot(params: EvaluateChecksParams
             detail: 'Invalid check: linkDirs and prepare cannot be combined (prepare could mutate source-repo junctions)',
             evidenceSource: 'client-executed',
           });
+        } else if (verifierSandbox?.mode === 'container') {
+          if (!sandbox) {
+            results.push({
+              kind: 'command',
+              passed: false,
+              detail: 'sandbox_unavailable: Verifier T1 container mode enabled but SandboxManager is unavailable',
+              evidenceSource: 'client-executed',
+            });
+          } else {
+            const verifierImage = resolveVerifierImage(verifierSandbox);
+            const health = await sandbox.checkT1Health([verifierImage], { fresh: true });
+            if (!health.available) {
+              results.push({
+                kind: 'command',
+                passed: false,
+                detail: `sandbox_unavailable: Verifier T1 Docker engine unavailable (${health.error ?? 'start Docker Desktop'})`,
+                evidenceSource: 'client-executed',
+              });
+            } else if (health.images[verifierImage] === false) {
+              results.push({
+                kind: 'command',
+                passed: false,
+                detail: `sandbox_image_missing: Verifier image '${verifierImage}' not found locally`,
+                evidenceSource: 'client-executed',
+              });
+            } else {
+              const readOnlyMounts: ReadOnlyBindMount[] = [];
+              if (verifierSandbox.mountLinkDirsReadOnly === true && check.linkDirs && check.linkDirs.length > 0) {
+                for (const rawDir of check.linkDirs) {
+                  const norm = rawDir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+                  if (!norm || norm.includes('..') || norm.includes('\0') || isAbsolute(rawDir)) {
+                    throw new CoreError(422, `Invalid linkDir path: ${rawDir}`, 'file_scope');
+                  }
+                  const srcPath = resolve(workspaceRoot, norm);
+                  if (!isPathWithin(workspaceRoot, srcPath)) {
+                    throw new CoreError(422, `linkDir escapes source repository: ${rawDir}`, 'file_scope');
+                  }
+                  if (!existsSync(srcPath) || !statSync(srcPath).isDirectory()) {
+                    throw new CoreError(422, `linkDir does not exist as a directory in source repository: ${norm}`, 'file_scope');
+                  }
+                  readOnlyMounts.push({ hostPath: srcPath, containerRelPath: norm });
+                }
+              }
+
+              const cmdRes = await ledger.withEphemeralTreeCheckout(
+                workspaceRoot,
+                runBase,
+                resultTreeSha,
+                async (dir) => {
+                  const lease = await sandbox.provision('T1-container', {
+                    runId: `verify-${resultTreeSha.slice(0, 12)}`,
+                    role: 'verifier',
+                    hostMirrorPath: dir,
+                    image: verifierImage,
+                    container: {
+                      image: verifierImage,
+                      cpus: verifierSandbox.cpus,
+                      memoryMb: verifierSandbox.memoryMb,
+                      pidsLimit: verifierSandbox.pidsLimit,
+                      tmpfsMb: verifierSandbox.tmpfsMb,
+                    },
+                    readOnlyMounts,
+                  });
+                  try {
+                    if (check.prepare) {
+                      const prep = await lease.runCommand(
+                        check.prepare.command,
+                        check.prepare.args ?? [],
+                        {
+                          timeoutMs: Math.min(MAX_COMMAND_TIMEOUT_MS, check.prepare.timeoutMs ?? 300_000),
+                          signal,
+                          envRefs: [],
+                        },
+                      );
+                      if (prep.exitCode !== 0) {
+                        return {
+                          exitCode: prep.exitCode,
+                          output: `[prepare failed exit=${prep.exitCode}] ${prep.output}`,
+                        };
+                      }
+                    }
+                    return await lease.runCommand(
+                      check.command,
+                      check.args ?? [],
+                      {
+                        timeoutMs: Math.min(MAX_COMMAND_TIMEOUT_MS, check.timeoutMs ?? 60_000),
+                        signal,
+                        envRefs: [],
+                      },
+                    );
+                  } finally {
+                    await lease.destroy().catch(() => {});
+                  }
+                },
+                { linkDirs: [] },
+              );
+              const passed = cmdRes.exitCode === 0;
+              results.push({
+                kind: 'command',
+                passed,
+                detail: `[T1 --network none] exit=${cmdRes.exitCode}${cmdRes.output ? ` · ${cmdRes.output.slice(0, 220)}` : ''}`,
+                evidenceSource: 'client-executed',
+              });
+            }
+          }
         } else {
           const cmdRes = await ledger.withEphemeralTreeCheckout(
             workspaceRoot,
@@ -577,6 +692,7 @@ export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTr
     (r) => (r.kind === 'artifact_quotes_match' || r.kind === 'artifact_paths_exist') && r.meta?.partial === true,
   );
   const commandsExecuted = results.some((r) => r.kind === 'command');
+  const verifierIsContainer = profile.verifierSandbox?.mode === 'container';
   const negativeScope: TruthNegativeScope = {
     commandsExecuted,
     binaryInspected: Boolean(blindReview?.negativeScopeFlags.binaryInspected),
@@ -585,6 +701,12 @@ export function computeTruthVerdict(input: ComputeTruthVerdictInput): ComputedTr
     quoteCheckPartial,
     protectedTestsLocked,
     modifiedProtectedTestCount: modifiedProtectedTests.length,
+    ...(commandsExecuted
+      ? {
+          verifierSandboxTier: verifierIsContainer ? 'T1-container' : 'T0-worktree',
+          verifierNetworkIsolated: verifierIsContainer,
+        }
+      : {}),
     ...(blindReview?.negativeScopeFlags.diffTruncated ? { diffTruncated: true } : {}),
   };
 

@@ -7,7 +7,7 @@ import { frameGoalProblem } from '../core/goals/problem-framer.js';
 import { initDomesticPresets } from '../core/presets.js';
 import { CoreError } from '../domain/errors.js';
 import { attachRealtime } from './realtime.js';
-import { Schemas } from './schemas.js';
+import { SandboxContainerConfigSchema, Schemas } from './schemas.js';
 import { loadStaticAsset, resolveStaticRoute, STATIC_SECURITY_HEADERS } from './static-assets.js';
 
 const MAX_BODY_BYTES = 128 * 1024;
@@ -104,6 +104,19 @@ export interface ServerHandle {
   token: string;
   instanceId: string;
   close: () => Promise<void>;
+}
+
+function validateHarnessPolicySandbox(policy: Record<string, unknown> | undefined): void {
+  if (!policy) return;
+  if (policy.sandboxMode !== undefined && !['worktree', 'container', 'readonly'].includes(String(policy.sandboxMode))) {
+    throw new CoreError(422, 'policy.sandboxMode must be "worktree", "container", or "readonly"');
+  }
+  if (policy.container !== undefined) {
+    const parsed = SandboxContainerConfigSchema.safeParse(policy.container);
+    if (!parsed.success) {
+      throw new CoreError(422, `Invalid policy.container: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
+    }
+  }
 }
 
 export async function startServer(
@@ -244,19 +257,31 @@ export async function startServer(
       }
 
       if (method === 'GET' && path === '/api/v1/system/storage') {
-        sendJson(res, 200, { storage: core.worktrees.inspect() }, requestId);
+        sendJson(res, 200, { storage: await core.worktrees.inspectWithSandbox() }, requestId);
+        return;
+      }
+      if (method === 'GET' && path === '/api/v1/system/sandbox') {
+        const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+        const status = await core.getSandboxStatus({ refresh });
+        sendJson(res, 200, status, requestId);
+        return;
+      }
+      if (method === 'POST' && path === '/api/v1/system/sandbox/gc') {
+        const input = await readJsonBody(req, Schemas.sandboxGc);
+        const resGc = await core.gcSandboxes({ dryRun: input.dryRun });
+        sendJson(res, 200, resGc, requestId);
         return;
       }
       if (method === 'POST' && path === '/api/v1/system/worktrees/gc') {
         const input = await readJsonBody(req, Schemas.worktreeGc);
         const result = await core.worktrees.gc({ ...input, trigger: 'manual' });
-        sendJson(res, 200, { result, storage: core.worktrees.inspect() }, requestId);
+        sendJson(res, 200, { result, storage: await core.worktrees.inspectWithSandbox() }, requestId);
         return;
       }
       if (method === 'POST' && path === '/api/v1/system/worktrees/config') {
         const input = await readJsonBody(req, Schemas.worktreeGcConfig);
         const config = core.worktrees.updateConfig(input);
-        sendJson(res, 200, { config, storage: core.worktrees.inspect() }, requestId);
+        sendJson(res, 200, { config, storage: await core.worktrees.inspectWithSandbox() }, requestId);
         return;
       }
 
@@ -292,6 +317,13 @@ export async function startServer(
       if (method === 'GET' && path === '/api/v1/overview') {
         sendJson(res, 200, {
           info: core.runtimeInfo(),
+          sandbox: {
+            backend: core.sandbox.t1.backend,
+            wslDistro: core.sandbox.wslDistro,
+            instanceTag: core.sandbox.instanceTag,
+            health: core.sandbox.getCachedT1Health(),
+            securityBoundary: core.sandbox.securityBoundary,
+          },
           feishu: feishu ? feishu.getStatus() : { configured: false },
           projects: core.projects.list(),
           harnesses: core.harnesses.list(),
@@ -400,6 +432,7 @@ export async function startServer(
       }
       if (method === 'POST' && path === '/api/v1/harnesses') {
         const input = await readJsonBody(req, Schemas.harnessCreate);
+        validateHarnessPolicySandbox(input.policy);
         const harness = core.harnesses.create(input);
         sendJson(res, 201, { harness }, requestId);
         return;
@@ -421,6 +454,7 @@ export async function startServer(
       match = /^\/api\/v1\/harnesses\/([^/]+)$/.exec(path);
       if (method === 'POST' && match) {
         const input = await readJsonBody(req, Schemas.harnessUpdate);
+        if (input.policy) validateHarnessPolicySandbox(input.policy);
         const harness = core.harnesses.update(match[1]!, input.version, input);
         sendJson(res, 200, { harness }, requestId);
         return;

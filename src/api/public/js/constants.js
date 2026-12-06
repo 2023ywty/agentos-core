@@ -89,7 +89,7 @@ export const HARNESS_PRESETS = [
     },
   },
   {
-    label: 'DeepSeek Harness (dsh acp · 付费)',
+    label: 'DeepSeek Harness (dsh acp · T1 容器 · 付费)',
     id: 'dsh-v41-flash',
     adapterKind: 'acp',
     name: 'DeepSeek Harness (deepseek-flash)',
@@ -99,6 +99,15 @@ export const HARNESS_PRESETS = [
     policy: {
       model: 'deepseek-flash',
       modelFamily: 'deepseek',
+      sandboxMode: 'container',
+      container: {
+        image: 'agentos-t1-dsh:v1',
+        command: 'dsh',
+        cpus: 2,
+        memoryMb: 2048,
+        pidsLimit: 512,
+        tmpfsMb: 256,
+      },
       timeoutMs: 1_800_000,
       idleTimeoutMs: 180_000,
       autoApproveInWorktree: true,

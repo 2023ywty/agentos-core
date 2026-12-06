@@ -14,6 +14,7 @@ import {
   stateBadge,
   toast,
   tokenSourceBadge,
+  sandboxTierBadge,
   truthVerdictBadge,
   writeEnforcementBadge,
 } from '../dom.js';
@@ -327,6 +328,7 @@ export function renderTaskDetail() {
       cacheParts.length > 0
         ? el('span', { class: 'badge badge-info mono', text: `cache ${cacheParts.join(' / ')}` })
         : null,
+      sandboxTierBadge(activeRun.sandbox_tier),
       writeEnforcementBadge(activeRun.write_enforcement),
       activeRun.fork_from_tree
         ? el('span', { class: 'badge badge-info', text: `分叉自 tree ${shortSha(activeRun.fork_from_tree)}` })
@@ -512,6 +514,12 @@ function renderTruthVerdictSection(verdict, adjudications = []) {
       verdict.evaluatorDigest ? el('span', { class: 'badge badge-neutral mono', title: `evaluatorDigest: ${verdict.evaluatorDigest}`, text: `eval:${shortSha(verdict.evaluatorDigest)}` }) : null,
       verdict.verdictDigest ? el('span', { class: 'badge badge-neutral mono', title: `verdictDigest: ${verdict.verdictDigest}`, text: `verdict:${shortSha(verdict.verdictDigest)}` }) : null,
       ns ? el('span', { class: 'badge badge-neutral mono', text: `commands:${ns.commandsExecuted ? 'yes' : 'false'}` }) : null,
+      ns?.commandsExecuted
+        ? el('span', {
+            class: `badge mono ${ns.verifierNetworkIsolated ? 'badge-ok' : 'badge-neutral'}`,
+            text: ns.verifierNetworkIsolated ? 'Verifier: T1 --network none' : 'Verifier: T0 宿主网络',
+          })
+        : null,
       ns ? el('span', { class: 'badge badge-neutral mono', text: `fullRepoRead:${ns.fullRepoRead ? 'yes' : 'false'}` }) : null,
       ns ? el('span', { class: 'badge badge-neutral mono', text: `binary:${ns.binaryInspected ? 'yes' : 'false'}` }) : null,
       ns?.protectedTestsLocked > 0 ? el('span', { class: 'badge badge-info mono', text: `锁定测试:${ns.protectedTestsLocked}` }) : null,

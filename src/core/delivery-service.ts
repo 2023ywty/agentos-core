@@ -6,6 +6,7 @@ import type {
   EvidenceSource,
   RunAdjudicationRecord,
   RunTruthVerdictRow,
+  SandboxTier,
   TaskRow,
   TaskRunRow,
   TokenUsageSource,
@@ -152,6 +153,7 @@ export class DeliveryService {
     ignoredTouched: string[];
     evidenceSummary: { clientExecuted: number; agentClaimed: number };
     writeEnforcement: WriteEnforcementMode | null;
+    sandboxTier: SandboxTier;
     tokenSource: TokenUsageSource | null;
   }> {
     const { storage, projects, ledger, getRun } = this.deps;
@@ -188,6 +190,7 @@ export class DeliveryService {
       ignoredTouched: [...ignoredSet].sort(),
       evidenceSummary: { clientExecuted, agentClaimed },
       writeEnforcement: run.write_enforcement,
+      sandboxTier: run.sandbox_tier ?? 'T0-worktree',
       tokenSource: run.token_source,
     };
   }

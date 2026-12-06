@@ -6,10 +6,60 @@ export const APPLICATION_ID = 0x414F5333; // AOS3
 /**
  * Clean v2.x SQLite STRICT schema (Decision D3).
  * Legacy v1.x databases (`user_version` 1..6) fail closed with explicit rebuild instructions.
- * Additive v2.0-a (`200`) -> v2.0-b (`201`) upgrade preserves existing v2.0 configs cleanly.
+ * Additive upgrades `v200 -> v201 -> v202` preserve existing v2.0 configs and history cleanly.
  */
-export const SCHEMA_VERSION = 201;
+export const SCHEMA_VERSION = 202;
 export const LEGACY_MAX_SCHEMA_VERSION = 6;
+
+const TASK_RUNS_DDL = `
+  CREATE TABLE task_runs (
+    id                       TEXT PRIMARY KEY NOT NULL,
+    project_id               TEXT NOT NULL,
+    task_id                  TEXT NOT NULL,
+    session_id               TEXT NOT NULL,
+    attempt_no               INTEGER NOT NULL CHECK (attempt_no > 0),
+    run_base                 TEXT NOT NULL,
+    parent_run_id            TEXT REFERENCES task_runs(id),
+    fork_from_tree           TEXT,
+    experiment_group_id      TEXT REFERENCES experiment_groups(id),
+    harness_id               TEXT NOT NULL,
+    harness_version          INTEGER NOT NULL,
+    harness_bin_version      TEXT NOT NULL,
+    state                    TEXT NOT NULL CHECK (state IN (
+                               'queued','starting','running','waiting_approval',
+                               'succeeded','failed','cancelled','interrupted')),
+    instruction              TEXT NOT NULL,
+    stop_requested           INTEGER NOT NULL DEFAULT 0 CHECK (stop_requested IN (0, 1)),
+    interrupted              INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1)),
+    result_tree_sha          TEXT,
+    summary                  TEXT,
+    error                    TEXT,
+    created_at               INTEGER NOT NULL,
+    started_at               INTEGER,
+    ended_at                 INTEGER,
+    duration_ms              INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+    token_in                 INTEGER,
+    token_out                INTEGER,
+    token_source             TEXT CHECK (token_source IS NULL OR token_source IN ('provider-usage', 'context-delta', 'mixed')),
+    prompt_cache_hit_tokens  INTEGER CHECK (prompt_cache_hit_tokens IS NULL OR prompt_cache_hit_tokens >= 0),
+    prompt_cache_miss_tokens INTEGER CHECK (prompt_cache_miss_tokens IS NULL OR prompt_cache_miss_tokens >= 0),
+    cache_write_tokens       INTEGER CHECK (cache_write_tokens IS NULL OR cache_write_tokens >= 0),
+    cost_micro_usd           INTEGER,
+    write_enforcement        TEXT CHECK (write_enforcement IS NULL OR write_enforcement IN ('client-fenced', 'container-isolated', 'worktree-only-unverified', 'readonly-proposal')),
+    sandbox_tier             TEXT NOT NULL DEFAULT 'T0-worktree' CHECK (sandbox_tier IN ('T0-worktree', 'T1-container')),
+    UNIQUE (task_id, attempt_no),
+    UNIQUE (id, task_id, project_id),
+    UNIQUE (id, experiment_group_id),
+    FOREIGN KEY (task_id, project_id) REFERENCES tasks(id, project_id),
+    FOREIGN KEY (session_id, project_id) REFERENCES sessions(id, project_id),
+    FOREIGN KEY (harness_id, harness_version) REFERENCES harness_revisions(harness_id, version)
+  ) STRICT;
+
+  CREATE UNIQUE INDEX task_runs_active_per_session
+    ON task_runs(session_id) WHERE state IN ('starting','running','waiting_approval');
+  CREATE INDEX task_runs_by_state ON task_runs(state, created_at);
+  CREATE INDEX task_runs_by_group ON task_runs(experiment_group_id, state);
+`;
 
 const RUN_TRUTH_VERDICTS_DDL = `
   CREATE TABLE run_truth_verdicts (
@@ -204,52 +254,7 @@ export const SCHEMA_SQL = `
   ) STRICT;
   CREATE INDEX experiment_groups_by_task ON experiment_groups(task_id, created_at);
 
-  CREATE TABLE task_runs (
-    id                       TEXT PRIMARY KEY NOT NULL,
-    project_id               TEXT NOT NULL,
-    task_id                  TEXT NOT NULL,
-    session_id               TEXT NOT NULL,
-    attempt_no               INTEGER NOT NULL CHECK (attempt_no > 0),
-    run_base                 TEXT NOT NULL,
-    parent_run_id            TEXT REFERENCES task_runs(id),
-    fork_from_tree           TEXT,
-    experiment_group_id      TEXT REFERENCES experiment_groups(id),
-    harness_id               TEXT NOT NULL,
-    harness_version          INTEGER NOT NULL,
-    harness_bin_version      TEXT NOT NULL,
-    state                    TEXT NOT NULL CHECK (state IN (
-                               'queued','starting','running','waiting_approval',
-                               'succeeded','failed','cancelled','interrupted')),
-    instruction              TEXT NOT NULL,
-    stop_requested           INTEGER NOT NULL DEFAULT 0 CHECK (stop_requested IN (0, 1)),
-    interrupted              INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1)),
-    result_tree_sha          TEXT,
-    summary                  TEXT,
-    error                    TEXT,
-    created_at               INTEGER NOT NULL,
-    started_at               INTEGER,
-    ended_at                 INTEGER,
-    duration_ms              INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
-    token_in                 INTEGER,
-    token_out                INTEGER,
-    token_source             TEXT CHECK (token_source IS NULL OR token_source IN ('provider-usage', 'context-delta', 'mixed')),
-    prompt_cache_hit_tokens  INTEGER CHECK (prompt_cache_hit_tokens IS NULL OR prompt_cache_hit_tokens >= 0),
-    prompt_cache_miss_tokens INTEGER CHECK (prompt_cache_miss_tokens IS NULL OR prompt_cache_miss_tokens >= 0),
-    cache_write_tokens       INTEGER CHECK (cache_write_tokens IS NULL OR cache_write_tokens >= 0),
-    cost_micro_usd           INTEGER,
-    write_enforcement        TEXT CHECK (write_enforcement IS NULL OR write_enforcement IN ('client-fenced', 'worktree-only-unverified', 'readonly-proposal')),
-    UNIQUE (task_id, attempt_no),
-    UNIQUE (id, task_id, project_id),
-    UNIQUE (id, experiment_group_id),
-    FOREIGN KEY (task_id, project_id) REFERENCES tasks(id, project_id),
-    FOREIGN KEY (session_id, project_id) REFERENCES sessions(id, project_id),
-    FOREIGN KEY (harness_id, harness_version) REFERENCES harness_revisions(harness_id, version)
-  ) STRICT;
-
-  CREATE UNIQUE INDEX task_runs_active_per_session
-    ON task_runs(session_id) WHERE state IN ('starting','running','waiting_approval');
-  CREATE INDEX task_runs_by_state ON task_runs(state, created_at);
-  CREATE INDEX task_runs_by_group ON task_runs(experiment_group_id, state);
+  ${TASK_RUNS_DDL}
 
   CREATE TABLE task_run_events (
     id                   TEXT PRIMARY KEY NOT NULL,
@@ -662,7 +667,7 @@ function upgradeV200ToV201(db: DatabaseSync): void {
     }
 
     db.exec(RUN_ADJUDICATIONS_DDL);
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('PRAGMA user_version = 201');
     const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
     if (fkIssues.length > 0) {
       throw new Error(`Foreign key check failed during v200->v201 upgrade (${fkIssues.length} violation(s))`);
@@ -674,8 +679,55 @@ function upgradeV200ToV201(db: DatabaseSync): void {
   }
 }
 
+const TASK_RUNS_V201_COLS = `
+  id, project_id, task_id, session_id, attempt_no, run_base,
+  parent_run_id, fork_from_tree, experiment_group_id,
+  harness_id, harness_version, harness_bin_version,
+  state, instruction, stop_requested, interrupted,
+  result_tree_sha, summary, error,
+  created_at, started_at, ended_at, duration_ms,
+  token_in, token_out, token_source,
+  prompt_cache_hit_tokens, prompt_cache_miss_tokens, cache_write_tokens,
+  cost_micro_usd, write_enforcement
+`;
+
+function upgradeV201ToV202(db: DatabaseSync): void {
+  assertStorageIdentity(db);
+  // Copy through a staging table WITHOUT `ALTER TABLE RENAME` so SQLite never rewrites
+  // incoming FOREIGN KEY DDL strings across the 11 child tables referencing `task_runs`.
+  const prevFkRow = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined;
+  const restoreFkOn = Number(prevFkRow?.foreign_keys ?? 1) !== 0;
+  db.exec('PRAGMA foreign_keys = OFF');
+  let inTx = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    inTx = true;
+    db.exec('DROP TABLE IF EXISTS _task_runs_v201_bak');
+    db.exec(`CREATE TABLE _task_runs_v201_bak AS SELECT ${TASK_RUNS_V201_COLS} FROM task_runs`);
+    db.exec('DROP TABLE task_runs');
+    db.exec(TASK_RUNS_DDL);
+    db.exec(`
+      INSERT INTO task_runs (${TASK_RUNS_V201_COLS}, sandbox_tier)
+      SELECT ${TASK_RUNS_V201_COLS}, 'T0-worktree' FROM _task_runs_v201_bak
+    `);
+    db.exec('DROP TABLE _task_runs_v201_bak');
+    db.exec('PRAGMA user_version = 202');
+    const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkIssues.length > 0) {
+      throw new Error(`Foreign key check failed during v201->v202 upgrade (${fkIssues.length} violation(s))`);
+    }
+    db.exec('COMMIT');
+    inTx = false;
+  } catch (error) {
+    if (inTx) db.exec('ROLLBACK');
+    throw error;
+  } finally {
+    if (restoreFkOn) db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
 export function migrateSchema(db: DatabaseSync): void {
-  const current = readSchemaVersion(db);
+  let current = readSchemaVersion(db);
   if (!Number.isInteger(current) || current < 0) {
     throw new Error(`Unsupported SQLite schema version: ${current} (expected ${SCHEMA_VERSION})`);
   }
@@ -700,6 +752,11 @@ export function migrateSchema(db: DatabaseSync): void {
 
   if (current === 200) {
     upgradeV200ToV201(db);
+    current = 201;
+  }
+  if (current === 201) {
+    upgradeV201ToV202(db);
+    current = 202;
   }
 
   assertStorageSchema(db);

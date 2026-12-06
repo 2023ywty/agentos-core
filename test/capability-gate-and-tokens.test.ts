@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { ControlPlane, evaluateCapabilityGate, evaluateTokenComparison } from '../src/core/control-plane.js';
+import { CoreError } from '../src/domain/errors.js';
 import { AcpAdapter } from '../src/runtime/acp-adapter.js';
 import { RuntimeAdapterRegistry, type RuntimeStreamEvent } from '../src/runtime/adapter.js';
+import { SandboxManager, type SandboxLease, type SandboxProvider, type SandboxProvisionSpec } from '../src/sandbox/index.js';
 import { openStorage } from '../src/storage/database.js';
 import { APPLICATION_ID, assertStorageSchema, migrateSchema, SCHEMA_VERSION } from '../src/storage/schema.js';
 import { runGit } from '../src/workspace/safe-git.js';
@@ -124,7 +127,99 @@ describe('Capability Gate Enforcement, Schema v200 Defaults & Token Source Accou
     const storage = openStorage(join(root, 'data'));
     const adapters = new RuntimeAdapterRegistry();
     adapters.register(new AcpAdapter());
-    const core = new ControlPlane(storage, adapters, { allowedRoots: [root], maxConcurrentRuns: 2 });
+    let t1Online = false;
+    const mockT1Provider: SandboxProvider = {
+      tier: 'T1-container',
+      backend: 'mock',
+      async health(requiredImages = []) {
+        const images: Record<string, boolean> = {};
+        for (const img of requiredImages) images[img] = t1Online;
+        return {
+          available: t1Online,
+          tier: 'T1-container',
+          backend: 'mock',
+          wslDistro: null,
+          serverVersion: t1Online ? 'mock' : null,
+          osType: t1Online ? 'linux' : null,
+          images,
+          checkedAt: Date.now(),
+        };
+      },
+      async provision(spec: SandboxProvisionSpec): Promise<SandboxLease> {
+        return {
+          id: 'capgate12345',
+          tier: 'T1-container',
+          role: spec.role,
+          containerName: 'agentos-agent-capgate',
+          volumeName: 'agentos-vol-capgate',
+          workspacePath: spec.hostMirrorPath,
+          hostMirrorPath: spec.hostMirrorPath,
+          networkMode: 'bridge',
+          readOnlyWorkspace: false,
+          image: spec.image ?? 'agentos-t1-dsh:v1',
+          spawnProcess(_cmd, args) {
+            return spawn(process.execPath, [mockScript, ...args], {
+              cwd: spec.hostMirrorPath,
+              env: process.env,
+              stdio: ['pipe', 'pipe', 'pipe'],
+              windowsHide: true,
+            });
+          },
+          async runCommand() {
+            return { exitCode: 0, output: '' };
+          },
+          async readFile(rel) {
+            return readFileSync(resolve(spec.hostMirrorPath, rel), 'utf8');
+          },
+          async writeFile(rel, content) {
+            writeFileSync(resolve(spec.hostMirrorPath, rel), content, 'utf8');
+          },
+          async stopProcesses() {},
+          async syncToHost() {
+            return { filesExtracted: 0, bytesExtracted: 0, skippedInternalSymlinks: [] };
+          },
+          async destroy() {},
+        };
+      },
+      async reconcileOrphans() {
+        return { ranAt: Date.now(), skipped: true, removedContainers: [], removedVolumes: [], errors: [] };
+      },
+      async inspectResources(_a, nowMs) {
+        return {
+          measuredAt: nowMs,
+          available: t1Online,
+          backend: 'mock',
+          wslDistro: null,
+          serverVersion: null,
+          instanceTag: 'capgate',
+          containersCount: 0,
+          activeContainersCount: 0,
+          orphanContainersCount: 0,
+          volumesCount: 0,
+          orphanVolumesCount: 0,
+          containers: [],
+          volumes: [],
+        };
+      },
+      async gcOrphans(_a, opts) {
+        return {
+          ranAt: opts.nowMs,
+          dryRun: opts.dryRun,
+          skipped: true,
+          candidateContainers: 0,
+          candidateVolumes: 0,
+          removedContainers: [],
+          removedVolumes: [],
+          errors: [],
+        };
+      },
+      async close() {},
+    };
+    const core = new ControlPlane(storage, adapters, {
+      allowedRoots: [root],
+      maxConcurrentRuns: 2,
+      sandbox: new SandboxManager({ t1Provider: mockT1Provider, healthCacheTtlMs: 0 }),
+    });
 
     try {
       const proj = await core.registerProject(repo, 'Gate Repo');
@@ -230,27 +325,42 @@ describe('Capability Gate Enforcement, Schema v200 Defaults & Token Source Accou
       assert.match(r4.error ?? '', /bypass client approval/i);
       assert.equal(existsSync(markerFile), false, 'Agent with requireApproval=true must block bypassing harness');
 
-      // 2d. evidence-review with allowDirectDiskWrite=true and requireApproval=false -> ALLOWED,
-      //     honestly persisted as write_enforcement='worktree-only-unverified' + context-delta compaction!
+      // 2d. Decision D9: evidence-review with allowDirectDiskWrite=true MUST fail-closed (409) when T1 Docker is unavailable!
+      await assert.rejects(
+        () => core.submitTask({
+          projectId: proj.id,
+          title: 'Bypass without T1 Docker must fail-closed',
+          description: 'Edit target.ts',
+          acceptanceKind: 'evidence-review',
+          harnessId: 'acp-bypass',
+        }, 'gate-t5-offline'),
+        (err: unknown) => err instanceof CoreError && err.status === 409 && err.denial === 'sandbox_unavailable',
+      );
+      assert.equal(existsSync(markerFile), false, 'Bypassing ACP must NOT spawn on T0 when T1 Docker is offline');
+
+      // 2e. Once T1 Docker sandbox is available -> ALLOWED inside T1, tagged container-isolated + context-delta compaction!
+      t1Online = true;
       const t5 = await core.submitTask({
         projectId: proj.id,
-        title: 'Explicit worktree-only opt-in',
+        title: 'Bypass inside T1 container',
         description: 'Edit target.ts',
         acceptanceKind: 'evidence-review',
         harnessId: 'acp-bypass',
       }, 'gate-t5');
       await core.waitForIdle();
       const r5 = core.getRun(t5.runId);
-      assert.equal(r5.state, 'succeeded', `Expected opt-in run to succeed, got error: ${r5.error}`);
+      assert.equal(r5.state, 'succeeded', `Expected T1 run to succeed, got error: ${r5.error}`);
       assert.equal(existsSync(markerFile), true);
-      assert.equal(r5.write_enforcement, 'worktree-only-unverified');
+      assert.equal(r5.sandbox_tier, 'T1-container');
+      assert.equal(r5.write_enforcement, 'container-isolated');
       assert.equal(r5.token_source, 'context-delta');
       // 4000 + (7000-4000) + (compaction to 2000 -> reset) + (5500-2000) = 10500
       assert.equal(r5.token_in, 10500);
       assert.equal(r5.token_out, 0);
 
       const diff5 = await core.getRunDiff(r5.id);
-      assert.equal(diff5.writeEnforcement, 'worktree-only-unverified');
+      assert.equal(diff5.sandboxTier, 'T1-container');
+      assert.equal(diff5.writeEnforcement, 'container-isolated');
       assert.equal(diff5.tokenSource, 'context-delta');
       assert.match(diff5.diff, /\+export const bypassed = true;/);
 
@@ -341,7 +451,7 @@ describe('Capability Gate Enforcement, Schema v200 Defaults & Token Source Accou
           harnessPolicy: {},
           agentRequireApproval: true,
         }),
-        { allowed: true, writeEnforcement: 'readonly-proposal' },
+        { allowed: true, writeEnforcement: 'readonly-proposal', sandboxTier: 'T0-worktree' },
       );
     } finally {
       await core.shutdown();

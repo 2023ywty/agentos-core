@@ -35,6 +35,7 @@ import type { StorageDatabase } from '../storage/database.js';
 import {
   normalizeBlindReviewPolicy,
   normalizeProtectedTestPaths,
+  normalizeVerifierSandboxPolicy,
   type HarnessRegistry,
   type ProjectRegistry,
 } from '../storage/registries.js';
@@ -56,6 +57,7 @@ import {
   findModifiedProtectedTests,
   validateCheckSpecs,
 } from './truth-grader.js';
+import type { SandboxManager } from '../sandbox/index.js';
 
 export interface TruthServiceDeps {
   storage: StorageDatabase;
@@ -63,6 +65,7 @@ export interface TruthServiceDeps {
   harnesses: HarnessRegistry;
   adapters: RuntimeAdapterRegistry;
   blobs: BlobStore;
+  sandbox?: SandboxManager;
   ledger: GitLedger;
   events: EventLedger;
   now: () => number;
@@ -363,6 +366,9 @@ export class TruthGateService {
     const blindReview = patch.blindReview !== undefined
       ? normalizeBlindReviewPolicy(patch.blindReview)
       : current.blindReview;
+    const verifierSandbox = patch.verifierSandbox !== undefined
+      ? normalizeVerifierSandboxPolicy(patch.verifierSandbox)
+      : current.verifierSandbox;
     return this.deps.projects.updateTruthProfile(projectId, expectedVersion, {
       checks,
       sensitivePaths,
@@ -370,6 +376,7 @@ export class TruthGateService {
       notifyMode,
       allowBypassGreen,
       ...(blindReview ? { blindReview } : {}),
+      ...(verifierSandbox ? { verifierSandbox } : {}),
     });
   }
 
@@ -545,6 +552,8 @@ export class TruthGateService {
           allowUnscopedPathsPass: true,
           artifactText: run.summary ?? '',
           treeEntries: targetEntries,
+          sandbox: this.deps.sandbox,
+          verifierSandbox: profile.verifierSandbox,
         })
       : [];
 
@@ -560,7 +569,15 @@ export class TruthGateService {
         : (effectiveBlindPolicy?.reviewerHarnessId ?? null);
       const nextRound = (blindReview?.round ?? 0) + 1;
       blindReview = await runBlindReview(
-        { harnesses: harnesses.list(), adapters, ledger, blobs, now },
+        {
+          harnesses: harnesses.list(),
+          adapters,
+          ledger,
+          blobs,
+          sandbox: this.deps.sandbox,
+          listCapabilities: (id) => harnesses.listCapabilities(id),
+          now,
+        },
         {
           deliveryMode: isArtifactDelivery ? 'artifact' : 'code',
           title: task.title,

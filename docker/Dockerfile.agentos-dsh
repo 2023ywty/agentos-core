@@ -1,0 +1,28 @@
+# AgentOS Core v2.0-c — T1 DeepSeek Harness (dsh) sandbox image
+# Note: @deepseek-ai/dsh@0.2.2-rc.5 requires Node >= 24.9.0.
+ARG NODE_IMAGE=node:24-bookworm-slim
+FROM ${NODE_IMAGE}
+
+ARG DSH_VERSION=0.2.2-rc.5
+ARG NPM_REGISTRY=https://registry.npmjs.org
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates bash ripgrep \
+  && rm -rf /var/lib/apt/lists/* \
+  && npm install -g --no-audit --no-fund --registry="${NPM_REGISTRY}" "@deepseek-ai/dsh@${DSH_VERSION}" \
+  && npm cache clean --force \
+  && (getent group 1000 >/dev/null 2>&1 || groupadd -g 1000 agent) \
+  && (id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -g 1000 -m -d /home/agent -s /bin/bash agent) \
+  && mkdir -p /workspace /home/agent \
+  && chown -R 1000:1000 /workspace /home/agent
+
+ENV HOME=/home/agent \
+    XDG_CONFIG_HOME=/home/agent/.config \
+    XDG_CACHE_HOME=/home/agent/.cache \
+    XDG_DATA_HOME=/home/agent/.local/share \
+    TMPDIR=/tmp
+
+USER 1000:1000
+WORKDIR /workspace
+CMD ["sleep", "infinity"]

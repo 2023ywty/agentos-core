@@ -379,6 +379,22 @@ export async function dispatchViaDaemon(
     return true;
   }
 
+  if (cmd === 'sandbox' && (sub === 'status' || !sub)) {
+    const res = await client.getJson<Record<string, unknown>>('/api/v1/system/sandbox?refresh=1', { timeoutMs: 20_000 });
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
+  if (cmd === 'sandbox' && sub === 'gc') {
+    const res = await client.postJson<Record<string, unknown>>(
+      '/api/v1/system/sandbox/gc',
+      { dryRun: Boolean(values['dry-run']) },
+      { timeoutMs: 120_000 },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
   if (cmd === 'worktree' && sub === 'gc') {
     const res = await client.postJson<{ result: unknown; storage: unknown }>(
       '/api/v1/system/worktrees/gc',

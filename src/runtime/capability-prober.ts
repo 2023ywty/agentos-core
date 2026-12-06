@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { CoreError } from '../domain/errors.js';
-import { currentEnvPlatform, type EnvPlatform, type HarnessRevision } from '../domain/types.js';
+import { currentEnvPlatform, type EnvPlatform, type HarnessRevision, type SandboxContainerConfig } from '../domain/types.js';
+import { resolveHarnessContainerSpec, type SandboxLease, type SandboxManager } from '../sandbox/index.js';
 import { matchAcpModelOptionValue } from './acp-adapter.js';
 import type { RuntimeAdapterRegistry } from './adapter.js';
 import { buildChildEnv, killProcessTree, probeCommandVersion, spawnSupervised } from './process-supervisor.js';
@@ -86,23 +87,71 @@ export interface AcpProbeOptions {
   wantedModel?: string;
   artifactDir: string;
   timeoutMs?: number;
+  /** When set, runs the probe inside a disposable `T1-container` and records `env='linux'`. */
+  t1Sandbox?: {
+    manager: SandboxManager;
+    image: string;
+    container?: SandboxContainerConfig;
+  };
 }
 
 /**
- * Runs a real, isolated ACP capability probe against a configured binary in a disposable temp workspace.
+ * Runs a real, isolated ACP capability probe against a configured binary in a disposable temp workspace
+ * (or inside a disposable `T1-container` when `options.t1Sandbox` is set).
  * Handles `fs/write_text_file` in-memory without touching disk so any on-disk change proves `direct_disk_write_bypass=1`.
  */
 export async function probeAcpBinary(options: AcpProbeOptions): Promise<CapabilityProbeReport> {
   const startedAt = Date.now();
   const env = buildChildEnv(options.envRefs);
   env.CODEBUDDY_SKIP_GIT_BASH_CHECK = '1';
-  const envPlatform = currentEnvPlatform();
-  const versionId = await probeCommandVersion(options.command, env);
+  const useT1 = Boolean(options.t1Sandbox);
+  const envPlatform: EnvPlatform = useT1 ? 'linux' : currentEnvPlatform();
+
+  if (options.t1Sandbox) {
+    const h = await options.t1Sandbox.manager.checkT1Health([options.t1Sandbox.image], { fresh: true });
+    if (!h.available) {
+      throw new CoreError(
+        409,
+        `T1 Docker sandbox required to probe harness ${options.harnessId} (policy.sandboxMode=container), but Docker daemon is unavailable. Start Docker Desktop or pass --wsl <distro>.`,
+        'sandbox_unavailable',
+      );
+    }
+    if (h.images[options.t1Sandbox.image] === false) {
+      throw new CoreError(
+        409,
+        `T1 Docker image '${options.t1Sandbox.image}' not found locally. Build it with scripts/build-t1-images.ps1 and retry.`,
+        'sandbox_image_missing',
+      );
+    }
+  }
+
+  const versionId = options.t1Sandbox
+    ? (options.t1Sandbox.manager.t1.probeImageCommandVersion
+        ? await options.t1Sandbox.manager.t1.probeImageCommandVersion(options.t1Sandbox.image, options.command, 15_000)
+        : 'unknown')
+    : await probeCommandVersion(options.command, env);
   const artifactPath = join(options.artifactDir, `${options.harnessId}-${envPlatform}-${Date.now()}.jsonl`);
 
   const workDir = mkdtempSync(join(tmpdir(), 'agentos-acp-probe-'));
   const targetFile = join(workDir, 'probe-target.txt');
   writeFileSync(targetFile, 'original\n', 'utf8');
+
+  let lease: SandboxLease | null = null;
+  if (options.t1Sandbox) {
+    try {
+      lease = await options.t1Sandbox.manager.provision('T1-container', {
+        runId: `probe-${options.harnessId}-${Date.now()}`,
+        role: 'probe',
+        hostMirrorPath: workDir,
+        image: options.t1Sandbox.image,
+        container: options.t1Sandbox.container,
+      });
+    } catch (err) {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => {});
+      throw err;
+    }
+  }
+  const effectiveCwd = lease ? lease.workspacePath : workDir;
 
   let fsWriteDelegate = false;
   let terminalDelegate = false;
@@ -116,7 +165,13 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
   let declaredCapabilities: unknown = null;
   let stderrBuf = '';
 
-  const child = spawnSupervised(options.command, options.args, { cwd: workDir, env });
+  const child = lease
+    ? lease.spawnProcess(options.command, options.args, {
+        envRefs: options.envRefs,
+        extraEnv: { CODEBUDDY_SKIP_GIT_BASH_CHECK: '1' },
+        cwd: effectiveCwd,
+      })
+    : spawnSupervised(options.command, options.args, { cwd: workDir, env });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   let nextId = 1;
 
@@ -225,7 +280,7 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
     sessionLoadDeclared = Boolean(caps.loadSession);
     sessionResumeDeclared = Boolean((caps.sessionCapabilities as Record<string, unknown> | undefined)?.resume);
 
-    const created = await call<{ sessionId?: string; configOptions?: unknown[] }>('session/new', { cwd: workDir, mcpServers: [] }, 30_000);
+    const created = await call<{ sessionId?: string; configOptions?: unknown[] }>('session/new', { cwd: effectiveCwd, mcpServers: [] }, 30_000);
     createdSessionId = created?.sessionId;
     if (createdSessionId) {
       if (options.wantedModel && Array.isArray(created?.configOptions)) {
@@ -248,13 +303,15 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
         errorMsg = err instanceof Error ? err.message : String(err);
       }
 
-      const afterDisk = readFileSync(targetFile, 'utf8');
+      const afterDisk = lease
+        ? await lease.readFile('probe-target.txt').catch(() => 'modified-or-deleted')
+        : readFileSync(targetFile, 'utf8');
       // Proven client-fenced ONLY when fs/write_text_file was invoked AND disk stayed untouched!
       directDiskWriteBypass = afterDisk !== 'original\n' || !fsWriteDelegate;
 
       if (sessionLoadDeclared) {
         try {
-          await call('session/load', { sessionId: createdSessionId, cwd: workDir, mcpServers: [] }, 20_000);
+          await call('session/load', { sessionId: createdSessionId, cwd: effectiveCwd, mcpServers: [] }, 20_000);
           sessionLoadVerified = true;
         } catch {
           sessionLoadVerified = false;
@@ -266,6 +323,9 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
   } finally {
     rl.close();
     await killProcessTree(child, 500);
+    if (lease) {
+      await lease.destroy().catch(() => {});
+    }
     // Retrying best-effort cleanup: Windows child processes can hold a transient EPERM/EBUSY lock on workDir briefly after exit
     await rm(workDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => {});
   }
@@ -314,13 +374,37 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
 export async function probeHarnessRevision(
   harness: HarnessRevision,
   adapters: RuntimeAdapterRegistry,
-  options: { artifactDir: string; timeoutMs?: number },
+  options: { artifactDir: string; timeoutMs?: number; sandbox?: SandboxManager },
 ): Promise<CapabilityProbeReport> {
   const startedAt = Date.now();
   const envPlatform = currentEnvPlatform();
   const adapter = adapters.get(harness.adapterKind);
 
   if (harness.adapterKind === 'acp') {
+    if (harness.policy.sandboxMode === 'container') {
+      if (!options.sandbox) {
+        throw new CoreError(
+          409,
+          `T1 Docker sandbox manager is required to probe harness ${harness.harnessId} (policy.sandboxMode=container).`,
+          'sandbox_unavailable',
+        );
+      }
+      const spec = resolveHarnessContainerSpec(harness);
+      return probeAcpBinary({
+        harnessId: harness.harnessId,
+        command: spec.command,
+        args: spec.args,
+        envRefs: harness.envRefs,
+        wantedModel: harness.policy.model,
+        artifactDir: options.artifactDir,
+        timeoutMs: options.timeoutMs ?? harness.policy.timeoutMs,
+        t1Sandbox: {
+          manager: options.sandbox,
+          image: spec.image,
+          container: harness.policy.container,
+        },
+      });
+    }
     return probeAcpBinary({
       harnessId: harness.harnessId,
       command: harness.binOrUrl,

@@ -16,7 +16,15 @@ export type EvidenceSource = typeof EVIDENCE_SOURCES[number];
 export const TOKEN_USAGE_SOURCES = ['provider-usage', 'context-delta', 'mixed'] as const;
 export type TokenUsageSource = typeof TOKEN_USAGE_SOURCES[number];
 
-export const WRITE_ENFORCEMENT_MODES = ['client-fenced', 'worktree-only-unverified', 'readonly-proposal'] as const;
+export const SANDBOX_TIERS = ['T0-worktree', 'T1-container'] as const;
+export type SandboxTier = typeof SANDBOX_TIERS[number];
+
+export const WRITE_ENFORCEMENT_MODES = [
+  'client-fenced',
+  'container-isolated',
+  'worktree-only-unverified',
+  'readonly-proposal',
+] as const;
 export type WriteEnforcementMode = typeof WRITE_ENFORCEMENT_MODES[number];
 
 export const APPROVAL_KINDS = ['proposal_write', 'tool_call', 'delivery_accept'] as const;
@@ -95,6 +103,45 @@ export interface AgentProfile {
 
 export type HarnessPricingTier = 'local' | 'free' | 'paid';
 
+export interface SandboxContainerConfig {
+  /** Linux Docker image used when executing this harness inside `T1-container` (e.g. `agentos-t1-dsh:v1`). */
+  image?: string;
+  /** Command invoked inside the Linux container (overrides Windows `.cmd` host path in `binOrUrl`). */
+  command?: string;
+  /** Optional command args override inside the Linux container (defaults to `harness.args`). */
+  args?: string[];
+  /** CPU quota (`--cpus`, clamped 0.25..16, default 2). */
+  cpus?: number;
+  /** RAM limit in MiB (`--memory` & `--memory-swap`, clamped 256..32768, default 2048). */
+  memoryMb?: number;
+  /** Process count limit (`--pids-limit`, clamped 64..4096, default 512). */
+  pidsLimit?: number;
+  /** `/tmp` tmpfs size in MiB (clamped 32..4096, default 256). */
+  tmpfsMb?: number;
+  /** Optional shared memory size `/dev/shm` in MiB (clamped 32..4096, default 256). */
+  shmMb?: number;
+  /** Opt-in `host.docker.internal:host-gateway` mapping (default false). */
+  extraHosts?: boolean;
+  /**
+   * Reserved extension hook (Decision D7) for a future host-side secret-injecting reverse proxy.
+   * Currently a documented no-op; Agent containers receive only declared `envRefs` via `docker exec -e KEY`.
+   */
+  secretProxyEndpoint?: string;
+}
+
+export interface VerifierSandboxPolicy {
+  /** `'worktree'` (default, T0 host checkout) or `'container'` (T1 Docker, ALWAYS `--network none`, zero `envRefs`). */
+  mode: 'worktree' | 'container';
+  /** Linux Docker image for Verifier command checks (default `agentos-t1-verifier:v1`). */
+  image?: string;
+  /** When true, mounts declared `check.linkDirs` read-only (`:ro`) into `/workspace/<rel>`. */
+  mountLinkDirsReadOnly?: boolean;
+  cpus?: number;
+  memoryMb?: number;
+  pidsLimit?: number;
+  tmpfsMb?: number;
+}
+
 export interface HarnessPolicy {
   /** Hard total wall-clock ceiling (ms). Use `0` to disable wall-clock kill (idle-only). */
   timeoutMs?: number;
@@ -102,6 +149,8 @@ export interface HarnessPolicy {
   idleTimeoutMs?: number;
   maxOutputBytes?: number;
   sandboxMode?: 'worktree' | 'container' | 'readonly';
+  /** Optional `T1-container` Docker execution settings (required/defaulted when running in `T1`). */
+  container?: SandboxContainerConfig;
   model?: string;
   /** Canonical model family slug (e.g. 'qwen', 'hunyuan', 'deepseek', 'claude', 'openai') used to enforce Tier 2 heterogeneous blind review. */
   modelFamily?: string;
@@ -223,6 +272,7 @@ export interface TaskRunRow {
   cache_write_tokens: number | null;
   cost_micro_usd: number | null;
   write_enforcement: WriteEnforcementMode | null;
+  sandbox_tier: SandboxTier;
 }
 
 export interface TaskRunEventRow {
@@ -470,6 +520,10 @@ export interface TruthNegativeScope {
   protectedTestsLocked: number;
   modifiedProtectedTestCount: number;
   diffTruncated?: boolean;
+  /** Execution tier used for Tier 1 `command` checks (`T1-container` enforces `--network none`). */
+  verifierSandboxTier?: SandboxTier;
+  /** True only when `command` checks executed inside a `--network none` `T1-container`. */
+  verifierNetworkIsolated?: boolean;
 }
 
 export interface ArtifactQuoteMismatch {
@@ -488,6 +542,8 @@ export interface ProjectTruthProfile {
   notifyMode: ProjectNotifyMode;
   allowBypassGreen: boolean;
   blindReview?: BlindReviewPolicy;
+  /** Optional `T1-container` Verifier isolation settings (`--network none`, zero `envRefs`, Decision D7). */
+  verifierSandbox?: VerifierSandboxPolicy;
 }
 
 export interface EvalCheckResult {

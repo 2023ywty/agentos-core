@@ -269,6 +269,16 @@
         <section id="view-audit" class="view-pane hidden">
           <div class="stack-lg">
             <div id="runtime-status-grid" class="stats-grid"></div>
+            <div class="panel" data-panel="sandbox-status">
+              <div class="panel-header">
+                <div>
+                  <h3>T1 物理隔离沙箱（Docker · D7 / D9）</h3>
+                  <p class="muted">bypass=1 执行器强制运行在无宿主机挂载的只读 Linux 容器；Verifier 验真容器永远严格 --network none。</p>
+                </div>
+                <div id="sandbox-panel-actions" class="row"></div>
+              </div>
+              <div id="sandbox-status-body" class="panel-body"></div>
+            </div>
             <div class="panel">
               <div class="panel-header">
                 <div>

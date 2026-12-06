@@ -3,7 +3,7 @@
 import { api } from '../api.js';
 import { $, clear, closeModal, el, formatTime, openModal, toast } from '../dom.js';
 import { state } from '../state.js';
-import { loadBackups, loadOverview, loadStorage } from '../store.js';
+import { loadBackups, loadOverview, loadSandboxStatus, loadStorage } from '../store.js';
 
 function formatBytes(bytes) {
   const n = Number(bytes ?? 0);
@@ -50,6 +50,7 @@ export function renderAuditView() {
     ]));
   }
 
+  renderSandboxPanel(state.sandboxStatus, ov.sandbox);
   renderFeishuChannelPanel(ov.feishu);
   renderStoragePanel(state.storageOverview);
   renderBackupPanel(state.backupsOverview);
@@ -81,6 +82,121 @@ export function renderAuditView() {
       el('td', { class: 'mono text-sm', text: e.run_id ? `run:${e.run_id.slice(0, 8)}` : (e.request_id ? `req:${e.request_id.slice(0, 8)}` : '—') }),
     ]))),
   ]));
+}
+
+function renderSandboxPanel(status, overviewSandbox) {
+  const actionsEl = $('sandbox-panel-actions');
+  const bodyEl = $('sandbox-status-body');
+  if (!actionsEl || !bodyEl) return;
+  clear(actionsEl);
+  clear(bodyEl);
+
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-sm',
+    dataset: { action: 'sandbox-refresh' },
+    text: '刷新状态',
+    onClick: () => loadSandboxStatus({ refresh: true }),
+  }));
+  actionsEl.appendChild(el('button', {
+    type: 'button',
+    class: 'btn btn-secondary btn-sm',
+    dataset: { action: 'sandbox-gc' },
+    text: '清理孤儿容器/卷',
+    onClick: async () => {
+      try {
+        const res = await api('/api/v1/system/sandbox/gc', { method: 'POST', body: { dryRun: false } });
+        const r = res.result;
+        if (r?.skipped) {
+          toast(`已跳过容器 GC（${r.reason || 'Docker 未启动'}）`, 'warn');
+        } else {
+          toast(
+            `容器 GC 完成：清理容器 ${r?.removedContainers?.length ?? 0} 个，卷 ${r?.removedVolumes?.length ?? 0} 个`,
+            'ok',
+          );
+        }
+        await Promise.all([loadSandboxStatus({ refresh: true }), loadStorage({ quiet: true })]);
+      } catch (err) {
+        toast(err.message || '清理容器/卷失败', 'danger');
+      }
+    },
+  }));
+
+  const health = status?.health ?? overviewSandbox?.health ?? null;
+  const resources = status?.resources ?? null;
+  const backend = health?.backend ?? overviewSandbox?.backend ?? 'docker';
+  const wslDistro = health?.wslDistro ?? overviewSandbox?.wslDistro ?? null;
+  const backendLabel = backend === 'wsl-docker' && wslDistro ? `WSL Docker (${wslDistro})` : (backend === 'mock' ? 'Mock T1' : 'Docker Desktop');
+  const boundaryText = status?.securityBoundary ?? overviewSandbox?.securityBoundary ?? '';
+
+  if (!health) {
+    bodyEl.appendChild(el('p', { class: 'muted text-sm', text: '正在探测 T1 Docker 引擎状态，或点击右上角「刷新状态」。' }));
+    return;
+  }
+
+  const imageEntries = Object.entries(health.images ?? {});
+  const summaryRows = [
+    el('div', { class: 'row-inline' }, [
+      health.available
+        ? el('span', { class: 'badge badge-ok', text: `已就绪 · ${health.serverVersion || 'linux'}` })
+        : el('span', { class: 'badge badge-danger', text: '未启动 / 不可用（bypass=1 将 409 拒跑）' }),
+      el('span', { class: 'badge badge-info mono', text: backendLabel }),
+      resources
+        ? el('span', { class: 'badge badge-neutral mono', text: `容器: ${resources.containersCount}（孤儿 ${resources.orphanContainersCount}）` })
+        : null,
+      resources
+        ? el('span', { class: 'badge badge-neutral mono', text: `命名卷: ${resources.volumesCount}（孤儿 ${resources.orphanVolumesCount}）` })
+        : null,
+    ]),
+    !health.available && health.error
+      ? el('div', { class: 'text-sm muted mono', text: `原因: ${health.error}` })
+      : null,
+    imageEntries.length > 0
+      ? el('div', { class: 'row-inline text-sm' }, [
+          el('span', { class: 'muted', text: '镜像就绪:' }),
+          ...imageEntries.map(([img, ok]) => el('span', {
+            class: `badge mono ${ok ? 'badge-ok' : 'badge-warn'}`,
+            text: `${img} ${ok ? '✓' : '缺失'}`,
+          })),
+        ])
+      : null,
+  ];
+
+  if (resources && resources.containers.length > 0) {
+    summaryRows.push(el('table', { class: 'data-table' }, [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: '容器名' }),
+          el('th', { text: '角色' }),
+          el('th', { text: '状态' }),
+          el('th', { text: '镜像' }),
+          el('th', { text: 'Run' }),
+          el('th', { text: '存活' }),
+        ]),
+      ]),
+      el('tbody', {}, resources.containers.map((c) => el('tr', {}, [
+        el('td', { class: 'mono text-sm', text: c.name }),
+        el('td', { class: 'mono text-sm', text: c.role }),
+        el('td', {}, [
+          c.orphan
+            ? el('span', { class: `badge ${c.cooling ? 'badge-neutral' : 'badge-danger'}`, text: c.cooling ? '孤儿冷静期' : '孤儿可回收' })
+            : el('span', { class: 'badge badge-info', text: c.state || 'active' }),
+        ]),
+        el('td', { class: 'mono text-sm', text: c.image }),
+        el('td', { class: 'mono text-sm', text: c.runId ? c.runId.slice(0, 12) : '—' }),
+        el('td', { class: 'mono text-sm', text: formatAge(c.ageMs) }),
+      ]))),
+    ]));
+  }
+
+  if (boundaryText) {
+    summaryRows.push(el('div', { class: 'entity-card stack-sm', dataset: { alert: 't1-security-boundary' } }, [
+      el('strong', { class: 'text-sm', text: 'D7 安全边界说明（诚实声明）' }),
+      el('p', { class: 'muted text-sm', text: boundaryText }),
+    ]));
+  }
+
+  bodyEl.appendChild(el('div', { class: 'stack-sm' }, summaryRows));
 }
 
 function renderFeishuChannelPanel(feishu) {

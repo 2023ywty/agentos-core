@@ -46,6 +46,11 @@ export function renderHarnessesView() {
           h.policy?.modelFamily
             ? el('span', { class: 'badge badge-info mono', text: `family: ${h.policy.modelFamily}` })
             : el('span', { class: 'badge badge-warn mono', text: 'family: 未声明' }),
+          h.policy?.sandboxMode === 'container'
+            ? el('span', { class: 'badge badge-ok mono', text: `T1 容器${h.policy?.container?.image ? ` · ${h.policy.container.image}` : ''}` })
+            : h.adapterKind === 'proposal' || h.policy?.sandboxMode === 'readonly'
+              ? el('span', { class: 'badge badge-neutral mono', text: 'T0 只读 proposal' })
+              : el('span', { class: 'badge badge-neutral mono', text: 'T0 worktree' }),
           h.policy?.stream ? el('span', { class: 'badge badge-ok mono', text: 'SSE流式' }) : null,
           h.policy?.maxUpstreamChars ? el('span', { class: 'badge badge-neutral mono', text: `上游≤${h.policy.maxUpstreamChars}字` }) : null,
           (h.policy?.inputUsdPer1M || h.policy?.outputUsdPer1M)
@@ -155,7 +160,7 @@ export function renderHarnessesView() {
     el('tbody', {}, rows.map((c) => el('tr', {}, [
       el('td', { class: 'mono', text: c.harnessId }),
       el('td', { class: 'mono', text: c.versionId }),
-      el('td', { class: 'mono', text: c.env }),
+      el('td', { class: 'mono', text: c.env === 'linux' ? 'linux (T1)' : c.env }),
       el('td', {}, [
         c.measured
           ? el('span', { class: 'badge badge-ok', text: 'measured' })
@@ -212,6 +217,17 @@ export function openHarnessModal(existing) {
   const inPriceInput = el('input', { type: 'number', min: '0', step: '0.001', placeholder: '0' });
   const outPriceInput = el('input', { type: 'number', min: '0', step: '0.001', placeholder: '0' });
   const maxUpInput = el('input', { type: 'number', min: '0', step: '500', placeholder: '本地 8000 / 云端 48000' });
+  const sandboxModeSel = el('select', {}, [
+    el('option', { value: '', text: '默认（按适配器/能力自动）' }),
+    el('option', { value: 'worktree', text: 'worktree（T0 宿主机，仅限 client-fenced）' }),
+    el('option', { value: 'container', text: 'container（T1 Docker 强隔离 · D9）' }),
+    el('option', { value: 'readonly', text: 'readonly（只读 Proposal）' }),
+  ]);
+  const containerImageInput = el('input', { type: 'text', placeholder: '如 agentos-t1-dsh:v1' });
+  const containerCmdInput = el('input', { type: 'text', placeholder: '如 dsh（容器内 Linux 命令）' });
+  const containerCpusInput = el('input', { type: 'number', min: '0.25', max: '16', step: '0.25', placeholder: '2' });
+  const containerMemInput = el('input', { type: 'number', min: '256', max: '32768', step: '256', placeholder: '2048' });
+  const containerPidsInput = el('input', { type: 'number', min: '64', max: '4096', step: '64', placeholder: '512' });
   const streamCheck = el('input', { type: 'checkbox' });
 
   const loadQuickFromPolicy = (p) => {
@@ -222,6 +238,12 @@ export function openHarnessModal(existing) {
     inPriceInput.value = typeof p?.inputUsdPer1M === 'number' ? String(p.inputUsdPer1M) : '';
     outPriceInput.value = typeof p?.outputUsdPer1M === 'number' ? String(p.outputUsdPer1M) : '';
     maxUpInput.value = typeof p?.maxUpstreamChars === 'number' ? String(p.maxUpstreamChars) : '';
+    sandboxModeSel.value = p?.sandboxMode ?? '';
+    containerImageInput.value = typeof p?.container?.image === 'string' ? p.container.image : '';
+    containerCmdInput.value = typeof p?.container?.command === 'string' ? p.container.command : '';
+    containerCpusInput.value = typeof p?.container?.cpus === 'number' ? String(p.container.cpus) : '';
+    containerMemInput.value = typeof p?.container?.memoryMb === 'number' ? String(p.container.memoryMb) : '';
+    containerPidsInput.value = typeof p?.container?.pidsLimit === 'number' ? String(p.container.pidsLimit) : '';
     streamCheck.checked = p?.stream === true;
   };
   loadQuickFromPolicy(initialPolicy);
@@ -269,6 +291,28 @@ export function openHarnessModal(existing) {
     if (streamCheck.checked) o.stream = true;
     else delete o.stream;
   }));
+  const patchContainerField = (key, rawVal, parseNum) => patchPolicyJson((o) => {
+    const next = (o.container && typeof o.container === 'object' && !Array.isArray(o.container)) ? { ...o.container } : {};
+    if (rawVal === '' || rawVal === null) {
+      delete next[key];
+    } else if (parseNum) {
+      const n = Number(rawVal);
+      if (Number.isFinite(n) && n > 0) next[key] = parseNum === 'int' ? Math.trunc(n) : n;
+    } else {
+      next[key] = rawVal.trim();
+    }
+    if (Object.keys(next).length > 0) o.container = next;
+    else delete o.container;
+  });
+  sandboxModeSel.addEventListener('change', () => patchPolicyJson((o) => {
+    if (sandboxModeSel.value) o.sandboxMode = sandboxModeSel.value;
+    else delete o.sandboxMode;
+  }));
+  containerImageInput.addEventListener('input', () => patchContainerField('image', containerImageInput.value.trim(), false));
+  containerCmdInput.addEventListener('input', () => patchContainerField('command', containerCmdInput.value.trim(), false));
+  containerCpusInput.addEventListener('input', () => patchContainerField('cpus', containerCpusInput.value, 'float'));
+  containerMemInput.addEventListener('input', () => patchContainerField('memoryMb', containerMemInput.value, 'int'));
+  containerPidsInput.addEventListener('input', () => patchContainerField('pidsLimit', containerPidsInput.value, 'int'));
 
   const presetStrip = !isEdit
     ? el('div', { class: 'preset-strip' }, [
@@ -363,6 +407,12 @@ export function openHarnessModal(existing) {
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '输入单价 (USD/1M)' }), inPriceInput]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '输出单价 (USD/1M)' }), outPriceInput]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '上游上下文上限 (字)' }), maxUpInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '沙箱模式 (sandboxMode)' }), sandboxModeSel]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'T1 镜像 (container.image)' }), containerImageInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'T1 命令 (container.command)' }), containerCmdInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'T1 CPU (--cpus)' }), containerCpusInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'T1 内存 MiB' }), containerMemInput]),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'T1 进程上限 (--pids-limit)' }), containerPidsInput]),
     ]),
     el('label', { class: 'checkbox-row' }, [streamCheck, el('span', { text: '启用 SSE 流式读取（推荐用于本地 Ollama / 慢速推理模型）' })]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Policy JSON（高级）' }), policyInput]),

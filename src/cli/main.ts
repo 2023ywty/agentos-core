@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -37,10 +38,10 @@ function printHelp(): void {
     'agentos-core CLI (v0.1)',
     '',
     'Commands:',
-    '  serve [--allow <root> ...] [--data-dir <dir>] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu]',
-    '  daemon start [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu] [--open] [--tray] [--data-dir <dir>]',
+    '  serve [--allow <root> ...] [--data-dir <dir>] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--wsl <distro>] [--no-feishu]',
+    '  daemon start [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--wsl <distro>] [--no-feishu] [--open] [--tray] [--data-dir <dir>]',
     '  daemon stop [--force] [--data-dir <dir>]',
-    '  daemon restart [--allow <root> ...] [--port 8765] [--env-file .env] [--no-feishu] [--force] [--data-dir <dir>]',
+    '  daemon restart [--allow <root> ...] [--port 8765] [--env-file .env] [--wsl <distro>] [--no-feishu] [--force] [--data-dir <dir>]',
     '  daemon status [--data-dir <dir>]',
     '  daemon logs [--lines 100] [--follow] [--data-dir <dir>]',
     '  daemon url [--data-dir <dir>]',
@@ -89,6 +90,9 @@ function printHelp(): void {
     '  worktree status [--data-dir <dir>]',
     '  worktree gc [--dry-run] [--all] [--include-review] [--data-dir <dir>]',
     '  worktree config [--auto on|off] [--retention-hours <h>] [--interval-minutes <m>] [--orphan-cooldown <m>] [--warn-disk-mb <mb>] [--data-dir <dir>]',
+    '  sandbox status [--wsl <distro>] [--data-dir <dir>]',
+    '  sandbox gc [--dry-run] [--wsl <distro>] [--data-dir <dir>]',
+    '  sandbox build [--image all|dsh|verifier] [--wsl <distro>] [--registry <url>] [--dsh-version <ver>] [--node-image <img>]',
     '',
     'Daemon Proxy Flags (all business commands):',
     '  Auto-forwards to running daemon when verified healthy on loopback (no SQLite lock conflict).',
@@ -158,6 +162,11 @@ async function main(): Promise<void> {
       resolver: { type: 'string' },
       exclude: { type: 'string' },
       include: { type: 'string' },
+      wsl: { type: 'string' },
+      image: { type: 'string' },
+      registry: { type: 'string' },
+      'dsh-version': { type: 'string' },
+      'node-image': { type: 'string' },
     },
   });
 
@@ -185,6 +194,7 @@ async function main(): Promise<void> {
       ...(values['max-concurrent-runs'] !== undefined ? { maxConcurrentRuns: Number(values['max-concurrent-runs']) } : {}),
       ...(values['env-file'] ? { envFile: resolve(values['env-file']) } : {}),
       ...(values['no-feishu'] !== undefined ? { noFeishu: Boolean(values['no-feishu']) } : {}),
+      ...(values.wsl !== undefined ? { wslDistro: values.wsl.trim() } : {}),
     };
 
     if (sub === 'start') {
@@ -387,6 +397,7 @@ async function main(): Promise<void> {
       allowedRoots,
       maxConcurrentRuns: values['max-concurrent-runs'] ? Number(values['max-concurrent-runs']) : 3,
       autoStartTimer: cmd === 'serve',
+      ...(values.wsl !== undefined ? { dockerWslDistro: values.wsl } : {}),
     });
   } catch (err) {
     if (daemonLogger) {
@@ -974,6 +985,52 @@ async function main(): Promise<void> {
       if (!goalId) throw new Error('Usage: goal accept <goalId>');
       console.log(JSON.stringify(core.goals.acceptGoal(goalId, 'cli-owner'), null, 2));
       return;
+    }
+
+    if (cmd === 'sandbox') {
+      if (sub === 'status' || !sub) {
+        console.log(JSON.stringify(await core.getSandboxStatus({ refresh: true }), null, 2));
+        return;
+      }
+      if (sub === 'gc') {
+        console.log(JSON.stringify(await core.gcSandboxes({ dryRun: Boolean(values['dry-run']) }), null, 2));
+        return;
+      }
+      if (sub === 'build') {
+        const img = values.image ?? 'all';
+        if (!['all', 'dsh', 'verifier'].includes(img)) {
+          throw new Error('Usage: sandbox build [--image all|dsh|verifier] [--wsl <distro>] [--registry <url>]');
+        }
+        const scriptPath = resolve(process.cwd(), 'scripts', 'build-t1-images.ps1');
+        if (process.platform === 'win32' && existsSync(scriptPath)) {
+          const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Image', img];
+          if (values.wsl) psArgs.push('-Wsl', values.wsl);
+          if (values.registry) psArgs.push('-Registry', values.registry);
+          if (values['dsh-version']) psArgs.push('-DshVersion', values['dsh-version']);
+          if (values['node-image']) psArgs.push('-NodeImage', values['node-image']);
+          const r = spawnSync('powershell.exe', psArgs, { stdio: 'inherit' });
+          if (r.status !== 0) process.exitCode = r.status ?? 1;
+          return;
+        }
+        const dockerDir = resolve(process.cwd(), 'docker');
+        const targets = img === 'all' ? ['verifier', 'dsh'] : [img];
+        for (const t of targets) {
+          const df = join(dockerDir, t === 'dsh' ? 'Dockerfile.agentos-dsh' : 'Dockerfile.agentos-verifier');
+          const tag = t === 'dsh' ? 'agentos-t1-dsh:v1' : 'agentos-t1-verifier:v1';
+          const dArgs = ['build', '-f', df, '-t', tag];
+          if (values['node-image']) dArgs.push('--build-arg', `NODE_IMAGE=${values['node-image']}`);
+          if (t === 'dsh' && values['dsh-version']) dArgs.push('--build-arg', `DSH_VERSION=${values['dsh-version']}`);
+          if (t === 'dsh' && values.registry) dArgs.push('--build-arg', `NPM_REGISTRY=${values.registry}`);
+          dArgs.push(dockerDir);
+          const r = spawnSync('docker', dArgs, { stdio: 'inherit' });
+          if (r.status !== 0) {
+            process.exitCode = r.status ?? 1;
+            return;
+          }
+        }
+        return;
+      }
+      throw new Error('Usage: sandbox [status|gc [--dry-run]|build [--image all|dsh|verifier]]');
     }
 
     throw new Error(`Unknown command: ${positionals.join(' ')}`);

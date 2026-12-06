@@ -12,6 +12,7 @@ import {
   type MeasuredCapabilities,
   type ProjectRow,
   type ProjectTruthProfile,
+  type VerifierSandboxPolicy,
 } from '../domain/types.js';
 import type { StorageDatabase } from './database.js';
 
@@ -123,6 +124,34 @@ export const DEFAULT_PROTECTED_TEST_PATHS: readonly string[] = [
 ];
 
 export const MAX_BLIND_REVIEW_ROUNDS = 2;
+export const SAFE_DOCKER_IMAGE_RE = /^[a-z0-9][a-z0-9._\/:@-]{0,200}$/i;
+
+function clampFinite(raw: unknown, min: number, max: number, integer = true): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const clamped = Math.max(min, Math.min(max, raw));
+  return integer ? Math.trunc(clamped) : Math.round(clamped * 100) / 100;
+}
+
+export function normalizeVerifierSandboxPolicy(raw: unknown): VerifierSandboxPolicy | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const mode: VerifierSandboxPolicy['mode'] = obj.mode === 'container' ? 'container' : 'worktree';
+  const rawImage = typeof obj.image === 'string' ? obj.image.trim() : '';
+  const image = rawImage && SAFE_DOCKER_IMAGE_RE.test(rawImage) ? rawImage : undefined;
+  const cpus = clampFinite(obj.cpus, 0.25, 16, false);
+  const memoryMb = clampFinite(obj.memoryMb, 256, 32_768, true);
+  const pidsLimit = clampFinite(obj.pidsLimit, 64, 4096, true);
+  const tmpfsMb = clampFinite(obj.tmpfsMb, 32, 4096, true);
+  return {
+    mode,
+    ...(image ? { image } : {}),
+    ...(obj.mountLinkDirsReadOnly === true ? { mountLinkDirsReadOnly: true } : {}),
+    ...(cpus !== undefined ? { cpus } : {}),
+    ...(memoryMb !== undefined ? { memoryMb } : {}),
+    ...(pidsLimit !== undefined ? { pidsLimit } : {}),
+    ...(tmpfsMb !== undefined ? { tmpfsMb } : {}),
+  };
+}
 
 export function normalizeBlindReviewPolicy(
   raw: unknown,
@@ -185,6 +214,7 @@ export function parseProjectTruthProfile(raw?: string | null): ProjectTruthProfi
     const notifyMode = parsed?.notifyMode === 'all' ? 'all' : 'exception_only';
     const allowBypassGreen = Boolean(parsed?.allowBypassGreen);
     const blindReview = normalizeBlindReviewPolicy(parsed?.blindReview);
+    const verifierSandbox = normalizeVerifierSandboxPolicy(parsed?.verifierSandbox);
     return {
       checks,
       sensitivePaths,
@@ -192,6 +222,7 @@ export function parseProjectTruthProfile(raw?: string | null): ProjectTruthProfi
       notifyMode,
       allowBypassGreen,
       ...(blindReview ? { blindReview } : {}),
+      ...(verifierSandbox ? { verifierSandbox } : {}),
     };
   } catch {
     return {

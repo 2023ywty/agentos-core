@@ -345,6 +345,22 @@ async function openTruthProfileModal(project) {
   ]);
   brRoundsSel.value = String(typeof br.maxReviewRounds === 'number' ? br.maxReviewRounds : 1);
 
+  const vs = profile.verifierSandbox ?? { mode: 'worktree' };
+  const vsModeSel = el('select', {}, [
+    el('option', { value: 'worktree', text: 'worktree（T0 宿主机临时检出 · 兼容 Windows npm.cmd / NTFS linkDirs）' }),
+    el('option', { value: 'container', text: 'container（T1 Docker · 强制 --network none & 零密钥 · D7）' }),
+  ]);
+  vsModeSel.value = vs.mode === 'container' ? 'container' : 'worktree';
+  const vsImageInput = el('input', {
+    type: 'text',
+    value: vs.image || '',
+    placeholder: '默认 agentos-t1-verifier:v1',
+  });
+  const vsMountRoChk = el('input', { type: 'checkbox' });
+  vsMountRoChk.checked = vs.mountLinkDirsReadOnly === true;
+  const vsCpusInput = el('input', { type: 'number', min: '0.25', max: '16', step: '0.25', value: vs.cpus ?? '', placeholder: '2' });
+  const vsMemInput = el('input', { type: 'number', min: '256', max: '32768', step: '256', value: vs.memoryMb ?? '', placeholder: '2048' });
+
   const checksInput = el('textarea', {
     rows: '7',
     class: 'mono',
@@ -378,6 +394,13 @@ async function openTruthProfileModal(project) {
               trigger: brTriggerSel.value,
               reviewerHarnessId: brReviewerSel.value || null,
               maxReviewRounds: Number(brRoundsSel.value),
+            },
+            verifierSandbox: {
+              mode: vsModeSel.value,
+              ...(vsImageInput.value.trim() ? { image: vsImageInput.value.trim() } : {}),
+              ...(vsMountRoChk.checked ? { mountLinkDirsReadOnly: true } : {}),
+              ...(vsCpusInput.value !== '' ? { cpus: Number(vsCpusInput.value) } : {}),
+              ...(vsMemInput.value !== '' ? { memoryMb: Math.trunc(Number(vsMemInput.value)) } : {}),
             },
             checks,
           },
@@ -413,6 +436,19 @@ async function openTruthProfileModal(project) {
       ]),
       el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '指定审校 Harness（可选）' }), brReviewerSel]),
       el('span', { class: 'field-hint', text: 'Goal 合后总盲审失败一律停在 review_required 交人工决策，绝不自动改全仓。' }),
+    ]),
+    el('div', { class: 'entity-card stack-sm', dataset: { panel: 'verifier-sandbox-config' } }, [
+      el('strong', { class: 'text-sm', text: 'Verifier 命令验真沙箱（D7 · 断网防投毒）' }),
+      el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '执行层级' }), vsModeSel]),
+      el('div', { class: 'form-grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'Linux 验真镜像' }), vsImageInput]),
+        el('label', { class: 'field' }, [el('span', { class: 'field-label', text: 'CPU / 内存限制' }), el('div', { class: 'row-inline' }, [vsCpusInput, vsMemInput])]),
+      ]),
+      el('label', { class: 'checkbox-row' }, [
+        vsMountRoChk,
+        el('span', { text: '将 check.linkDirs 以只读（:ro）挂载入容器（仅适用于纯 JS / Linux 兼容依赖）' }),
+      ]),
+      el('span', { class: 'field-hint', text: 'container 模式下硬编码 --network none 且绝不注入任何 envRefs 密钥；Docker 未启动时命令检查 fail-closed 判红。' }),
     ]),
     el('label', { class: 'field' }, [el('span', { class: 'field-label', text: '默认真值检查（JSON 数组；支持 artifact_min_structure / artifact_paths_exist / artifact_quotes_match）' }), checksInput]),
     el('div', { class: 'modal-footer' }, [

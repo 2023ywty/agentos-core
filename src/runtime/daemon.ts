@@ -23,6 +23,7 @@ export interface DaemonConfig {
   maxConcurrentRuns: number;
   envFile?: string;
   noFeishu: boolean;
+  wslDistro?: string;
   toolsRoot: string;
   logMaxBytes?: number;
   logMaxFiles?: number;
@@ -424,6 +425,7 @@ export class DaemonManager {
       maxConcurrentRuns: overrides.maxConcurrentRuns ?? saved?.maxConcurrentRuns ?? 3,
       envFile: overrides.envFile ?? saved?.envFile ?? (existsSync(defaultEnvPath) ? defaultEnvPath : undefined),
       noFeishu: overrides.noFeishu ?? saved?.noFeishu ?? false,
+      wslDistro: overrides.wslDistro !== undefined ? (overrides.wslDistro || undefined) : saved?.wslDistro,
       toolsRoot: resolve(overrides.toolsRoot ?? saved?.toolsRoot ?? this.toolsRoot),
       logMaxBytes: overrides.logMaxBytes ?? saved?.logMaxBytes,
       logMaxFiles: overrides.logMaxFiles ?? saved?.logMaxFiles,
@@ -453,6 +455,9 @@ export class DaemonManager {
     }
     if (merged.noFeishu) {
       workerArgs.push('--no-feishu');
+    }
+    if (merged.wslDistro) {
+      workerArgs.push('--wsl', merged.wslDistro);
     }
 
     const child = spawn(this.nodeExecPath, workerArgs, {
@@ -638,6 +643,7 @@ export class DaemonManager {
       maxConcurrentRuns: overrides.maxConcurrentRuns ?? saved?.maxConcurrentRuns ?? 3,
       envFile: overrides.envFile ?? saved?.envFile ?? (existsSync(defaultEnvPath) ? defaultEnvPath : undefined),
       noFeishu: overrides.noFeishu ?? saved?.noFeishu ?? false,
+      wslDistro: overrides.wslDistro !== undefined ? (overrides.wslDistro || undefined) : saved?.wslDistro,
       toolsRoot: resolve(overrides.toolsRoot ?? saved?.toolsRoot ?? this.toolsRoot),
       logMaxBytes: overrides.logMaxBytes ?? saved?.logMaxBytes,
       logMaxFiles: overrides.logMaxFiles ?? saved?.logMaxFiles,
