@@ -23,6 +23,8 @@ export interface CliParsedValues {
   paths?: string;
   'acceptance-kind'?: string;
   feedback?: string;
+  category?: string;
+  rationale?: string;
   out?: string;
   branch?: string;
   'auto-accept'?: boolean;
@@ -594,6 +596,27 @@ export async function dispatchViaDaemon(
     return true;
   }
 
+  if (cmd === 'task' && sub === 'accept') {
+    const taskId = positionals[2];
+    const runId = values.run;
+    if (!taskId || !runId) {
+      throw new Error('Usage: task accept <taskId> --run <runId> [--category <cat>] [--rationale <text>] [--feedback <tag>]');
+    }
+    const adjudication = (values.category || values.rationale || values.feedback)
+      ? {
+          category: values.category ?? 'accepted_risk',
+          rationale: values.rationale ?? values.feedback ?? 'Accepted via CLI',
+          ...(values.feedback ? { feedbackTag: values.feedback } : {}),
+        }
+      : undefined;
+    const res = await client.postJson<Record<string, unknown>>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/accept`,
+      { runId, decidedBy: 'cli-owner', ...(adjudication ? { adjudication } : {}) },
+    );
+    console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
+    return true;
+  }
+
   if (cmd === 'backup' && (sub === 'list' || !sub)) {
     const res = await client.getJson<Record<string, unknown>>('/api/v1/system/backups');
     console.log(JSON.stringify({ via: 'daemon', ...res }, null, 2));
@@ -770,6 +793,19 @@ export async function dispatchViaDaemon(
     const goalId = positionals[2];
     if (!goalId) throw new Error('Usage: goal patch <goalId> [--out <file>]');
     const { text } = await client.getTextWithHeaders(`/api/v1/goals/${encodeURIComponent(goalId)}/patch`);
+    if (values.out) {
+      writeFileSync(values.out, text, 'utf8');
+      console.log(JSON.stringify({ via: 'daemon', savedTo: resolve(values.out) }, null, 2));
+    } else {
+      process.stdout.write(text);
+    }
+    return true;
+  }
+
+  if (cmd === 'goal' && sub === 'export') {
+    const goalId = positionals[2];
+    if (!goalId) throw new Error('Usage: goal export <goalId> [--out <file>]');
+    const { text } = await client.getTextWithHeaders(`/api/v1/goals/${encodeURIComponent(goalId)}/summary.md`);
     if (values.out) {
       writeFileSync(values.out, text, 'utf8');
       console.log(JSON.stringify({ via: 'daemon', savedTo: resolve(values.out) }, null, 2));

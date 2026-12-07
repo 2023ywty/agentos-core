@@ -49,7 +49,7 @@ export function renderRuntimeNodes(detail) {
   const section = el('div', { class: 'stack-sm' }, [
     el('div', { class: 'goal-section-head' }, [
       el('h4', { text: `子目标执行明细与 6 合 1 恢复动作箱（${detail.nodes.length}）` }),
-      el('span', { class: 'muted text-sm', text: '1 节点 = 1 持久化任务；artifact 默认启用路径/结构核查，工作台验收自动回流' }),
+      el('span', { class: 'muted text-sm', text: '1 节点 = 1 持久化任务；workspace 节点仅做轻量路径核查（完整 build/verify 代码检查延后至 Reduce 合并后），artifact 默认启用路径/结构核查' }),
     ]),
   ]);
 

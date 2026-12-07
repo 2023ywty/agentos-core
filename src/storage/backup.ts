@@ -143,6 +143,18 @@ export function queryReferencedBlobShas(db: DatabaseSync): string[] {
     } catch { /* ignore malformed historical JSON */ }
   }
 
+  // Include failed AI draft prompt/response blobs referenced in events so they stay diagnosable and survive GC.
+  const failedDraftEvents = db
+    .prepare("SELECT payload_json FROM events WHERE type = 'policy.draft_failed'")
+    .all() as Array<{ payload_json: string }>;
+  for (const r of failedDraftEvents) {
+    try {
+      const p = JSON.parse(r.payload_json) as { promptBlobSha?: unknown; responseBlobSha?: unknown };
+      addSha(p.promptBlobSha);
+      addSha(p.responseBlobSha);
+    } catch { /* ignore malformed historical JSON */ }
+  }
+
   return [...shas].sort();
 }
 

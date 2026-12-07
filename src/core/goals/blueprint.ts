@@ -5,6 +5,7 @@ import {
   type GoalBlueprintNodeInput,
   type GoalState,
 } from '../../domain/types.js';
+import { resolveHarnessContainerSpec } from '../../sandbox/index.js';
 import type { ControlPlane } from '../control-plane.js';
 import { evaluateCapabilityGate } from '../gates.js';
 import { validateBlueprintNodes, type ValidatedBlueprintNode } from './dag.js';
@@ -340,6 +341,10 @@ export class GoalBlueprintManager {
 
     const env = currentEnvPlatform();
     const versionCache = new Map<string, string>();
+    // D9 requires the live T1 sandbox probe to be passed into the gate; without it
+    // `evaluateCapabilityGate` fails closed with `sandbox_unavailable` regardless of
+    // actual Docker health, which blocked every Goal containing a T1 node.
+    const t1ProbeCache = new Map<string, { available: boolean; imageReady: boolean; image: string }>();
     for (const n of nodes) {
       const harness = core.harnesses.current(n.harness_id);
       if (!harness.enabled) {
@@ -363,12 +368,31 @@ export class GoalBlueprintManager {
       const agent = n.agent_id && n.agent_version
         ? core.agents.select(n.agent_id, n.agent_version, goal.project_id)
         : undefined;
+      let t1Probe: { available: boolean; imageReady: boolean; image: string } | undefined;
+      if (harness.adapterKind !== 'proposal' && harness.adapterKind !== 'fake') {
+        const spec = resolveHarnessContainerSpec(harness);
+        const cachedProbe = t1ProbeCache.get(spec.image);
+        if (cachedProbe) {
+          t1Probe = cachedProbe;
+        } else {
+          const health = await core.sandbox.checkT1Health([spec.image], { fresh: false });
+          t1Probe = {
+            available: health.available,
+            imageReady: health.images[spec.image] !== false,
+            image: spec.image,
+          };
+          t1ProbeCache.set(spec.image, t1Probe);
+        }
+      }
       const gate = evaluateCapabilityGate({
         adapterKind: harness.adapterKind,
         acceptanceKind: n.acceptance_kind,
         capabilities: caps,
         harnessPolicy: harness.policy,
         agentRequireApproval: Boolean(agent?.requireApproval),
+        sandboxAvailable: t1Probe?.available,
+        sandboxImageReady: t1Probe?.imageReady,
+        requiredImage: t1Probe?.image,
       });
       if (!gate.allowed) {
         throw new CoreError(422, `Node "${n.node_key}" (${n.title}): ${gate.reason}`, gate.denial);

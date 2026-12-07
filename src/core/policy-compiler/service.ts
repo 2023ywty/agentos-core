@@ -24,7 +24,7 @@ import type {
 } from '../../domain/types.js';
 import type { ControlPlane } from '../control-plane.js';
 import { computeBatchReplaySha } from '../eval-metrics.js';
-import { collectFailureEvidence, runAiPolicyDraft } from './drafter.js';
+import { collectFailureEvidence, PolicyDraftValidationError, runAiPolicyDraft } from './drafter.js';
 import {
   assertNoHardGuardDowngrade,
   buildSoftInstructionDiffPreview,
@@ -352,24 +352,43 @@ export class PolicyCompilerService {
     let draftResponseBlobSha: string | null = null;
 
     if (mode === 'ai') {
-      const ai = await runAiPolicyDraft({
-        deps: {
-          db: this.core.storage.db,
-          blobs: this.core.blobs,
-          ledger: this.core.ledger,
-          adapters: this.core.adapters,
-          listEnabledHarnesses: () => this.core.harnesses.list().filter((h) => h.enabled),
-          getHarness: (id) => this.core.harnesses.current(id),
-          listCapabilities: (id) => this.core.harnesses.listCapabilities(id),
-          sandbox: this.core.sandbox,
-        },
-        projectName: project.name,
-        workspaceRoot: project.workspace_root,
-        evidence,
-        draftHarnessId: input.draftHarnessId,
-        preferredPriority: input.preferredPriority,
-        userNote: input.userNote,
-      });
+      let ai;
+      try {
+        ai = await runAiPolicyDraft({
+          deps: {
+            db: this.core.storage.db,
+            blobs: this.core.blobs,
+            ledger: this.core.ledger,
+            adapters: this.core.adapters,
+            listEnabledHarnesses: () => this.core.harnesses.list().filter((h) => h.enabled),
+            getHarness: (id) => this.core.harnesses.current(id),
+            listCapabilities: (id) => this.core.harnesses.listCapabilities(id),
+            sandbox: this.core.sandbox,
+          },
+          projectName: project.name,
+          workspaceRoot: project.workspace_root,
+          evidence,
+          draftHarnessId: input.draftHarnessId,
+          preferredPriority: input.preferredPriority,
+          userNote: input.userNote,
+        });
+      } catch (err) {
+        if (err instanceof PolicyDraftValidationError) {
+          this.core.events.emit({
+            type: 'policy.draft_failed',
+            projectId: project.id,
+            taskId: evidence.taskId ?? undefined,
+            runId: evidence.runId ?? undefined,
+            payload: {
+              harnessId: err.harnessId,
+              promptBlobSha: err.promptBlobSha,
+              responseBlobSha: err.responseBlobSha,
+              error: err.message,
+            },
+          });
+        }
+        throw err;
+      }
       ruleKey = input.ruleKey ? normalizeRuleKey(input.ruleKey) : ai.ruleKey;
       priority = ai.priority;
       title = ai.title;
@@ -1199,7 +1218,9 @@ export class PolicyCompilerService {
       ? activeRows.filter((r) => {
           const existing = this.core.storage.db.prepare(`
             SELECT id FROM policy_rule_events
-            WHERE project_id = ? AND tree_sha = ? AND rule_id = ? AND rule_sha = ? AND accepted IS NOT NULL
+            WHERE project_id = ? AND tree_sha = ? AND rule_id = ? AND rule_sha = ?
+              AND event_kind IN ('guard_checked', 'guard_blocked', 'human_override')
+              AND accepted IS NOT NULL
             LIMIT 1
           `).get(params.projectId, params.treeSha, r.id, r.rule_sha);
           return !existing;
@@ -1341,6 +1362,7 @@ export class PolicyCompilerService {
         SELECT id, accepted, checked_at, detail_json
         FROM policy_rule_events
         WHERE project_id = ? AND tree_sha = ? AND rule_id = ? AND rule_sha = ?
+          AND event_kind IN ('guard_checked', 'guard_blocked', 'human_override')
           AND accepted IS NOT NULL AND checked_at <= ?
         ORDER BY checked_at DESC, rowid DESC
         LIMIT 1

@@ -389,12 +389,8 @@ export class RunExecutor {
         run.run_base,
       );
 
-      // 2. Ensure worktree exists & capture baseline ignored files (Gap A)
-      await ledger.ensureWorktree(project.workspace_root, session.worktree_path, run.run_base);
-      worktreeReady = true;
-      baselineIgnored = await ledger.listIgnoredFiles(session.worktree_path);
-
-      // 3. Probe harness binary version, fail-closed capability lookup, and active capability + T1 sandbox gate (D9)
+      // 2. Probe harness binary version, fail-closed capability lookup, and active capability + T1 sandbox gate (D9)
+      //    Run BEFORE ensureWorktree so gate-blocked runs leave zero orphan worktree directories.
       const adapter = adapters.get(harness.adapterKind);
       const resolvedGate = await resolveRunGateAndTier({
         harness,
@@ -408,13 +404,21 @@ export class RunExecutor {
       const binVersion = resolvedGate.binVersion;
       const caps = resolvedGate.capabilities;
 
+      const gatedTier = resolvedGate.gate.allowed
+        ? resolvedGate.gate.sandboxTier
+        : (resolvedGate.gate.requiredTier ?? (harness.policy.sandboxMode === 'container' ? 'T1-container' : 'T0-worktree'));
       storage.db.prepare(
-        'UPDATE task_runs SET harness_bin_version = ? WHERE id = ?',
-      ).run(binVersion, run.id);
+        'UPDATE task_runs SET harness_bin_version = ?, sandbox_tier = ? WHERE id = ?',
+      ).run(binVersion, gatedTier, run.id);
 
       const allowed = assertAllowedRunGate(resolvedGate.gate, 409);
       writeEnforcement = allowed.writeEnforcement;
       sandboxTier = allowed.sandboxTier;
+
+      // 3. Ensure worktree exists & capture baseline ignored files (Gap A)
+      await ledger.ensureWorktree(project.workspace_root, session.worktree_path, run.run_base);
+      worktreeReady = true;
+      baselineIgnored = await ledger.listIgnoredFiles(session.worktree_path);
 
       if (sandboxTier === 'T1-container') {
         const spec = resolveHarnessContainerSpec(harness);

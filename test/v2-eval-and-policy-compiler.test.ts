@@ -1225,4 +1225,111 @@ describe('v2.0-d: Eval Stability (repeat=N, fingerprint, holdout) & PolicyCompil
       rmSync(restoreDir, { recursive: true, force: true });
     }
   });
+
+  it('counterfactual attestation (accepted=1) never bypasses delivery hard_guard gate, and single-variant maxSlots normalizes fingerprint', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentos-v2d-reg-'));
+    const repo = await initRepo(dir);
+    const storage = openStorage(dir);
+    const registry = new RuntimeAdapterRegistry();
+    let mode: 'bad' | 'good' = 'bad';
+    registry.register({
+      kind: 'fake',
+      async probeBinaryVersion() {
+        return 'fake-1.0';
+      },
+      async run(input) {
+        if (mode === 'bad') {
+          writeFileSync(join(input.worktreePath, 'README.md'), '# Repo\nTEMP DO NOT MERGE\n', 'utf8');
+        } else {
+          writeFileSync(join(input.worktreePath, 'README.md'), '# Repo\nClean doc\n', 'utf8');
+        }
+        return { summary: 'done', nativeSessionId: null, proposedEdits: [] };
+      },
+    });
+    const core = new ControlPlane(storage, registry, { allowedRoots: [dir] });
+    core.start();
+    try {
+      const proj = core.projects.register(repo, 'RegProj');
+      core.harnesses.create({
+        id: 'fake-reg',
+        adapterKind: 'fake',
+        name: 'Fake Reg',
+        binOrUrl: 'fake://reg',
+        policy: { pricingTier: 'local' },
+      });
+
+      // 1. Run bad task producing TEMP DO NOT MERGE in README.md
+      const badTask = await core.submitTask({
+        projectId: proj.id,
+        title: 'Bad edit',
+        description: 'add marker',
+        harnessId: 'fake-reg',
+        acceptanceKind: 'evidence-review',
+      }, 'reg-bad-1');
+      await core.waitForIdle(10_000);
+
+      // 2. Draft & activate P1 hard_guard forbid_diff_pattern
+      const p1 = await core.policies.draftRule({
+        projectId: proj.id,
+        mode: 'manual',
+        ruleKey: 'no-temp-marker',
+        priority: 'P1',
+        title: 'Block TEMP DO NOT MERGE',
+        spec: {
+          kind: 'hard_guard',
+          guardType: 'forbid_diff_pattern',
+          patterns: ['TEMP DO NOT MERGE'],
+          pathPatterns: ['README.md'],
+        },
+      });
+      const cf = await core.policies.runCounterfactual(p1.id, { runId: badTask.runId, actor: 'owner' });
+      assert.equal(cf.receipt.wouldHaveCaught, true);
+      core.policies.activateRule(p1.id, {
+        expectedRuleSha: p1.ruleSha,
+        actor: 'owner',
+        bootstrapWaiver: { enabled: true, reason: 'initial bootstrap for counterfactual gate test' },
+      });
+
+      // 3. Counterfactual (accepted=1) MUST NOT satisfy delivery gate on badTask!
+      await assert.rejects(
+        () => core.applyRunToBranch(badTask.runId, { branchName: 'agentos/should-block', autoAccept: true }),
+        (err: unknown) => err instanceof CoreError && err.status === 409 && err.code === 'policy_guard_blocked',
+      );
+
+      // 4. Single-variant Eval batches with maxSlots=2 vs maxSlots=1 share input_fingerprint & compare cleanly
+      mode = 'good';
+      const suite = core.evals.createSuite({
+        projectId: proj.id,
+        name: 'Single variant slot norm',
+        cases: [{
+          title: 'Clean edit',
+          description: 'update readme',
+          acceptanceKind: 'evidence-review',
+          split: 'development',
+          checks: [{ kind: 'file_changed', path: 'README.md' }],
+        }],
+      });
+      const b1 = await core.evals.runBatch(suite.suite.id, {
+        variants: [{ label: 'v1', harnessId: 'fake-reg' }],
+        repeatCount: 2,
+        maxSlots: 2,
+        splitFilter: 'development',
+      });
+      const b2 = await core.evals.runBatch(suite.suite.id, {
+        variants: [{ label: 'v1', harnessId: 'fake-reg' }],
+        repeatCount: 2,
+        maxSlots: 1,
+        splitFilter: 'development',
+      });
+      assert.equal(b1.batch.input_fingerprint, b2.batch.input_fingerprint);
+      await core.waitForIdle(10_000);
+      const cmp = await core.evals.compareBatches(b1.batch.id, b2.batch.id);
+      assert.equal(cmp.baselineBatchId, b1.batch.id);
+      assert.equal(cmp.candidateBatchId, b2.batch.id);
+    } finally {
+      await core.shutdown();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

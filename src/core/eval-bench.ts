@@ -406,7 +406,9 @@ export class EvalBenchService {
 
     const project = detail.project;
     const baseSha = await this.core.ledger.headSha(project.workspace_root);
-    const maxSlots = Math.max(1, Math.min(2, input.maxSlots ?? 1));
+    const requestedSlots = Math.max(1, Math.min(2, input.maxSlots ?? 1));
+    // Single-variant runs do not create experiment_groups, so effective slot concurrency is always 1.
+    const maxSlots = input.variants.length >= 2 ? requestedSlots : 1;
     const createdBy = input.createdBy?.trim() || 'owner';
     const { profile: truthProfile } = this.core.projects.getTruthProfile(project.id);
     const evaluatorDigest = computeEvalEvaluatorDigest(targetCases, truthProfile.verifierSandbox);

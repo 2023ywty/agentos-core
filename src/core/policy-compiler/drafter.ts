@@ -38,9 +38,20 @@ const ADAPTER_PRIORITY: Record<string, number> = {
   fake: 2,
 };
 
-/** Generous safety ceiling so raw `.blobs/` trajectories (> 4 KiB..128 KiB) stay unclipped verbatim. */
+/** Generous safety ceiling so raw `blobs/` trajectories (> 4 KiB..128 KiB) stay unclipped verbatim. */
 const MAX_TOTAL_BLOB_PROMPT_CHARS = 400_000;
 const MAX_DIFF_PROMPT_CHARS = 80_000;
+
+export class PolicyDraftValidationError extends CoreError {
+  constructor(
+    message: string,
+    readonly promptBlobSha: string,
+    readonly responseBlobSha: string | null,
+    readonly harnessId: string,
+  ) {
+    super(422, message);
+  }
+}
 
 const AiDraftResponseSchema = z.object({
   ruleKey: z.string().trim().min(2).max(100),
@@ -384,10 +395,15 @@ export function buildPolicyDraftPrompt(params: {
     'Analyze the UNCLIPPED failure/rejection evidence below and compile ONE concrete, minimal, deterministic policy rule draft.',
     '',
     'CRITICAL PRIORITY ORDER (prefer highest determinism that genuinely catches the root cause):',
-    '1. P1 -> kind: "hard_guard" (deterministic delivery gate at accept/apply-branch; guardType one of: "forbid_path_pattern", "forbid_diff_pattern", "require_diff_with_file", "forbid_protected_test_mutation", "require_check_kind")',
-    '2. P2 -> kind: "truth_check" (host-executed check spec appended to Tier 1 truth verification: { "kind": "truth_check", "check": <EvalCheckSpec>, "severity": "red"|"amber" })',
-    '3. P3 -> kind: "eval_case" (regression eval case added to a suite: { "kind": "eval_case", "caseTitle", "description", "split": "development", "paths": [...], "checks": [...] })',
-    '4. P4 -> kind: "soft_instruction_pr" (runtime read-only appended instruction: { "kind": "soft_instruction_pr", "heading", "instruction", "targetAgentIds"?: [...] })',
+    '1. P1 -> kind: "hard_guard" (deterministic delivery gate at accept/apply-branch). Exact spec schemas (strict — no extra keys):',
+    '   - { "kind": "hard_guard", "guardType": "forbid_path_pattern", "patterns": ["glob-or-substr"], "message"?: "..." }',
+    '   - { "kind": "hard_guard", "guardType": "forbid_diff_pattern", "patterns": ["literal-or-regex"], "isRegex"?: false, "pathPatterns"?: ["README.md"], "message"?: "..." }',
+    '   - { "kind": "hard_guard", "guardType": "require_diff_with_file", "triggerPatterns": ["..."], "requiredPatterns": ["..."], "message"?: "..." }',
+    '   - { "kind": "hard_guard", "guardType": "forbid_protected_test_mutation", "testPatterns"?: ["test/"], "message"?: "..." }',
+    '   - { "kind": "hard_guard", "guardType": "require_check_kind", "checkKinds": ["verify","build"], "message"?: "..." }',
+    '2. P2 -> kind: "truth_check" (host-executed check spec appended to Tier 1 truth verification: { "kind": "truth_check", "check": <EvalCheckSpec>, "severity"?: "red"|"amber" })',
+    '3. P3 -> kind: "eval_case" (regression eval case added to a suite: { "kind": "eval_case", "caseTitle": "...", "description": "...", "split"?: "development", "paths"?: [...], "checks": [<EvalCheckSpec>, ...] })',
+    '4. P4 -> kind: "soft_instruction_pr" (runtime read-only appended instruction: { "kind": "soft_instruction_pr", "heading"?: "...", "instruction": "...", "targetAgentIds"?: [...] })',
     '',
     'Anti-false-causality: base your rule strictly on concrete evidence present in the raw trajectory / diff below.',
     'Return ONLY a single JSON object (no markdown commentary outside JSON) with exact keys:',
@@ -450,7 +466,7 @@ export async function runAiPolicyDraft(params: {
   let tokenSource: TokenUsageSource | null = null;
   let compileCostMicroUsd: number | null = null;
 
-  try {
+  const invokeModel = async (userPromptText: string): Promise<string> => {
     if (harness.adapterKind === 'proposal') {
       const apiKeyEnv = harness.envRefs[0];
       const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
@@ -460,7 +476,7 @@ export async function runAiPolicyDraft(params: {
         apiKey,
         model,
         systemPrompt: 'You are AgentOS PolicyCompiler. Output ONLY strict JSON representing one P1..P4 policy rule draft.',
-        userPrompt: prompt,
+        userPrompt: userPromptText,
         jsonMode: true,
         temperature: 0.1,
         stream: harness.policy.stream === true,
@@ -468,14 +484,15 @@ export async function runAiPolicyDraft(params: {
         idleTimeoutMs: harness.policy.idleTimeoutMs,
         label: 'PolicyCompiler AI Drafter',
       });
-      rawText = res.text;
       if (res.usage) {
-        tokenIn = res.usage.tokenIn;
-        tokenOut = res.usage.tokenOut;
+        tokenIn = (tokenIn ?? 0) + res.usage.tokenIn;
+        tokenOut = (tokenOut ?? 0) + res.usage.tokenOut;
         tokenSource = 'provider-usage';
         compileCostMicroUsd = computeRunCostMicroUsd({ tokenIn, tokenOut, tokenSource }, harness.policy, null);
       }
-    } else if (harness.adapterKind === 'acp') {
+      return res.text;
+    }
+    if (harness.adapterKind === 'acp') {
       const adapter = deps.adapters.get(harness.adapterKind);
       const recorded = deps.listCapabilities(harness.harnessId);
       const hint = isT1RequiredByHint(harness, recorded);
@@ -558,7 +575,7 @@ export async function runAiPolicyDraft(params: {
             return await adapter.run({
               runId: draftRunId,
               worktreePath: checkoutDir,
-              instruction: prompt,
+              instruction: userPromptText,
               agentInstructions: '',
               skills: [],
               acceptanceKind: 'evidence-review',
@@ -592,50 +609,96 @@ export async function runAiPolicyDraft(params: {
           }
         },
       );
-      rawText = out.summary ?? '';
       const snap = usageAcc.snapshot(harness.policy);
-      tokenIn = snap.tokenIn;
-      tokenOut = snap.tokenOut;
-      tokenSource = snap.tokenSource;
-      compileCostMicroUsd = snap.costMicroUsd;
-    } else {
-      throw new CoreError(
-        422,
-        `Harness '${harness.harnessId}' (${harness.adapterKind}) does not support AI policy drafting; select a proposal/acp harness or use mode="manual".`,
-      );
+      if (snap.tokenIn !== null || snap.tokenOut !== null) {
+        tokenIn = (tokenIn ?? 0) + (snap.tokenIn ?? 0);
+        tokenOut = (tokenOut ?? 0) + (snap.tokenOut ?? 0);
+        tokenSource = snap.tokenSource ?? tokenSource;
+        compileCostMicroUsd = snap.costMicroUsd !== null
+          ? (compileCostMicroUsd ?? 0) + snap.costMicroUsd
+          : compileCostMicroUsd;
+      }
+      return out.summary ?? '';
     }
+    throw new CoreError(
+      422,
+      `Harness '${harness.harnessId}' (${harness.adapterKind}) does not support AI policy drafting; select a proposal/acp harness or use mode="manual".`,
+    );
+  };
+
+  const validateCandidate = (candidateRaw: string) => {
+    let parsedJson: unknown;
+    try {
+      parsedJson = parseJsonPayload(stripThinkingBlocks(candidateRaw));
+    } catch (err) {
+      return { ok: false as const, stage: 'json', error: err instanceof Error ? err.message : String(err) };
+    }
+    const zodRes = AiDraftResponseSchema.safeParse(parsedJson);
+    if (!zodRes.success) {
+      const issue = zodRes.error.issues.slice(0, 4).map((i) => `${i.path.join('.') || 'root'}: ${i.message}`).join('; ');
+      return { ok: false as const, stage: 'envelope', error: issue };
+    }
+    const data = zodRes.data;
+    try {
+      const spec = validatePolicyRuleSpec(data.priority, data.spec);
+      return { ok: true as const, data, spec };
+    } catch (err) {
+      return { ok: false as const, stage: 'spec', error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  try {
+    rawText = await invokeModel(prompt);
   } catch (err) {
     if (err instanceof BlobIntegrityError || err instanceof CoreError) throw err;
-    throw new CoreError(
-      502,
-      `PolicyCompiler AI draft call failed: ${sanitizeErrorForAgent(err instanceof Error ? err.message : String(err), 300)}`,
+    throw new PolicyDraftValidationError(
+      `PolicyCompiler AI draft call failed (prompt blob ${draftPromptBlobSha.slice(0, 12)}): ${sanitizeErrorForAgent(err instanceof Error ? err.message : String(err), 300)}`,
+      draftPromptBlobSha,
+      null,
+      harness.harnessId,
     );
   }
 
-  const draftResponseBlobSha = deps.blobs.putText(rawText).sha256;
+  let draftResponseBlobSha = deps.blobs.putText(rawText).sha256;
+  let validated = validateCandidate(rawText);
 
-  let parsedJson: unknown;
-  try {
-    parsedJson = parseJsonPayload(stripThinkingBlocks(rawText));
-  } catch (err) {
-    throw new CoreError(
-      422,
-      `PolicyCompiler AI draft returned invalid JSON (response blob ${draftResponseBlobSha.slice(0, 12)}): ${err instanceof Error ? err.message : String(err)}`,
+  // One-shot schema repair retry when the model emits near-valid JSON with wrong field names.
+  if (!validated.ok) {
+    const repairPrompt = [
+      'Your previous JSON policy draft failed strict schema validation:',
+      `Error (${validated.stage}): ${validated.error}`,
+      '',
+      'Fix ONLY the JSON fields to match the exact strict schema (no extra keys).',
+      'For P1 hard_guard forbid_diff_pattern use: { "kind": "hard_guard", "guardType": "forbid_diff_pattern", "patterns": ["..."], "isRegex"?: false, "pathPatterns"?: ["..."], "message"?: "..." }.',
+      'For P1 hard_guard forbid_path_pattern use: { "kind": "hard_guard", "guardType": "forbid_path_pattern", "patterns": ["..."], "message"?: "..." }.',
+      'Return ONLY the corrected single JSON object: { "ruleKey", "priority", "title", "rationale", "spec", "estSavePerHitMicroUsd" }.',
+      '',
+      'Previous output:',
+      rawText.slice(0, 4000),
+    ].join('\n');
+    try {
+      const retryRaw = await invokeModel(repairPrompt);
+      const retryBlobSha = deps.blobs.putText(retryRaw).sha256;
+      const retryValidated = validateCandidate(retryRaw);
+      rawText = retryRaw;
+      draftResponseBlobSha = retryBlobSha;
+      validated = retryValidated;
+    } catch {
+      // Keep original response & validation error when repair call fails.
+    }
+  }
+
+  if (!validated.ok) {
+    throw new PolicyDraftValidationError(
+      `PolicyCompiler AI draft failed ${validated.stage} validation (prompt blob ${draftPromptBlobSha.slice(0, 12)}, response blob ${draftResponseBlobSha.slice(0, 12)}): ${validated.error}`,
+      draftPromptBlobSha,
+      draftResponseBlobSha,
+      harness.harnessId,
     );
   }
 
-  const zodRes = AiDraftResponseSchema.safeParse(parsedJson);
-  if (!zodRes.success) {
-    const issue = zodRes.error.issues.slice(0, 4).map((i) => `${i.path.join('.') || 'root'}: ${i.message}`).join('; ');
-    throw new CoreError(
-      422,
-      `PolicyCompiler AI draft violated schema (response blob ${draftResponseBlobSha.slice(0, 12)}): ${issue}`,
-    );
-  }
-
-  const data = zodRes.data;
+  const { data, spec } = validated;
   const ruleKey = normalizeRuleKey(data.ruleKey);
-  const spec = validatePolicyRuleSpec(data.priority, data.spec);
   return {
     ruleKey,
     priority: data.priority,

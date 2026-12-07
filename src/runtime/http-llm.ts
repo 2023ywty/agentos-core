@@ -225,6 +225,7 @@ function executeSingleHttpLlm(
     let streamedUsage: HttpLlmUsage | null = null;
     let wallTimer: NodeJS.Timeout | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
+    let activeRes: { destroy(): void } | undefined;
 
     const cleanup = () => {
       if (wallTimer) {
@@ -266,6 +267,7 @@ function executeSingleHttpLlm(
         timeout: 0, // Managed explicitly by our idle + wall timers (avoids Node default 300s headersTimeout)
       },
       (res) => {
+        activeRes = res;
         const status = res.statusCode ?? 0;
         const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
         const isSse = status >= 200 && status < 300 && contentType.includes('text/event-stream');
@@ -387,6 +389,7 @@ function executeSingleHttpLlm(
     };
 
     const onAbort = () => {
+      activeRes?.destroy();
       req.destroy();
       fail(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error('Run aborted'));
     };

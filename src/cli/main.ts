@@ -190,11 +190,24 @@ async function main(): Promise<void> {
       receipt: { type: 'string' },
       'waiver-reason': { type: 'string' },
       reason: { type: 'string' },
+      category: { type: 'string' },
+      rationale: { type: 'string' },
       'restore-previous': { type: 'boolean' },
       actor: { type: 'string' },
     },
   });
 
+  const cmd = positionals[0];
+  const sub = positionals[1];
+
+  if (values.help && cmd === 'worktree' && sub === 'gc') {
+    console.log('Usage: worktree gc [--dry-run] [--all] [--include-review] [--data-dir <dir>]');
+    return;
+  }
+  if (values.help && cmd === 'sandbox' && sub === 'gc') {
+    console.log('Usage: sandbox gc [--dry-run] [--all] [--wsl <distro>] [--data-dir <dir>]');
+    return;
+  }
   if (values.help || positionals.length === 0) {
     printHelp();
     return;
@@ -202,8 +215,6 @@ async function main(): Promise<void> {
 
   const dataDir = values['data-dir'] ?? defaultDataDir();
   const allowedRoots = values.allow ?? [];
-  const cmd = positionals[0];
-  const sub = positionals[1];
 
   // Handle `daemon` management commands BEFORE opening SQLite so CLI never contends with the daemon's exclusive lock!
   if (cmd === 'daemon') {
@@ -830,6 +841,23 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (cmd === 'task' && sub === 'accept') {
+      const taskId = positionals[2];
+      const runId = values.run;
+      if (!taskId || !runId) {
+        throw new Error('Usage: task accept <taskId> --run <runId> [--category <cat>] [--rationale <text>] [--feedback <tag>]');
+      }
+      const adjudication = (values.category || values.rationale || values.feedback)
+        ? {
+            category: (values.category ?? 'accepted_risk') as 'process_violation' | 'business_defect' | 'accepted_risk',
+            rationale: values.rationale ?? values.feedback ?? 'Accepted via CLI',
+            feedbackTag: values.feedback,
+          }
+        : undefined;
+      console.log(JSON.stringify(core.acceptDelivery(taskId, runId, 'cli-owner', values.feedback, adjudication ? { adjudication } : undefined), null, 2));
+      return;
+    }
+
     if (cmd === 'backup' && (sub === 'list' || !sub)) {
       console.log(JSON.stringify(core.backups.list(), null, 2));
       return;
@@ -972,6 +1000,19 @@ async function main(): Promise<void> {
         console.log(JSON.stringify({ savedTo: resolve(values.out), filename: exported.filename, changedFiles: exported.changedFiles }, null, 2));
       } else {
         process.stdout.write(exported.patch);
+      }
+      return;
+    }
+
+    if (cmd === 'goal' && sub === 'export') {
+      const goalId = positionals[2];
+      if (!goalId) throw new Error('Usage: goal export <goalId> [--out <file>]');
+      const exported = core.goals.getFullSummaryMarkdown(goalId);
+      if (values.out) {
+        writeFileSync(values.out, exported.markdown, 'utf8');
+        console.log(JSON.stringify({ savedTo: resolve(values.out), filename: exported.filename }, null, 2));
+      } else {
+        process.stdout.write(exported.markdown);
       }
       return;
     }

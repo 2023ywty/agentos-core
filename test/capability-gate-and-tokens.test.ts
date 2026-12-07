@@ -282,20 +282,19 @@ describe('Capability Gate Enforcement, Schema v200 Defaults & Token Source Accou
       assert.match(r2.error ?? '', /blocked byte-review/i);
       assert.equal(existsSync(markerFile), false, 'Bypassing ACP must NEVER spawn for byte-review');
 
-      // 2b. Blocked on evidence-review without explicit allowDirectDiskWrite opt-in
-      const t3 = await core.submitTask({
-        projectId: proj.id,
-        title: 'Evidence-review without allowDirectDiskWrite',
-        description: 'Edit target.ts',
-        acceptanceKind: 'evidence-review',
-        harnessId: 'acp-bypass',
-      }, 'gate-t3');
-      await core.waitForIdle();
-      const r3 = core.getRun(t3.runId);
-      assert.equal(r3.state, 'failed');
-      assert.match(r3.error ?? '', /allowDirectDiskWrite=true/i);
+      // 2b. Blocked synchronously at submitTask on evidence-review without explicit T1/allowDirectDiskWrite opt-in
+      await assert.rejects(
+        () => core.submitTask({
+          projectId: proj.id,
+          title: 'Evidence-review without allowDirectDiskWrite',
+          description: 'Edit target.ts',
+          acceptanceKind: 'evidence-review',
+          harnessId: 'acp-bypass',
+        }, 'gate-t3'),
+        (err: unknown) => err instanceof CoreError && err.status === 409 && err.code === 'capability_gate_blocked',
+      );
       assert.equal(existsSync(markerFile), false, 'Bypassing ACP must NOT spawn without explicit allowDirectDiskWrite');
-      assert.ok(core.audit.list(20).some((e) => e.reason === 'capability_gate_blocked' && e.run_id === r3.id));
+      assert.ok(core.audit.list(20).some((e) => e.reason === 'capability_gate_blocked'));
 
       // 2c. Upgrade harness with allowDirectDiskWrite=true -> STILL blocked when Agent.requireApproval=true!
       core.harnesses.update('acp-bypass', 1, {
@@ -452,6 +451,36 @@ describe('Capability Gate Enforcement, Schema v200 Defaults & Token Source Accou
           agentRequireApproval: true,
         }),
         { allowed: true, writeEnforcement: 'readonly-proposal', sandboxTier: 'T0-worktree' },
+      );
+
+      // Synchronous D9 preflight on submitTask rejects measured bypass=1 harness without T1 policy
+      core.harnesses.create({
+        id: 'acp-bypass-no-t1',
+        adapterKind: 'acp',
+        name: 'Measured bypass without T1 policy',
+        binOrUrl: mockBin,
+        policy: {},
+      });
+      core.harnesses.recordCapabilities({
+        harnessId: 'acp-bypass-no-t1',
+        versionId: 'mock-acp 0.9.0',
+        env: process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux',
+        fsDelegate: false,
+        directDiskWriteBypass: true,
+        terminalDelegate: false,
+        sessionLoad: true,
+        sessionResume: true,
+        evidenceRef: 'test/cap-gate',
+      });
+      await assert.rejects(
+        () => core.submitTask({
+          projectId: proj.id,
+          title: 'Sync D9 block',
+          description: 'should fail at submit',
+          acceptanceKind: 'evidence-review',
+          harnessId: 'acp-bypass-no-t1',
+        }, 'gate-sync-d9-block'),
+        (err: unknown) => err instanceof CoreError && err.status === 409 && err.code === 'capability_gate_blocked',
       );
     } finally {
       await core.shutdown();

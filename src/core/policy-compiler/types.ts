@@ -220,7 +220,29 @@ export function validatePolicyRuleSpec(
   priority: PolicyRulePriority,
   rawSpec: unknown,
 ): PolicyRuleSpec {
-  const parsed = PolicyRuleSpecSchema.safeParse(rawSpec);
+  const expectedKind = PRIORITY_TO_KIND[priority];
+  let parsed = PolicyRuleSpecSchema.safeParse(rawSpec);
+  if (!parsed.success && rawSpec && typeof rawSpec === 'object') {
+    const obj = rawSpec as Record<string, unknown>;
+    const targetedSchema =
+      obj.kind === 'hard_guard'
+        ? PolicyHardGuardSpecSchema
+        : obj.kind === 'truth_check'
+          ? PolicyTruthCheckSpecSchema
+          : obj.kind === 'eval_case'
+            ? PolicyEvalCaseSpecSchema
+            : obj.kind === 'soft_instruction_pr'
+              ? PolicySoftInstructionSpecSchema
+              : expectedKind === 'hard_guard'
+                ? PolicyHardGuardSpecSchema
+                : expectedKind === 'truth_check'
+                  ? PolicyTruthCheckSpecSchema
+                  : expectedKind === 'eval_case'
+                    ? PolicyEvalCaseSpecSchema
+                    : PolicySoftInstructionSpecSchema;
+    const narrowed = targetedSchema.safeParse(rawSpec);
+    if (!narrowed.success) parsed = narrowed;
+  }
   if (!parsed.success) {
     const issue = parsed.error.issues
       .slice(0, 4)
@@ -229,7 +251,6 @@ export function validatePolicyRuleSpec(
     throw new CoreError(422, `Invalid policy rule spec: ${issue}`);
   }
   const spec = parsed.data as PolicyRuleSpec;
-  const expectedKind = PRIORITY_TO_KIND[priority];
   if (spec.kind !== expectedKind) {
     throw new CoreError(
       422,

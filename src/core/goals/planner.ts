@@ -121,6 +121,7 @@ export function buildPlannerPrompt(params: GenerateGoalBlueprintParams, repoCont
     '- Mark core deliverables criticality="critical" and nice-to-have / secondary deliverables criticality="optional". Avoid making critical nodes depend on optional nodes unless strictly necessary.',
     '- Prefer tier=local or tier=free harnesses (e.g. local proposal for read-only synthesis/reports, free acp for multi-file tool inspection) unless the user goal explicitly asks for a paid harness.',
     '- For kind=proposal nodes with outputMode="workspace", scopeHints MUST contain exact regular file paths (never bare directories like "src").',
+    '- For workspace nodes, optionally include lightweight checks (e.g. file_changed / file_contains); heavy verify/build commands run once after Reduce.',
     '- Choose harnessId strictly from the enabled Harnesses below (never invent IDs).',
     '- Do NOT edit any files during planning.',
     '',

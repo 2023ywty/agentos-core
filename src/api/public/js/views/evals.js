@@ -36,7 +36,8 @@ function formatRate(val) {
 function formatCostMicro(val) {
   if (val === null || val === undefined) return '未知';
   if (val === 0) return '$0';
-  return `$${(val / 1_000_000).toFixed(4)}`;
+  const sign = val < 0 ? '-' : '';
+  return `${sign}$${(Math.abs(val) / 1_000_000).toFixed(4)}`;
 }
 
 function splitBadge(split) {

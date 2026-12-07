@@ -415,18 +415,30 @@ export class ControlPlane {
       const targetHarnessId = input.harnessId ?? agent?.defaultHarnessId;
       if (targetHarnessId && !agent?.requireApproval) {
         const harness = this.harnesses.current(targetHarnessId);
-        if (
-          harness.enabled
-          && harness.policy.requireClientWriteFence !== true
-          && (
-            harness.policy.sandboxMode === 'container'
-            || harness.policy.allowDirectDiskWrite === true
-            || harness.policy.allowUnmeasured === true
-          )
-        ) {
+        if (harness.enabled && harness.adapterKind !== 'proposal' && harness.adapterKind !== 'fake') {
           const caps = this.harnesses.listCapabilities(harness.harnessId);
+          const measuredRows = caps.filter((c) => c.measured);
+          const measuredBypass = measuredRows.length > 0 && measuredRows.every((c) => c.directDiskWriteBypass || !c.fsDelegate);
+          if ((agent?.requireApproval || harness.policy.requireClientWriteFence === true) && measuredBypass) {
+            this.audit.denied('runtime', 'submit_task', 'capability_gate_blocked');
+            throw new CoreError(
+              409,
+              `Capability gate blocked ${harness.harnessId}: requires measured client write fencing (fs_delegate=1, direct_disk_write_bypass=0).`,
+              'capability_gate_blocked',
+              'capability_gate_blocked',
+            );
+          }
           const hint = isT1RequiredByHint(harness, caps);
           if (hint.required) {
+            if (measuredBypass && harness.policy.sandboxMode !== 'container' && harness.policy.allowDirectDiskWrite !== true) {
+              this.audit.denied('runtime', 'submit_task', 'capability_gate_blocked');
+              throw new CoreError(
+                409,
+                `Capability gate blocked ${harness.harnessId} (${hint.reason}): harness bypasses client write fencing. Set policy.sandboxMode='container' (or policy.allowDirectDiskWrite=true) to run inside T1 Docker.`,
+                'capability_gate_blocked',
+                'capability_gate_blocked',
+              );
+            }
             const spec = resolveHarnessContainerSpec(harness);
             const health = await this.sandbox.checkT1Health([spec.image], { fresh: true });
             if (!health.available) {
