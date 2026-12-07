@@ -1,19 +1,19 @@
-# AgentOS Core 使用说明（完整用户指南）
+# AgentOS Core 使用说明（完整用户指南 · `v2.0.0`）
 
-> **AgentOS Core** 是一个**本地优先（Local-First）**的多 Agent / 多 Harness 控制面与工作台，适用于在 Windows（及 macOS / Linux）本机统一编排、隔离执行、人类审批、横向评估和版本化交付多个 AI 编程助手（如 DeepSeek `dsh`、腾讯 `CodeBuddy`、自定义 ACP CLI 或 OpenAI / DeepSeek 兼容 HTTP API）。
+> **AgentOS Core** 是一个**本地优先（Local-First）**的多 Agent / 多 Harness 控制面与工作台，适用于在 Windows（及 macOS / Linux）本机统一编排、双层隔离执行（`T0` Worktree / `T1` Docker）、诚实真值与异构盲审、人类审批、多次重复回归评估、制度规则编译和版本化交付多个 AI 编程助手（如 DeepSeek `dsh`、腾讯 `CodeBuddy`、**Antigravity CLI `agy acp`**、Codex / Claude Code / Gemini / OpenCode ACP，或本机 Ollama / DeepSeek HTTP API）。
 >
-> 本文档面向**本机日常使用者**以及 **Fork / Clone 本仓库的新用户**，从零环境安装到常驻运维、飞书远程审批与回归评估集（Eval Bench）全部给出可直接复制执行的步骤。
+> 本文档面向**本机日常使用者**以及 **Fork / Clone 本仓库的新用户**，从零环境安装到 `T1` 容器沙箱、常驻运维、飞书远程审批、Eval Bench 回归评估与 `PolicyCompiler` 制度复利全部给出可直接复制执行的步骤。
 
 ---
 
 ## 目录
 
 1. [核心概念（3 分钟看懂）](#1-核心概念3-分钟看懂)
-2. [环境要求与从零安装](#2-环境要求与从零安装)
+2. [环境要求、从零安装与 CLI / T1 沙箱准备](#2-环境要求从零安装与-cli--t1-沙箱准备)
 3. [5 分钟快速上手](#3-5-分钟快速上手)
 4. [Windows 常驻后台、系统托盘与 CLI 自动代理](#4-windows-常驻后台系统托盘与-cli-自动代理)
-5. [Web Workbench 七大工作区指南](#5-web-workbench-七大工作区指南)
-6. [评估与回归基准集（Eval Bench）实战](#6-评估与回归基准集eval-bench实战)
+5. [Web Workbench 九大工作区指南](#5-web-workbench-九大工作区指南)
+6. [真值门禁、Eval Bench 与制度编译器（PolicyCompiler）](#6-真值门禁eval-bench-与制度编译器policycompiler)
 7. [飞书远程审批与通知接入（免公网域名）](#7-飞书远程审批与通知接入免公网域名)
 8. [Worktree 自动 GC 与磁盘水位运维](#8-worktree-自动-gc-与磁盘水位运维)
 9. [完整 CLI 命令速查表](#9-完整-cli-命令速查表)
@@ -32,18 +32,21 @@ AgentOS Core **本身不是单个 LLM CLI**，而是架在多个编程 Agent 之
 | **Harness（执行器）** | 底层工具适配器，支持 3 种协议：`acp`（ACP stdio CLI）、`proposal`（只读 HTTP Responses / Chat Completions API）、`fake`（单测确定性模拟器） | 用统一控制面同时驱动多家模型与 CLI，配置版本化且**只存环境变量名，绝不落盘密钥** |
 | **Capability Gate（能力闸门）** | 针对每个 `(harness_id, version_id, env)` 的实测能力矩阵（`harness_capabilities`） | 坚持 **fail-closed（未实测即拒绝）**；实测区分哪些 Harness 真走客户端文件围栏（`fs_delegate=1`），哪些绕过围栏直接写盘（`direct_disk_write_bypass=1`） |
 | **Agent（智能体）** | 绑定在项目下的版本化角色配置（系统指令 + 默认 Harness + Git 已提交的 Skills） | 沉淀可复用的团队角色与技能包（`.agents/skills/<name>/SKILL.md`，按 `blobSha` 锁定） |
-| **两种验收级别** | `byte-review`（落盘前必须人工逐字节审批提案）vs `evidence-review`（在隔离 worktree 内自动执行，事后按 Diff 与宿主实证验收） | 文档/配置/高敏修改走 `byte-review`；常规编码/测试走 `evidence-review` |
-| **Git Tree 账本** | 每次检查点与完成快照都固化为源仓 `.git` 内的不可变 `tree_sha` 与 `refs/agentos/ckpt/<runId>/<seq>` | 任意时刻可查看 Diff、导出 `.patch`、原子推送到新隔离分支 `apply-branch`，或从任意历史检查点时间旅行分叉 |
+| **三种交付模式** | `byte-review`（落盘前人工逐字节审批提案）、`evidence-review`（隔离执行后按 Diff 与宿主实证验收）、`artifact`（只读 Markdown 报告，默认跑路径与原文引用核查） | 文档/高敏配置走 `byte-review`；常规编码走 `evidence-review`；调研/分析走 `artifact` |
+| **双层隔离（T0 / T1）** | `T0-worktree`（目录隔离 + `fs_delegate`）vs `T1-container`（Docker/WSL2 只读根、非 root、`safe-tar` 同步；Verifier 严格 `--network none`） | 决策 `D9` 强制所有 `bypass=1` 执行器（如 `dsh`）跑在 `T1`，Docker 未启动一律 `fail-closed` 拒跑 |
+| **Git Tree 账本 & `.blobs/`** | 检查点与完成快照固化为不可变 `tree_sha` 与 `refs/agentos/ckpt/<runId>/<seq>`；大事件与原始轨迹外置 `.blobs/<sha256>.txt`（读取重哈希） | 随时 Diff、导出 `.patch`、原子推隔离分支 `apply-branch`、时间旅行分叉，并为 `PolicyCompiler` 提供原始轨迹燃料 |
+| **PolicyCompiler（制度编译器）** | 将失败 Run 与人工拒绝的原始轨迹编译为 `P1–P4` `PolicyRule`，经 `byte-review` 与哈希绑定回放门禁生效 | 把单次踩坑沉淀为可证伪、可回滚、可代谢的长期团队规则（`D10` / `D11`） |
 
 ---
 
-## 2. 环境要求与从零安装
+## 2. 环境要求、从零安装与 CLI / T1 沙箱准备
 
 ### 2.1 基础环境要求
 
 - **操作系统**：Windows 10 / 11（完整实测支持，含无窗口后台常驻、系统托盘与开机自启；核心服务与 CLI 同样兼容 macOS / Linux）
 - **Node.js**：`>= 22.16`（推荐 Node 22 LTS 或 Node 24/26，直接使用内置 `node:sqlite`，**无需安装 Python / Visual Studio C++ 构建工具**）
-- **Git**：`>= 2.38`（确保 `git` 已在 `PATH` 中）
+- **Git**：`>= 2.38`（确保 `git` 已在 `PATH` 中，支持 `git merge-tree --write-tree`）
+- **Docker Desktop（Linux 容器）或 WSL2 Docker**（可选；仅运行 `bypass=1` 执行器如 `dsh-v41-flash` 或启用 `T1` 断网 Verifier 时必需）
 
 验证本机版本（Windows PowerShell）：
 
@@ -63,12 +66,12 @@ cd agentos-core
 # 安装核心依赖（仅 4 个轻量运行依赖：croner、dotenv、ws、zod）
 & npm.cmd ci
 
-# 类型检查 + 编译 + 运行全部 17 套自动化测试（零外网依赖，约 40 秒）
+# 类型检查 + 编译 + 运行全部 22 套自动化测试（约 40 秒；若 Docker 未启动则自动跳过 1 项 live Docker 用例）
 & npm.cmd run typecheck
 & npm.cmd test
 ```
 
-看到 `pass 51 / fail 0` 即表示核心底座在你的机器上完全就绪。
+看到 `fail 0`（共 `76` 项用例：Docker 运行时全过 `76`，未启动时 `75 pass / 1 skipped`）即表示核心底座完全就绪。
 
 ### 2.3 配置环境变量（`.env`）
 
@@ -91,11 +94,12 @@ LOCAL_OLLAMA_API_KEY=ollama
 LOCAL_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1/chat/completions
 LOCAL_OLLAMA_MODEL=qwen3.5-4b-q6
 
-# 3) 可选：接入其他第三方 CLI 时按需配置（通常原生 CLI 自己维护登录态）
+# 3) 可选：接入外部 ACP CLI 时按需配置（Antigravity / Gemini / Claude / Codex 通常使用原生 CLI 登录态）
+GEMINI_API_KEY=
 ANTHROPIC_API_KEY=
 OPENAI_API_KEY=
 
-# 3) 可选：飞书审批与通知通道（使用长连接，内网即可，无需公网 HTTPS 域名；详见第 7 节）
+# 4) 可选：飞书审批与通知通道（使用长连接，内网即可，无需公网 HTTPS 域名；详见第 7 节）
 FEISHU_APP_ID=
 FEISHU_APP_SECRET=
 FEISHU_RECEIVE_ID=
@@ -104,6 +108,9 @@ FEISHU_ALLOWED_OPEN_IDS=
 # 仅在启用公网 HTTP Webhook 兜底时需要：
 FEISHU_VERIFICATION_TOKEN=
 FEISHU_ENCRYPT_KEY=
+
+# 5) 可选：Windows 下使用 WSL2 Docker 引擎（替代 Docker Desktop）
+AGENTOS_DOCKER_WSL_DISTRO=
 ```
 
 ### 2.4 安装国产 ACP 工具链（可选，推荐）
@@ -117,8 +124,43 @@ New-Item -ItemType Directory -Path .tools -Force | Out-Null
 
 - **DeepSeek `dsh`**：读取 `.env` 中的 `DEEPSEEK_API_KEY`，无需单独登录。
 - **腾讯 `codebuddy`**：首次使用需运行一次 `.tools\node_modules\.bin\codebuddy.cmd` 完成本机账号登录（默认免费档 `hy4flash-free` 即可实测）。
-- **只用 HTTP Proposal 模式**：如果你暂时不想安装任何本地 CLI，只需配置 `DEEPSEEK_API_KEY` 即可直接使用 `deepseek-proposal-flash`（纯 HTTP 只读提案模式）。
+- **只用 HTTP Proposal 模式**：如果你暂时不想安装任何本地 CLI，只需配置 `DEEPSEEK_API_KEY` 或启动本机 **Ollama** 即可直接使用 `deepseek-proposal-flash` / `local-qwen35-4b`（纯 HTTP 只读提案模式）。
 - **接入你自己的其他 ACP CLI / HTTP API**：在 Web Workbench 的 **Harness Studio** 或用 `harness add` 手动注册即可，完全不绑定上述工具。
+
+### 2.5 接入更多 ACP CLI（Antigravity `agy` / Codex / Claude Code / Gemini / OpenCode）
+
+`agentos-core` 按决策 `D8` 保持 4 套内置预设精简，但因为内核原生支持 **ACP stdio JSON-RPC**，主流编程 CLI 均可零改动接入：
+
+| 工具 | 安装方式 | 注册命令（`harness add`） | 关键说明与 `modelFamily` |
+| --- | --- | --- | --- |
+| **Antigravity CLI (`agy`)** | `irm https://antigravity.google/cli/install.ps1 \| iex` | `--id antigravity-agy --kind acp --name "Antigravity CLI (agy)" --bin agy --args acp` | 原生 `agy acp`；自动复用登录态或 `agy acp --login` / `GEMINI_API_KEY`。支持 `policy.model`（如 `gemini-4-hydrogen`）与 `policy.acpConfigOptions`（如 `{ "thought_level": "medium" }`）。`modelFamily: "gemini"` |
+| **OpenAI Codex** | `& npm.cmd --prefix .tools install @agentclientprotocol/codex-acp` | `--id codex-acp --kind acp --name "OpenAI Codex (ACP)" --bin .tools\node_modules\.bin\codex-acp.cmd` | 复用 `~/.codex/auth.json` 登录态（或 `OPENAI_API_KEY`）。`modelFamily: "openai"` |
+| **Claude Code** | `& npm.cmd --prefix .tools install @agentclientprotocol/claude-agent-acp` | `--id claude-acp --kind acp --name "Claude Code (ACP)" --bin .tools\node_modules\.bin\claude-agent-acp.cmd` | 若本机装有代理/出口守卫（如 `claude-guard`），**切勿绕过**；请先切换到合规线路再探针与运行。`modelFamily: "claude"` |
+| **Gemini CLI** | `& npm.cmd --prefix .tools install @google/gemini-cli` | `--id gemini-cli --kind acp --name "Gemini CLI (ACP)" --bin .tools\node_modules\.bin\gemini.cmd --args --experimental-acp` | 支持 Google 账号登录或 `GEMINI_API_KEY`。`modelFamily: "gemini"` |
+| **OpenCode** | `& npm.cmd --prefix .tools install opencode-ai` | `--id opencode-acp --kind acp --name "OpenCode (ACP)" --bin .tools\node_modules\.bin\opencode.cmd --args acp` | 多模型自带 Key，原生 `opencode acp`。按实际后端填 `modelFamily` |
+| **本机 Ollama 其他模型** | `ollama pull <model>`（例如已有 `qwen3.5-9b-q6`） | `--id local-qwen35-9b --kind proposal --name "Local Qwen3.5 9B" --bin http://127.0.0.1:11434/v1/chat/completions --env-refs LOCAL_OLLAMA_API_KEY` | 注册后在 Harness Studio 设置 `model: "qwen3.5-9b-q6"`、`modelFamily: "qwen"`、`stream: true`、`timeoutMs: 0`、`idleTimeoutMs: 480000` |
+
+> **注册后必做两步**：
+> 1. 在 **Harness Studio** 补全该 Harness 的 `modelFamily`（供 Tier 2 异构盲审校验互斥）与 `pricingTier` / 单价；
+> 2. 运行 `& npm.cmd run agentos -- harness probe <harnessId>` 实测能力。若实测结果为 `direct_disk_write_bypass=1`，受决策 `D9` 约束，必须配置 `sandboxMode: "container"` 并启动 Docker 引擎才能执行 `evidence-review` 任务。
+
+### 2.6 构建 `T1` Docker / WSL2 沙箱镜像（运行 `dsh` 等 `bypass=1` 执行器必需）
+
+1. 启动 **Docker Desktop**（确认为 **Linux containers** 模式），或启动已安装 Docker 的 WSL2 发行版（如 `Ubuntu`）。
+2. 构建两枚最小非 root 镜像（`agentos-t1-verifier:v1` 与 `agentos-t1-dsh:v1`）：
+
+```powershell
+# 原生 Docker Desktop
+& npm.cmd run sandbox:build
+
+# 或指定国内 apt / npm 镜像源（推荐代理环境下防 deb.debian.org 502）与可选 WSL2 发行版
+& npm.cmd run agentos -- sandbox build --image all --apt-mirror mirrors.aliyun.com --registry https://registry.npmmirror.com
+
+# 验证引擎与镜像状态
+& npm.cmd run agentos -- sandbox status
+```
+
+> `agentos-t1-verifier:v1` 每次运行强制 `--network none` 且不注入任何 `envRefs`；`agentos-t1-dsh:v1` 基于 `node:24-bookworm-slim`（满足 `@deepseek-ai/dsh` `Node >= 24.9` 要求）。
 
 ---
 
@@ -157,7 +199,7 @@ AgentOS Workbench: http://127.0.0.1:8765/#access=<一次性随机访问令牌>
 ```
 
 这一步会：
-1. 幂等注册 `dsh-v41-flash`、`codebuddy-hy4-flash`、`deepseek-proposal-flash` 三套预设（只存环境变量名，不存密钥）；
+1. 幂等注册 **`local-qwen35-4b`、`codebuddy-hy4-flash`、`dsh-v41-flash`、`deepseek-proposal-flash`** 四套预设（只存环境变量名，不存密钥；其中 `dsh-v41-flash` 默认配置 `sandboxMode: "container"` / `agentos-t1-dsh:v1`）；
 2. 在隔离临时目录内真跑在线探针，实测并落盘每个工具在当前系统（`win32`）上的 `fs_delegate`、`direct_disk_write_bypass`、`session_load` 等真实能力（探针 JSONL 证据自动落盘在 `<dataDir>/probe-artifacts/`）。
 
 > **为什么必须先探针？** AgentOS Core 默认 **fail-closed**：没有当前版本与平台实测记录的 Harness 在启动子进程前会被直接拦截（`422/409 capability_unmeasured`），绝不靠猜测放行。
@@ -237,11 +279,13 @@ AgentOS Core 内置零依赖 Windows 常驻方案，适合 7×24 挂机跑定时
 
 ```text
 <dataDir>/
-├── agentos.sqlite          # SQLite STRICT + WAL 主状态库（28 张表，Schema v4）
+├── agentos.sqlite          # SQLite STRICT + WAL 主状态库（36 张表，Schema v203）
 ├── storage-lock.sqlite     # 独占进程锁（防双开写坏库）
+├── .blobs/                 # 内容寻址 SHA-256 大载荷与原始轨迹仓（<sha256>.txt，读取重哈希）
+├── backups/                # 在线快照备份（formatVersion: 2，含 VACUUM INTO 库 + blobs/ + 清单）
 ├── daemon-state.json       # 运行元数据（PID / 端口 / instanceId，不含任何密钥）
 ├── daemon.token            # 访问令牌（0600 权限，永不写入日志）
-├── daemon-config.json      # 持久化启动参数（--allow / --port / --env-file 等）
+├── daemon-config.json      # 持久化启动参数（--allow / --port / --env-file / --wsl 等）
 ├── logs/
 │   ├── agentos.log         # 进程内轮转日志（单文件 5 MiB × 最多 5 份，自动脱敏凭据）
 │   └── agentos.log.1..5
@@ -251,7 +295,7 @@ AgentOS Core 内置零依赖 Windows 常驻方案，适合 7×24 挂机跑定时
 
 ### 4.3 CLI 自动代理（常驻与命令行无缝共存）
 
-只要本机 `<dataDir>` 对应的 Daemon 正在运行，**所有业务 CLI 命令**（`status`、`init-presets`、`feishu`、`project`、`harness`、`agent`、`task`、`approval`、`run`、`eval`、`worktree`）都会在打开 SQLite **之前**：
+只要本机 `<dataDir>` 对应的 Daemon 正在运行，**所有业务 CLI 命令**（`status`、`digest`、`init-presets`、`feishu`、`project`、`harness`、`agent`、`task`、`approval`、`run`、`goal`、`eval`、`policy`、`backup`、`worktree`、`sandbox`）都会在打开 SQLite **之前**：
 1. 读取 `daemon-state.json` 与 `daemon.token`；
 2. 严格校验 `origin` 必须为本机回环地址（`127.0.0.1` / `localhost` / `[::1]`）、PID 存活，且 `GET /api/v1/health` 返回的 `instanceId` 与状态文件一致；
 3. 验证通过后自动携带 `Authorization: Bearer <token>` 通过本机 HTTP REST 转发，**彻底避免与常驻 Daemon 争抢 `storage-lock.sqlite`**。
@@ -265,42 +309,55 @@ AgentOS Core 内置零依赖 Windows 常驻方案，适合 7×24 挂机跑定时
 
 ---
 
-## 5. Web Workbench 七大工作区指南
+## 5. Web Workbench 九大工作区指南
 
-Workbench 为**零构建、严格 CSP** 原生 ES 模块应用，通过 WebSocket 实时同步事件流。
+Workbench 为**零构建、严格 CSP** 原生 ES 模块应用（23 个模块），通过 WebSocket 实时同步事件流。
 
 1. **工作台（Workbench）**：
-   - 按项目与状态（全部 / 待处理 / 运行中 / 已完成）筛选任务；
-   - 查看每个 Run 的着色 Diff、检查点时间线、`.gitignore` 污染警告与围栏状态；
-   - 支持**时间旅行分叉**（从任意历史 Checkpoint 开出新分支或换用另一 Harness 续跑）；
-   - 支持**多路 Fork-Run 实验对比**：同一任务克隆给多个 Harness 并行执行，同口径 Token 汇总对比，**跨口径（`provider-usage` vs `context-delta`）自动显示 `—`** 避免拿苹果比橘子；
+   - 按项目与状态（全部 / 待处理 / 运行中 / 已完成）筛选任务，查看绿灯静默池与一键批量验收；
+   - 查看每个 Run 的着色 Diff、检查点时间线、Tier 1 真值结果、Tier 2 异构盲审发现与负面范围声明（`negativeScope`）、`.blobs/` 停机交接单、不可变裁决记录与围栏/沙箱层级（`T0-worktree` / `T1-container`）；
+   - 支持**时间旅行分叉**与**多路 Fork-Run 实验对比**，严格区分 `provider-usage` 与 `context-delta`（缺失指标显示 `unknown` 而非 `0`）；
    - 验收交付后可一键下载 `.patch` 或 `apply-branch` 推送隔离分支。
-2. **决策中心（Decision Center）**：
+2. **目标团队（Goals）**：
+   - SVG DAG 拓扑看板，支持自动规划（`local → free → paid`）、手动微调节点依赖、`workspace`/`artifact` 与 `critical`/`optional`；
+   - 内置 **6 合 1 节点恢复工具箱**、增量 3-way **Reduce 合并与冲突解决面板**、语义冲突手动 `fix-truth` 与全文 `summary.md` 导出。
+3. **决策中心（Decision Center）**：
    - 集中处理所有待审批的 `proposal_write`（落盘提案）与 `tool_call`（工具提权 / 外部副作用）；
-   - 高亮提示 `external-effect`、精确核对 `subject_digest`、实时展示过期倒计时，并可在拒绝或批准时打上 `feedback_tag`（如 `scope-drift`、`wrong-edit`、`unsafe-command`）沉淀后续回归用例。
-3. **Harness Studio**：
-   - 查看所有版本化 Harness 配置与按平台区分的实测能力矩阵；
-   - 一键初始化国产预设，或对单个 Harness 触发「在线实测探针」实时刷新 `fs_delegate` / `direct_disk_write_bypass` / `session_load` 状态；
-   - 可手动注册任意自定义 ACP CLI 或 OpenAI / DeepSeek 兼容 HTTP Proposal 接口。
-4. **Agent Studio**：
+   - 高亮提示 `external-effect`、精确核对 `subject_digest`、实时展示过期倒计时，并可在拒绝或批准时打上 `feedback_tag`（如 `scope-drift`、`wrong-edit`、`unsafe-command`），作为后续 Eval 与 `PolicyCompiler` 燃料。
+4. **Harness Studio**：
+   - 查看所有版本化 Harness 配置（含 `modelFamily`、档位、单价、`T0`/`T1` 隔离策略）与按平台区分的实测能力矩阵；
+   - 一键初始化内置预设、触发「在线实测探针」，或手动注册自定义 ACP CLI（如 `agy acp`、`codex-acp`）与 HTTP Proposal 接口。
+5. **Agent Studio**：
    - 为项目创建版本化 Agent（角色说明、默认 Harness、审批偏好）；
-   - 自动扫描项目 Git `HEAD` 中已提交的 Skills（`.agents/skills/<name>/SKILL.md`、`.claude/`、`.codex/`、`.opencode/`，刻意忽略未提交的本地脏文件），预览并按 `blobSha` 锁定绑定。
-5. **项目与定时（Projects & Schedules）**：
-   - 注册/重命名已授权 Git 项目；
-   - 配置 `Cron`、`Interval` 或 `Once` 定时任务，支持暂停、恢复与立即手动触发，重启后自动区分宽限期内应补跑与停机漏跑。
-6. **评估基准（Eval Bench）**：
-   - 详见下方 [第 6 节](#6-评估与回归基准集eval-bench实战)。
-7. **审计与状态（Audit & Status）**：
-   - 实时查看运行平台、并发槽占用、注册适配器、数据目录；
+   - 自动扫描项目 Git `HEAD` 中已提交的 Skills（`.agents/skills/<name>/SKILL.md`、`.claude/`、`.codex/`、`.opencode/`），预览并按 `blobSha` 锁定绑定。
+6. **项目与定时（Projects & Schedules）**：
+   - 注册/重命名已授权 Git 项目，编辑 **`truth_profile_json`**（Tier 1 检查项、`sensitivePaths`、`protectedTestPaths`、`blindReview` 异构盲审策略、`verifierSandbox` 断网容器配置与 `notifyMode`）；
+   - 配置 `Cron`、`Interval` 或 `Once` 定时任务，支持暂停、恢复与立即手动触发。
+7. **评估基准（Eval Bench）**：
+   - 详见下方 [第 6 节](#6-真值门禁eval-bench-与制度编译器policycompiler)，支持 `--repeat 1..5`、`pass@1` / `pass-all@N` / `flaky`、`dev/val` 拆分与跨批次 `compare`。
+8. **制度编译器（PolicyCompiler）**：
+   - 从失败 Run / 人工拒绝的 `.blobs/` 原始轨迹一键 AI 起草或手工起草 `P1–P4` `PolicyRule`，执行反事实回放、哈希绑定 `byte-review` 激活、一键回滚与代谢退役（`policy_rule_events` 只追加留痕）。
+9. **审计与状态（Audit & Status）**：
+   - 实时查看运行平台、并发槽占用、注册适配器、数据目录与 **`T1` Docker/WSL2 沙箱就绪度**（含残留容器 GC）；
    - **飞书通道面板**：查看长连接状态、绑定推送目标、一键补发 Outbox；
-   - **存储与 Worktree 运维面板**：查看 Worktree / SQLite / 日志磁盘水位、配置保留策略、dry-run 预览与一键清理；
-   - **安全拒绝审计日志（`security_audit`）**：完整追溯所有鉴权失败、越权路径、围栏冲突与能力闸门拦截记录。
+   - **存储、备份与 Worktree 运维面板**：查看 Worktree / SQLite / `.blobs/` / 日志水位、创建/校验 **`backup v2`** 快照、dry-run 预览与一键 GC；
+   - **安全拒绝审计日志（`security_audit`）**：完整追溯所有鉴权失败、越权路径、围栏冲突与能力/`D9` 沙箱拦截记录。
 
 ---
 
-## 6. 评估与回归基准集（Eval Bench）实战
+## 6. 真值门禁、Eval Bench 与制度编译器（PolicyCompiler）
 
-Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试集**，在同一冻结 `base_sha` 上横向对比不同 Harness、模型或 Agent 版本的真实通过率、耗时与同口径 Token 成本。
+### 6.0 诚实 `green`、Artifact 核查与 Tier 2 异构盲审（`v2.0-b`）
+
+- **零空心绿灯（D4）**：未配置任何独立 Tier 1 检查且未跑盲审的 Run 最高判 **`amber`**（`unverified_no_checks`）。
+- **`artifact` 只读报告默认核查**：自动提取 Markdown 报告引用的仓库路径与代码片段，执行 `artifact_paths_exist` 与 `artifact_quotes_match`；无幻觉引用才允许 `green`。
+- **测试防篡改（D6）**：在项目真值配置 `protectedTestPaths`（如 `["test/", "**/*.test.*"]`）；改动或删除既有测试文件时打 **`amber`（`test_files_modified`）**，新增测试文件不受影响。
+- **Tier 2 异构盲审（D5）**：在 `truth_profile_json.blindReview` 开启（推荐 `trigger: "sensitive_or_goal"`、`maxReviewRounds: 1`）。系统强制审校者与作者 **`modelFamily` 互斥**（因此请务必为每个 Harness 填写 `modelFamily`），若找不到异构执行器会诚实标为 `same_model_family`（`amber`）而非假通过。
+- **不可变裁决**：放行、豁免 `amber`/`red` 或验收 Goal 时，原因与处置写入只追加 `run_adjudications` 表（SQLite 触发器禁止篡改）。
+
+---
+
+Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试集**，在同一冻结 `base_sha` 上横向对比不同 Harness、模型或 Agent 版本的真实通过率、稳定性（`repeat=1..5`）、耗时与同口径 Token 成本。
 
 ### 6.1 六类宿主确定性检查（Checks）
 
@@ -363,13 +420,18 @@ Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试�
   --name "TS 回归评估集" `
   --file "$env:TEMP\eval-cases.json"
 
-# 2) 跨双 Harness 并行回放并等待最终报告
+# 2) 跨双 Harness 重复 3 次回放（仅跑 development 拆分集，保留 validation 做 holdout）并等待报告
 & npm.cmd run agentos -- eval run <suiteId> `
   --variants dsh-v41-flash,codebuddy-hy4-flash `
+  --repeat 3 `
+  --split development `
   --max-slots 2 `
   --wait
 
-# 3) 随时查询报告或取消卡在待审批中的运行批次
+# 3) 对比两次批次（含 pass@1 / pass-all@N / flaky / input_fingerprint 一致性与成本差分）
+& npm.cmd run agentos -- eval compare --baseline <batchA> --candidate <batchB>
+
+# 4) 随时查询报告或取消卡在待审批中的运行批次
 & npm.cmd run agentos -- eval report <batchId>
 & npm.cmd run agentos -- eval cancel <batchId>
 ```
@@ -380,6 +442,27 @@ Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试�
 - 系统自动读取历史任务的 `approvals.feedback_tag`、真实 Diff 与 `scopePaths`；
 - 对曾被标为 `scope-drift` 的任务自动生成 `paths_within_scope` 回归断言；
 - 若历史任务既无有效 Diff 也无明确作用域线索且未显式传入 `checks`，接口会 **fail-closed 返回 `422`** 要求显式给出检查项，绝不静默塞入无意义的空判据。
+
+### 6.4 制度编译器（PolicyCompiler · `D10` / `D11`）实战
+
+当某次 Run 触发真值失败、越界修改或被人工拒绝时，可通过 **制度编译器** 把教训沉淀为受控规则：
+
+```powershell
+# 1) 默认 AI 从 .blobs/ 原始轨迹起草 P1-P4 draft 规则（也可用 --mode manual --file rule.json）
+& npm.cmd run agentos -- policy draft --project <projectId> --mode ai --run <runId>
+
+# 2) 用历史 Run 做反事实回放检查（验证规则是否命中问题且无明显误报）
+& npm.cmd run agentos -- policy counterfactual <ruleId> --run <runId>
+
+# 3) 人工 byte-review 激活（必须核对 64 位 SHA；有 Eval 用例时传 --receipt，冷启动零用例传 --waiver-reason）
+& npm.cmd run agentos -- policy activate <ruleId> --sha <64hex> --receipt receipt.json
+# 或冷启动豁免（D11）：
+& npm.cmd run agentos -- policy activate <ruleId> --sha <64hex> --waiver-reason "新项目尚无回归用例，人工复核放行"
+
+# 4) 规则代谢：误报一键回滚 / 已被单测覆盖时退役
+& npm.cmd run agentos -- policy rollback <ruleId> --reason "对重构 PR 误报" --restore-previous
+& npm.cmd run agentos -- policy retire <ruleId> --reason "已固化到 npm test"
+```
 
 ---
 
@@ -477,10 +560,10 @@ AgentOS Core 内置零依赖原生 `pbbp2` WebSocket 长连接客户端，**只�
 
 ```text
 # 服务与常驻管理
-serve [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu]
-daemon start [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--no-feishu] [--open] [--tray]
+serve [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--wsl <distro>] [--no-feishu]
+daemon start [--allow <root> ...] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--wsl <distro>] [--no-feishu] [--open] [--tray]
 daemon stop [--force]
-daemon restart [--allow <root> ...] [--port 8765] [--env-file .env] [--no-feishu] [--force]
+daemon restart [--allow <root> ...] [--port 8765] [--env-file .env] [--wsl <distro>] [--no-feishu] [--force]
 daemon status
 daemon logs [--lines 100] [--follow]
 daemon url
@@ -495,10 +578,15 @@ backup [list|create|verify <id>|restore <id> [--out <dir>]]
 worktree status
 worktree gc [--dry-run] [--all] [--include-review]
 worktree config [--auto on|off] [--retention-hours <h>] [--interval-minutes <m>] [--orphan-cooldown <m>] [--warn-disk-mb <mb>]
+sandbox status [--wsl <distro>]
+sandbox gc [--dry-run] [--wsl <distro>]
+sandbox build [--image all|dsh|verifier] [--wsl <distro>] [--registry <url>] [--apt-mirror <host>] [--dsh-version <ver>] [--node-image <img>]
 
 # 预设、项目、Harness 与 Agent
 init-presets [--force] [--probe] [--only id1,id2] [--timeout <ms>]
 project add <absPath> [--allow <root> ...] [--name <name>]
+project truth-get <projectId>
+project truth-set <projectId> --version <v> --file <profile.json|->
 harness add --kind <acp|proposal|fake> --name <name> --bin <binOrUrl> [--id <id>] [--args a,b] [--env-refs KEY]
 harness probe <harnessId> [--timeout <ms>]
 agent add --project <id> --name <name> --harness <id> [--instructions <text>]
@@ -530,11 +618,20 @@ goal verify <goalId>
 goal accept <goalId>
 goal stop <goalId>
 
-# 评估基准（Eval Bench）
+# 评估基准（Eval Bench · v2.0-d）
 eval suite-create --project <id> --name <name> --file <cases.json>
-eval run <suiteId> --variants h1,h2 [--max-slots 1|2] [--wait] [--timeout <ms>]
+eval run <suiteId> --variants h1,h2 [--repeat 1..5] [--split all|development|validation] [--max-slots 1|2] [--wait] [--timeout <ms>]
+eval compare --baseline <batchId> --candidate <batchId>
 eval report <batchId>
 eval cancel <batchId>
+
+# 制度编译器（PolicyCompiler · v2.0-d）
+policy list [--project <id>] [--state <state>] [--priority P1|P2|P3|P4]
+policy draft --project <id> [--mode ai|manual] [--run <id>] [--task <id>] [--harness <id>] [--file <rule.json>]
+policy counterfactual <ruleId> [--run <id>]
+policy activate <ruleId> --sha <64hex> [--receipt <file.json> | --waiver-reason <text>] [--actor <name>]
+policy rollback <ruleId> --reason <text> [--restore-previous] [--actor <name>]
+policy retire <ruleId> --reason <text> [--actor <name>]
 
 # 飞书通道（私聊支持 /bind /status /todos /goals /digest /approve /reject）
 feishu status
@@ -562,24 +659,27 @@ feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test]
 & npm.cmd run agentos -- backup restore <snapshotId> --out D:\Backups\agentos-restored
 ```
 
-> `backup restore` 基于 `VACUUM INTO` 与 SHA-256 清单校验，**强制要求恢复到独立空目录**，拒绝覆盖活跃运行库。
+> `backup create` 生成 **`formatVersion: 2`** 快照，包含 `VACUUM INTO` 主库、完整 `.blobs/` 外置归档与 SHA-256 清单；`backup restore` **强制要求恢复到独立空目录**，拒绝覆盖活跃运行库。
 
 ---
 
 ## 10. 安全模型、隔离边界与必读声明
 
-使用或二次开发前，请务必了解当前 `v1.2-a` 架构的真实安全边界：
+使用或二次开发前，请务必了解当前 `v2.0.0` 架构的真实安全边界：
 
 1. **单机单所有者（Owner-Only）信任模型**：
    - 控制面默认绑定 `127.0.0.1` 并强制 Bearer Token / `HttpOnly; SameSite=Strict` Cookie 鉴权，**切勿直接通过反向代理裸露到公网或多人共享环境**。
-2. **Git Worktree 的隔离范围（非常重要）**：
-   - `git worktree` **仅隔离代码工作目录**，**不隔离网络访问、`$HOME` 用户目录、环境变量或宿主机操作系统状态**；
-   - Eval Bench 的 `command` 评分器会执行用例中持久化的本机命令；单人本机可控，但如果要演进到多人协作场景，**必须先引入显式命令白名单与容器/OS 级沙箱**。
-3. **诚实的能力闸门（Bypass 透明化）**：
-   - 如 `dsh-v41-flash` 经实测不走客户端 `fs/*` 委托（`direct_disk_write_bypass=1`），控制面会**永久禁止它运行 `byte-review` 和要求强围栏的任务**；只有在显式配置 `allowDirectDiskWrite: true` 后才允许跑 `evidence-review`，且每次 Run 都会如实标记 `write_enforcement='worktree-only-unverified'` 并在 UI 显式警示。
-4. **密钥与日志隔离**：
-   - 数据库 `harnesses` 表只存环境变量名（如 `DEEPSEEK_API_KEY`），绝不存明文密钥；
-   - 轮转日志自动脱敏 `#access=`、`Bearer`、`sk-` 及常见密钥 JSON 字段；访问令牌仅保存在 `0600` 权限的 `daemon.token` 中。
+2. **`T0` 与 `T1` 双层隔离范围（非常重要）**：
+   - **`T0-worktree`**（适用于 `fs_delegate=1 && bypass=0` 执行器如 `codebuddy`，或只读 `proposal`）：**仅隔离代码工作目录**，不隔离网络访问、`$HOME` 用户目录或宿主机 OS 状态；
+   - **`T1-container`**（Docker / WSL2，决策 `D9` 强制用于所有 `bypass=1` 执行器如 `dsh`）：非 root `1000:1000`、只读根文件系统、资源限额并通过 `safe-tar` 双向同步变更（拒绝 symlink / 路径穿越）；
+   - **`T1` Verifier 容器（决策 `D7`）**：强制 **`--network none` + 零 `envRefs`**，杜绝测试阶段外联或泄露密钥。
+3. **`T1` Agent 容器的 API Key 诚实边界（决策 `D7`）**：
+   - Agent 容器**不挂载整份 `.env`**，但仍会在容器进程环境中收到该 Harness `envRefs` 声明的**原始 API Key**（宿主注密代理 `secretProxyEndpoint` 仅预留接口、尚未实现）；若需运行不可信/恶意代码，请勿把高额 API Key 交给 Agent 容器。
+4. **不可变审计与 Schema 单版契约**：
+   - `run_adjudications` 与 `policy_rule_events` 受 SQLite 触发器保护，禁止 `UPDATE` / `DELETE`；
+   - `.blobs/<sha256>.txt` 读取时重哈希校验，防止静默损坏或篡改；
+   - 轮转日志自动脱敏 `#access=`、`Bearer`、`sk-` 及常见密钥 JSON 字段；访问令牌仅保存在 `0600` 权限的 `daemon.token` 中；
+   - 按决策 `D3`，打开旧 `v1.x` 数据库（`Schema v1..v6`）会 `fail-closed` 拒绝，需备份后新建库；`v200 → v201 → v202 → v203` 自动无损升级。
 
 ---
 
@@ -617,7 +717,19 @@ feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test]
   2. 确认飞书开放平台「事件与回调」已切为**长连接**并已**发布版本**；
   3. 检查 `.env` 中 `FEISHU_ALLOWED_OPEN_IDS` 是否包含你当前点击审批的飞书账号 `open_id`（或私聊机器人重发 `/bind`）。
 
-### Q7：如何彻底重置本地状态或卸载？
+### Q7：运行 `dsh-v41-flash`（或其他 `bypass=1` 执行器）被 `T1` 沙箱拒绝？
+- **原因**：按决策 `D9`，任何 `direct_disk_write_bypass=1` 的执行器必须运行在 Docker `T1-container` 中；若 Docker Desktop 未启动、处于 Windows 容器模式，或镜像 `agentos-t1-dsh:v1` 尚未构建，系统会 `fail-closed` 拒跑。
+- **解决**：启动 Docker Desktop（Linux 容器模式）或 WSL2 Docker，运行 `& npm.cmd run sandbox:build`，再用 `& npm.cmd run agentos -- sandbox status` 确认镜像与引擎均就绪。无需 Docker 时可使用 `codebuddy-hy4-flash`（`T0`）、`local-qwen35-4b` 或 `deepseek-proposal-flash`。
+
+### Q8：Tier 2 异构盲审提示 `same_model_family`（`amber`）？
+- **原因**：作者 Harness 与候选审校 Harness 的 `modelFamily` 相同或未配置，控制面拒绝“同源自己审自己”。
+- **解决**：在 **Harness Studio** 为每个 Harness 补全规范 `modelFamily`（如 `qwen` / `hunyuan` / `deepseek` / `gemini` / `openai` / `claude`），并确保至少启用两个不同家族的执行器。
+
+### Q9：升级到 `v2.0` 后启动提示旧版 `Schema v1..v6` 不兼容？
+- **原因**：按决策 `D3`，`v2.0` 重构为干净单版 Schema（`v200..v203`），移除了历史 `v1→v6` 迁移分支。
+- **解决**：先备份旧 `<dataDir>/agentos.sqlite` 与真值/单价配置，移走旧库后重新启动即可自动初始化 `v203`；已是 `v200`/`v201`/`v202` 的库会自动无损就地升级到 `v203`（建议升级前先手动复制一份 `.sqlite` + `-wal` + `-shm` 备份）。
+
+### Q10：如何彻底重置本地状态或卸载？
 1. 若开启了开机自启先关闭：`& npm.cmd run daemon:autostart -- disable`；
 2. 停止常驻进程：`& npm.cmd run daemon:stop`；
 3. 删除数据目录（默认 `~/.local/share/agentos-core`）即可彻底清空本地数据库、日志与临时 worktree，**不会影响你任何 Git 源仓库**。

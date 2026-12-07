@@ -152,6 +152,8 @@ export interface HarnessPolicy {
   /** Optional `T1-container` Docker execution settings (required/defaulted when running in `T1`). */
   container?: SandboxContainerConfig;
   model?: string;
+  /** Optional extra ACP `session/set_config_option` values applied after model selection (e.g. `{ thought_level: 'medium' }`). */
+  acpConfigOptions?: Record<string, string>;
   /** Canonical model family slug (e.g. 'qwen', 'hunyuan', 'deepseek', 'claude', 'openai') used to enforce Tier 2 heterogeneous blind review. */
   modelFamily?: string;
   autoApproveInWorktree?: boolean;

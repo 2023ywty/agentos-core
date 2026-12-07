@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { CoreError } from '../domain/errors.js';
 import { currentEnvPlatform, type EnvPlatform, type HarnessRevision, type SandboxContainerConfig } from '../domain/types.js';
 import { resolveHarnessContainerSpec, type SandboxLease, type SandboxManager } from '../sandbox/index.js';
-import { matchAcpModelOptionValue } from './acp-adapter.js';
+import { applyAcpSessionConfigOptions } from './acp-adapter.js';
 import type { RuntimeAdapterRegistry } from './adapter.js';
 import { buildChildEnv, killProcessTree, probeCommandVersion, spawnSupervised } from './process-supervisor.js';
 
@@ -85,6 +85,7 @@ export interface AcpProbeOptions {
   args: string[];
   envRefs: string[];
   wantedModel?: string;
+  acpConfigOptions?: Record<string, string>;
   artifactDir: string;
   timeoutMs?: number;
   /** When set, runs the probe inside a disposable `T1-container` and records `env='linux'`. */
@@ -272,7 +273,7 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
     const init = await call<{ agentCapabilities?: Record<string, unknown> }>('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
-      clientInfo: { name: 'agentos-probe', version: '0.1.0' },
+      clientInfo: { name: 'agentos-probe', version: '2.0.0' },
     }, 30_000);
     initOk = true;
     declaredCapabilities = init?.agentCapabilities ?? {};
@@ -283,15 +284,13 @@ export async function probeAcpBinary(options: AcpProbeOptions): Promise<Capabili
     const created = await call<{ sessionId?: string; configOptions?: unknown[] }>('session/new', { cwd: effectiveCwd, mcpServers: [] }, 30_000);
     createdSessionId = created?.sessionId;
     if (createdSessionId) {
-      if (options.wantedModel && Array.isArray(created?.configOptions)) {
-        const matched = matchAcpModelOptionValue(created.configOptions, options.wantedModel);
-        if (matched) {
-          await call('session/set_config_option', {
-            sessionId: createdSessionId,
-            configId: 'model',
-            value: matched,
-          }, 15_000).catch(() => {});
-        }
+      if (Array.isArray(created?.configOptions)) {
+        await applyAcpSessionConfigOptions(
+          created.configOptions,
+          options.wantedModel,
+          options.acpConfigOptions,
+          (configId, value) => call('session/set_config_option', { sessionId: createdSessionId, configId, value }, 15_000),
+        );
       }
       try {
         await call('session/prompt', {
@@ -396,6 +395,7 @@ export async function probeHarnessRevision(
         args: spec.args,
         envRefs: harness.envRefs,
         wantedModel: harness.policy.model,
+        acpConfigOptions: harness.policy.acpConfigOptions,
         artifactDir: options.artifactDir,
         timeoutMs: options.timeoutMs ?? harness.policy.timeoutMs,
         t1Sandbox: {
@@ -411,6 +411,7 @@ export async function probeHarnessRevision(
       args: harness.args,
       envRefs: harness.envRefs,
       wantedModel: harness.policy.model,
+      acpConfigOptions: harness.policy.acpConfigOptions,
       artifactDir: options.artifactDir,
       timeoutMs: options.timeoutMs ?? harness.policy.timeoutMs,
     });

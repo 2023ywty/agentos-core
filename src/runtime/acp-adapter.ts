@@ -85,14 +85,19 @@ function toRelativeWorktreePath(worktreePath: string, rawPath: string, posixRoot
   return rel;
 }
 
-export function matchAcpModelOptionValue(configOptions: unknown[], wantedModel: string): string | null {
-  const modelOpt = configOptions.find(
-    (opt) => opt && typeof opt === 'object' && (opt as { id?: string; category?: string }).id === 'model',
+export function matchAcpConfigOptionValue(
+  configOptions: unknown[],
+  configId: string,
+  wantedValue: string,
+): string | null {
+  const target = (
+    configOptions.find((opt) => opt && typeof opt === 'object' && (opt as { id?: string }).id === configId)
+    ?? configOptions.find((opt) => opt && typeof opt === 'object' && (opt as { category?: string }).category === configId)
   ) as { options?: unknown[] } | undefined;
-  if (!modelOpt || !Array.isArray(modelOpt.options)) return null;
+  if (!target || !Array.isArray(target.options)) return null;
 
   const flat: Array<{ value: string; name?: string }> = [];
-  for (const item of modelOpt.options) {
+  for (const item of target.options) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as { value?: string; name?: string; options?: unknown[] };
     if (typeof obj.value === 'string') {
@@ -105,10 +110,48 @@ export function matchAcpModelOptionValue(configOptions: unknown[], wantedModel: 
       }
     }
   }
-  const exact = flat.find((o) => o.value === wantedModel || o.name === wantedModel);
+  const exact = flat.find((o) => o.value === wantedValue || o.name === wantedValue);
   if (exact) return exact.value;
-  const suffix = flat.find((o) => o.value.includes(`"${wantedModel}"`) || o.value.endsWith(`/${wantedModel}`));
+  const lower = wantedValue.toLowerCase();
+  const ci = flat.find((o) => o.value.toLowerCase() === lower || o.name?.toLowerCase() === lower);
+  if (ci) return ci.value;
+  const suffix = flat.find((o) => o.value.includes(`"${wantedValue}"`) || o.value.endsWith(`/${wantedValue}`));
   return suffix?.value ?? null;
+}
+
+export function matchAcpModelOptionValue(configOptions: unknown[], wantedModel: string): string | null {
+  return matchAcpConfigOptionValue(configOptions, 'model', wantedModel);
+}
+
+export async function applyAcpSessionConfigOptions(
+  initialConfigOptions: unknown[],
+  wantedModel: string | undefined,
+  extraOptions: Record<string, string> | undefined,
+  setConfig: (configId: string, value: string) => Promise<{ configOptions?: unknown[] } | unknown>,
+): Promise<unknown[]> {
+  let current = initialConfigOptions;
+  const ordered: Array<[string, string]> = [];
+  if (wantedModel?.trim()) ordered.push(['model', wantedModel.trim()]);
+  if (extraOptions && typeof extraOptions === 'object') {
+    for (const [key, rawVal] of Object.entries(extraOptions)) {
+      const k = key.trim();
+      if (!k || (k === 'model' && wantedModel?.trim()) || typeof rawVal !== 'string' || !rawVal.trim()) continue;
+      ordered.push([k, rawVal.trim()]);
+    }
+  }
+  for (const [configId, wanted] of ordered) {
+    const optObj = (
+      current.find((opt) => opt && typeof opt === 'object' && (opt as { id?: string }).id === configId)
+      ?? current.find((opt) => opt && typeof opt === 'object' && (opt as { category?: string }).category === configId)
+    ) as { id?: string } | undefined;
+    const matched = matchAcpConfigOptionValue(current, configId, wanted);
+    if (!matched) continue;
+    const res = await setConfig(optObj?.id ?? configId, matched).catch(() => null);
+    if (res && typeof res === 'object' && Array.isArray((res as { configOptions?: unknown[] }).configOptions)) {
+      current = (res as { configOptions: unknown[] }).configOptions;
+    }
+  }
+  return current;
 }
 
 function buildComposedPrompt(input: RuntimeRunInput): string {
@@ -780,7 +823,7 @@ export class AcpAdapter implements RuntimeAdapter {
           fs: { readTextFile: true, writeTextFile: true },
           terminal: true,
         },
-        clientInfo: { name: 'agentos-core', version: '0.1.0' },
+        clientInfo: { name: 'agentos-core', version: '2.0.0' },
       });
 
       let sessionConfigOptions: unknown[] = [];
@@ -808,16 +851,12 @@ export class AcpAdapter implements RuntimeAdapter {
         nativeSessionId = created?.sessionId ?? randomUUID();
       }
 
-      if (input.harnessRevision.policy.model) {
-        const matchedValue = matchAcpModelOptionValue(sessionConfigOptions, input.harnessRevision.policy.model);
-        if (matchedValue) {
-          await call('session/set_config_option', {
-            sessionId: nativeSessionId,
-            configId: 'model',
-            value: matchedValue,
-          }).catch(() => {});
-        }
-      }
+      await applyAcpSessionConfigOptions(
+        sessionConfigOptions,
+        input.harnessRevision.policy.model,
+        input.harnessRevision.policy.acpConfigOptions,
+        (configId, value) => call('session/set_config_option', { sessionId: nativeSessionId, configId, value }),
+      );
 
       input.onEvent({ kind: 'started', nativeSessionId });
 

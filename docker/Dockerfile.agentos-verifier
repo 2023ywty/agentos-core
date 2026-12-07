@@ -2,9 +2,14 @@
 ARG NODE_IMAGE=node:24-bookworm-slim
 FROM ${NODE_IMAGE}
 
+ARG APT_MIRROR=""
+
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates bash \
+RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|http://deb.debian.org|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+  && apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 update \
+  && apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 install -y --no-install-recommends git ca-certificates bash \
   && rm -rf /var/lib/apt/lists/* \
   && (getent group 1000 >/dev/null 2>&1 || groupadd -g 1000 agent) \
   && (id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -g 1000 -m -d /home/agent -s /bin/bash agent) \

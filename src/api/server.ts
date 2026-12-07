@@ -119,6 +119,14 @@ function validateHarnessPolicySandbox(policy: Record<string, unknown> | undefine
       throw new CoreError(422, `Invalid policy.container: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
     }
   }
+  if (policy.acpConfigOptions !== undefined) {
+    const raw = policy.acpConfigOptions;
+    const valid = Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw)
+      && Object.entries(raw as Record<string, unknown>).every(([k, v]) => k.trim().length > 0 && typeof v === 'string' && v.trim().length > 0);
+    if (!valid) {
+      throw new CoreError(422, 'policy.acpConfigOptions must be a non-empty string map (e.g. { "thought_level": "medium" })');
+    }
+  }
 }
 
 export async function startServer(
@@ -188,7 +196,7 @@ export async function startServer(
       }
 
       if (method === 'GET' && path === '/api/v1/health') {
-        sendJson(res, 200, { ok: true, version: '0.1.0', instanceId }, requestId);
+        sendJson(res, 200, { ok: true, version: '2.0.0', instanceId }, requestId);
         return;
       }
 

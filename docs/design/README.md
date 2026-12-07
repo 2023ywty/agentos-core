@@ -19,9 +19,10 @@
 
 ## 设计结论与当前实现对照
 
-定稿（`07`）中的核心约束已落地在 `agentos-core` v0.1 代码中：
+定稿（`07`）中的核心约束及 `v2.0` 架构升级已落地在 `agentos-core` `v2.0.0` 代码中：
 
-- **SQLite `STRICT` + `WAL` + 围栏锁 + 不可变版本表**：`src/storage/`
+- **SQLite `STRICT` Schema `v203`（36 表）+ `WAL` + 围栏锁 + `.blobs/` 外置归档 + `backup v2`**：`src/storage/`
 - **Git Worktree + 带父侧链 Checkpoint（`refs/agentos/ckpt/`）+ `.gitignore` 越界可见化**：`src/workspace/`
+- **`SandboxProvider` SPI（`T0` Worktree / `T1` Docker & WSL2 + `safe-tar` 同步 + Verifier `--network none`）**：`src/sandbox/`
 - **协议无关 `RuntimeAdapter`（`AcpAdapter` + `ProposalAdapter` + `FakeDeterministicAdapter`）+ 在线实测能力表 `harness_capabilities`**：`src/runtime/`
-- **双模式门禁（`byte-review` / `evidence-review`）、Fork-Run 实验对比（C1）、时间旅行分叉（C4）、Eval Bench 回归评估集、Worktree 自动 GC**：`src/core/`
+- **诚实 `green` 门禁 + Tier 2 异构盲审 + 不可变 `run_adjudications`、多 Agent 目标团队 DAG / Reduce（`goals/` 14 模块）、Eval Bench（`repeat=1..5` + `dev/val`）、`PolicyCompiler`（`policy-compiler/` 4 模块）、Worktree 自动 GC**：`src/core/`

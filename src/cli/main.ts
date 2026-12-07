@@ -35,7 +35,7 @@ function defaultDataDir(): string {
 
 function printHelp(): void {
   console.log([
-    'agentos-core CLI (v0.1)',
+    'agentos-core CLI (v2.0.0)',
     '',
     'Commands:',
     '  serve [--allow <root> ...] [--data-dir <dir>] [--port 8765] [--max-concurrent-runs 3] [--env-file .env] [--wsl <distro>] [--no-feishu]',
@@ -99,7 +99,7 @@ function printHelp(): void {
     '  worktree config [--auto on|off] [--retention-hours <h>] [--interval-minutes <m>] [--orphan-cooldown <m>] [--warn-disk-mb <mb>] [--data-dir <dir>]',
     '  sandbox status [--wsl <distro>] [--data-dir <dir>]',
     '  sandbox gc [--dry-run] [--wsl <distro>] [--data-dir <dir>]',
-    '  sandbox build [--image all|dsh|verifier] [--wsl <distro>] [--registry <url>] [--dsh-version <ver>] [--node-image <img>]',
+    '  sandbox build [--image all|dsh|verifier] [--wsl <distro>] [--registry <url>] [--apt-mirror <host>] [--dsh-version <ver>] [--node-image <img>]',
     '',
     'Daemon Proxy Flags (all business commands):',
     '  Auto-forwards to running daemon when verified healthy on loopback (no SQLite lock conflict).',
@@ -174,6 +174,7 @@ async function main(): Promise<void> {
       registry: { type: 'string' },
       'dsh-version': { type: 'string' },
       'node-image': { type: 'string' },
+      'apt-mirror': { type: 'string' },
       repeat: { type: 'string' },
       split: { type: 'string' },
       baseline: { type: 'string' },
@@ -516,7 +517,7 @@ async function main(): Promise<void> {
           feishuEnabled: Boolean(feishu),
           logFile: daemonManager.logFile,
           nodeVersion: process.version,
-          appVersion: '0.1.0',
+          appVersion: '2.0.0',
         },
         handle.token,
       );
@@ -1133,6 +1134,7 @@ async function main(): Promise<void> {
           if (values.registry) psArgs.push('-Registry', values.registry);
           if (values['dsh-version']) psArgs.push('-DshVersion', values['dsh-version']);
           if (values['node-image']) psArgs.push('-NodeImage', values['node-image']);
+          if (values['apt-mirror']) psArgs.push('-AptMirror', values['apt-mirror']);
           const r = spawnSync('powershell.exe', psArgs, { stdio: 'inherit' });
           if (r.status !== 0) process.exitCode = r.status ?? 1;
           return;
@@ -1144,6 +1146,7 @@ async function main(): Promise<void> {
           const tag = t === 'dsh' ? 'agentos-t1-dsh:v1' : 'agentos-t1-verifier:v1';
           const dArgs = ['build', '-f', df, '-t', tag];
           if (values['node-image']) dArgs.push('--build-arg', `NODE_IMAGE=${values['node-image']}`);
+          if (values['apt-mirror']) dArgs.push('--build-arg', `APT_MIRROR=${values['apt-mirror']}`);
           if (t === 'dsh' && values['dsh-version']) dArgs.push('--build-arg', `DSH_VERSION=${values['dsh-version']}`);
           if (t === 'dsh' && values.registry) dArgs.push('--build-arg', `NPM_REGISTRY=${values.registry}`);
           dArgs.push(dockerDir);

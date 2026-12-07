@@ -11,7 +11,8 @@ param(
   [string]$Wsl = '',
   [string]$Registry = 'https://registry.npmjs.org',
   [string]$DshVersion = '0.2.2-rc.5',
-  [string]$NodeImage = 'node:24-bookworm-slim'
+  [string]$NodeImage = 'node:24-bookworm-slim',
+  [string]$AptMirror = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,10 @@ $dockerDir = Join-Path $repoRoot 'docker'
 
 if ($Wsl -and $Wsl -notmatch '^[A-Za-z0-9._-]{1,64}$') {
   Write-Error "Invalid WSL distro name: $Wsl"
+  exit 1
+}
+if ($AptMirror -and $AptMirror -notmatch '^[A-Za-z0-9._-]+(?::\d+)?(?:/[A-Za-z0-9._/-]*)?$') {
+  Write-Error "Invalid APT mirror host: $AptMirror"
   exit 1
 }
 
@@ -62,7 +67,7 @@ $ctxPath = if ($Wsl) { Convert-ToWslPath $dockerDir } else { $dockerDir }
 if ($Image -eq 'all' -or $Image -eq 'verifier') {
   $df = if ($Wsl) { Convert-ToWslPath (Join-Path $dockerDir 'Dockerfile.agentos-verifier') } else { Join-Path $dockerDir 'Dockerfile.agentos-verifier' }
   Write-Host "`nBuilding agentos-t1-verifier:v1 (base=$NodeImage)..." -ForegroundColor Cyan
-  Invoke-Docker @('build', '-f', $df, '--build-arg', "NODE_IMAGE=$NodeImage", '-t', 'agentos-t1-verifier:v1', $ctxPath)
+  Invoke-Docker @('build', '-f', $df, '--build-arg', "NODE_IMAGE=$NodeImage", '--build-arg', "APT_MIRROR=$AptMirror", '-t', 'agentos-t1-verifier:v1', $ctxPath)
 }
 
 if ($Image -eq 'all' -or $Image -eq 'dsh') {
@@ -73,6 +78,7 @@ if ($Image -eq 'all' -or $Image -eq 'dsh') {
     '--build-arg', "NODE_IMAGE=$NodeImage",
     '--build-arg', "DSH_VERSION=$DshVersion",
     '--build-arg', "NPM_REGISTRY=$Registry",
+    '--build-arg', "APT_MIRROR=$AptMirror",
     '-t', 'agentos-t1-dsh:v1',
     $ctxPath
   )

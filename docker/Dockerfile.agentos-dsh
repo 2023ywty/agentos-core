@@ -5,10 +5,14 @@ FROM ${NODE_IMAGE}
 
 ARG DSH_VERSION=0.2.2-rc.5
 ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG APT_MIRROR=""
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates bash ripgrep \
+RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|http://deb.debian.org|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+  && apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 update \
+  && apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 install -y --no-install-recommends git ca-certificates bash ripgrep \
   && rm -rf /var/lib/apt/lists/* \
   && npm install -g --no-audit --no-fund --registry="${NPM_REGISTRY}" "@deepseek-ai/dsh@${DSH_VERSION}" \
   && npm cache clean --force \
@@ -21,7 +25,8 @@ ENV HOME=/home/agent \
     XDG_CONFIG_HOME=/home/agent/.config \
     XDG_CACHE_HOME=/home/agent/.cache \
     XDG_DATA_HOME=/home/agent/.local/share \
-    TMPDIR=/tmp
+    TMPDIR=/tmp \
+    NARB_DISABLE_NATIVE_CACHE=1
 
 USER 1000:1000
 WORKDIR /workspace
