@@ -9,6 +9,7 @@
 | 01 | [01-round1-quickstart.md](01-round1-quickstart.md) | **第一次实测：2 分钟快速上手剧本**（常驻 Daemon + 托盘、一键国产预设与探针、飞书 `/bind`、`byte-review` 审批、Fork-Run 对比与 Worktree 水位） |
 | 02 | [02-round2-advanced-playbook.md](02-round2-advanced-playbook.md) | **第二次实测（进阶版）：7 关全功能实测剧本**（Agent 版本化与 Git Skills 锁定、手机飞书审批与拒绝归因、双模型 Fork-Run 与时间旅行、真 `vite build` Eval Bench、定时任务、安全闸门压测、Worktree GC 后历史完好验证） |
 | 03 | [03-round2-issues-and-fixes.md](03-round2-issues-and-fixes.md) | **第二次实测发现的问题与修复追踪**：完整记录在 `998878e` 实测期间暴露的 P0/P1/P2/P3 问题、根因定位与提交 `98aaa49` 中的修复状态对照 |
+| 04 | [04-v2.0-dogfooding-playbook.md](04-v2.0-dogfooding-playbook.md) | **`v2.0.0` 现阶段全链路真机测试指南（推荐当前使用）**：围绕 5 个已探针 Harness（含 `dsh` `T1` 容器与 `antigravity-agy` `gemini-4-hydrogen · medium`）设计的 8 关渐进式剧本（`T0`/`T1`、异构盲审、`D9` 负向压测、Goals DAG + `artifact` 核查、Eval `repeat=3` + `dev/val`、`PolicyCompiler`、`backup v2` 恢复演练与观察打分表） |
 
 ## 实测闭环摘要
 

@@ -141,8 +141,32 @@ New-Item -ItemType Directory -Path .tools -Force | Out-Null
 | **本机 Ollama 其他模型** | `ollama pull <model>`（例如已有 `qwen3.5-9b-q6`） | `--id local-qwen35-9b --kind proposal --name "Local Qwen3.5 9B" --bin http://127.0.0.1:11434/v1/chat/completions --env-refs LOCAL_OLLAMA_API_KEY` | 注册后在 Harness Studio 设置 `model: "qwen3.5-9b-q6"`、`modelFamily: "qwen"`、`stream: true`、`timeoutMs: 0`、`idleTimeoutMs: 480000` |
 
 > **注册后必做两步**：
-> 1. 在 **Harness Studio** 补全该 Harness 的 `modelFamily`（供 Tier 2 异构盲审校验互斥）与 `pricingTier` / 单价；
-> 2. 运行 `& npm.cmd run agentos -- harness probe <harnessId>` 实测能力。若实测结果为 `direct_disk_write_bypass=1`，受决策 `D9` 约束，必须配置 `sandboxMode: "container"` 并启动 Docker 引擎才能执行 `evidence-review` 任务。
+> 1. 在 **Harness Studio**（点击编辑，支持在 `Policy JSON` 框直接填写）补全 `modelFamily`（供 Tier 2 异构盲审校验互斥）、`pricingTier` / 单价，以及可选的 **`acpConfigOptions`**（会在 `session/new` 后自动按 `session/set_config_option` 依次下发并动态刷新可选项）；
+> 2. 运行 `& npm.cmd run agentos -- harness probe <harnessId>` 实测能力。若实测结果为 `direct_disk_write_bypass=1`，受决策 `D9` 约束，必须配置 `sandboxMode: "container"` 并启动 Docker 引擎才能执行 `evidence-review` / Tier 2 盲审 / `PolicyCompiler` AI 起草。
+
+**`antigravity-agy` Policy JSON 示例（`gemini-4-hydrogen` + `medium` 思考强度）**：
+
+```json
+{
+  "model": "gemini-4-hydrogen",
+  "modelFamily": "gemini",
+  "acpConfigOptions": {
+    "thought_level": "medium"
+  },
+  "timeoutMs": 1800000,
+  "idleTimeoutMs": 180000,
+  "autoApproveInWorktree": true,
+  "externalEffectDefault": "ask",
+  "checkpointEveryToolCalls": 3,
+  "pricingTier": "free",
+  "inputUsdPer1M": 0,
+  "outputUsdPer1M": 0
+}
+```
+
+> **Antigravity (`agy`) 实测能力与 `D9` 提示**：
+> - `agy 1.5.25` 原生 `agy acp` 会自动复用本机桌面端 Google 登录态（如 `Google AI Pro`），ACP 探针支持 `session_load=1`、`session_resume=1`、`permissionRequested=1`，可通过 `policy.model` 切换 `gemini-4-neon/carbon/hydrogen`、`gemini-pro-orchestrator-*`、`claude-opus-5-5/sonnet-5-5`，并通过 `acpConfigOptions.thought_level` 切换 `low`/`medium`/`high`/`xhigh`。
+> - 因其 `write_file` 在服务端直接写盘（`fs_delegate=0, direct_disk_write_bypass=1`），在未配置 `T1` Linux 容器镜像前（容器不挂载宿主机目录，若入容器需配 `GEMINI_API_KEY`），受 `D9` 保护仅允许担任 **Goal Commander 只读规划器**；提交 `evidence-review` / 盲审会被 fail-closed 拦截。
 
 ### 2.6 构建 `T1` Docker / WSL2 沙箱镜像（运行 `dsh` 等 `bypass=1` 执行器必需）
 
@@ -156,11 +180,14 @@ New-Item -ItemType Directory -Path .tools -Force | Out-Null
 # 或指定国内 apt / npm 镜像源（推荐代理环境下防 deb.debian.org 502）与可选 WSL2 发行版
 & npm.cmd run agentos -- sandbox build --image all --apt-mirror mirrors.aliyun.com --registry https://registry.npmmirror.com
 
-# 验证引擎与镜像状态
+# 验证引擎与镜像状态，并在 T1 容器内实测探针（记录 env=linux 能力）
 & npm.cmd run agentos -- sandbox status
+& npm.cmd run agentos -- harness probe dsh-v41-flash
 ```
 
-> `agentos-t1-verifier:v1` 每次运行强制 `--network none` 且不注入任何 `envRefs`；`agentos-t1-dsh:v1` 基于 `node:24-bookworm-slim`（满足 `@deepseek-ai/dsh` `Node >= 24.9` 要求）。
+> - `agentos-t1-verifier:v1` 每次运行强制 `--network none` 且不注入任何 `envRefs`；
+> - `agentos-t1-dsh:v1` 基于 `node:24-bookworm-slim`（满足 `@deepseek-ai/dsh` `Node >= 24.9`），已内置 `ENV NARB_DISABLE_NATIVE_CACHE=1`，直接从只读镜像层加载 `.node` 原生模块，**无需放宽 `/tmp` 的 `noexec` 限制**。
+> - 现阶段完整实测剧本请见 [**v2.0.0 真机全链路测试指南（04-v2.0-dogfooding-playbook.md）**](field-tests/04-v2.0-dogfooding-playbook.md)。
 
 ---
 
@@ -350,16 +377,38 @@ Workbench 为**零构建、严格 CSP** 原生 ES 模块应用（23 个模块）
 ### 6.0 诚实 `green`、Artifact 核查与 Tier 2 异构盲审（`v2.0-b`）
 
 - **零空心绿灯（D4）**：未配置任何独立 Tier 1 检查且未跑盲审的 Run 最高判 **`amber`**（`unverified_no_checks`）。
-- **`artifact` 只读报告默认核查**：自动提取 Markdown 报告引用的仓库路径与代码片段，执行 `artifact_paths_exist` 与 `artifact_quotes_match`；无幻觉引用才允许 `green`。
-- **测试防篡改（D6）**：在项目真值配置 `protectedTestPaths`（如 `["test/", "**/*.test.*"]`）；改动或删除既有测试文件时打 **`amber`（`test_files_modified`）**，新增测试文件不受影响。
-- **Tier 2 异构盲审（D5）**：在 `truth_profile_json.blindReview` 开启（推荐 `trigger: "sensitive_or_goal"`、`maxReviewRounds: 1`）。系统强制审校者与作者 **`modelFamily` 互斥**（因此请务必为每个 Harness 填写 `modelFamily`），若找不到异构执行器会诚实标为 `same_model_family`（`amber`）而非假通过。
+- **`artifact` 只读报告默认核查**：对 Goal `artifact` 节点自动启用 `artifact_min_structure`、`artifact_paths_exist` 与 `artifact_quotes_match`；无幻觉路径/引用才允许 `green`。
+- **测试防篡改（D6）**：在项目真值配置 `protectedTestPaths`（如 `["test/", "tests/", "__tests__/", "*.test.*", "*.spec.*"]`）；改动或删除既有测试文件时打 **`amber`（`test_files_modified`）**，新增测试文件不受影响。
+- **Tier 2 异构盲审（D5）**：在 `truth_profile_json.blindReview` 开启（推荐 `trigger: "sensitive_or_goal"`、`maxReviewRounds: 1`）。系统强制审校者与作者 **`modelFamily` 互斥**（因此请务必为每个 Harness 填写 `modelFamily`，如 `qwen` / `hunyuan` / `deepseek` / `gemini`），若找不到异构执行器会诚实标为 `same_model_family`（`amber`）而非假通过。
 - **不可变裁决**：放行、豁免 `amber`/`red` 或验收 Goal 时，原因与处置写入只追加 `run_adjudications` 表（SQLite 触发器禁止篡改）。
+
+典型 `v2.0` 项目 `truth_profile_json` 配置示例（可通过「项目与定时 → 真值策略」或 `project truth-set` 写入）：
+
+```json
+{
+  "checks": [
+    { "kind": "no_ignored_touched", "allowPrefixes": ["dist/", "node_modules/", ".vite/"] },
+    { "kind": "command", "command": "npm.cmd", "args": ["run", "verify"], "linkDirs": ["node_modules"], "timeoutMs": 120000 },
+    { "kind": "command", "command": "npm.cmd", "args": ["run", "build"], "linkDirs": ["node_modules"], "timeoutMs": 300000 }
+  ],
+  "sensitivePaths": ["package.json", "package-lock.json", "vite.config.js"],
+  "protectedTestPaths": ["test/", "tests/", "__tests__/", "*.test.*", "*.spec.*"],
+  "notifyMode": "exception_only",
+  "allowBypassGreen": false,
+  "blindReview": {
+    "enabled": true,
+    "trigger": "sensitive_or_goal",
+    "reviewerHarnessId": null,
+    "maxReviewRounds": 1
+  }
+}
+```
 
 ---
 
 Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试集**，在同一冻结 `base_sha` 上横向对比不同 Harness、模型或 Agent 版本的真实通过率、稳定性（`repeat=1..5`）、耗时与同口径 Token 成本。
 
-### 6.1 六类宿主确定性检查（Checks）
+### 6.1 九类宿主确定性检查（6 类代码 + 3 类报告）
 
 所有评分均由控制面宿主在不可变 Git 快照上确定性执行（不轻信模型自述）：
 
@@ -370,7 +419,10 @@ Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试�
 | `file_contains` | `path`, `pattern`, `isRegex?` | 直接从不可变 Git Tree 读取目标文件内容并匹配 |
 | `no_ignored_touched` | `allowPrefixes?` | 断言未修改 `.gitignore` 覆盖的文件；可配置 `allowPrefixes: ["dist/", "node_modules/"]` 放行模型自测时产生的构建/依赖缓存，同时继续严拦 `.env` / 密钥等敏感文件 |
 | `paths_within_scope` | `paths?` | **核心防漂移检查**：断言本次改动的全部文件集合 `⊆` 允许路径（缺省沿用 Case `paths`）；抓出越界改文件或敏感文件（`.pem`/`.key`）且单条判 `FAILED` 绝不拖垮整批 |
-| `command` | `command`, `args?`, `timeoutMs?`, `linkDirs?`, `prepare?` | 将快照检出到临时 detached worktree 中执行真实命令（单步最长 10 分钟 / `600000ms`），支持真实 `npm.cmd run typecheck`、`tsc`、`node --test`、`pytest` 等 |
+| `command` | `command`, `args?`, `timeoutMs?`, `linkDirs?`, `prepare?` | 将快照检出到临时 detached worktree（或 `T1` `--network none` 容器）中执行真实命令（单步最长 10 分钟 / `600000ms`），支持真实 `npm.cmd run typecheck`、`tsc`、`node --test`、`pytest` 等 |
+| `artifact_min_structure` | `minChars?`, `minHeadings?`, `requireClosedFences?` | 校验 Markdown 报告基本长度、标题数与代码块闭合（Goal `artifact` 节点默认启用） |
+| `artifact_paths_exist` | `maxPaths?`, `ignorePatterns?`, `requireAtLeastOnePath?` | 逐一核验 Markdown 报告中引用的仓库相对路径在冻结 Git Tree 中真实存在（`artifact` 节点默认启用） |
+| `artifact_quotes_match` | `maxQuotes?`, `contextRadius?`, `maxSourceBytes?` | 对带路径归属的代码/引用块做逐字原文核查，失配时回读 `(i-1, i, i+1)` 邻行便于复核 |
 
 > **关于 `command` 的 `linkDirs` 与 `prepare`**：
 > - **`linkDirs`**（推荐用于已有本地依赖的仓，如 `["node_modules"]` 或 `[".venv"]`）：在 Windows 下使用 NTFS Junction 零拷贝联接源仓依赖目录，拆除前先 `unlinkSync` 绝不误删源仓文件；
@@ -389,6 +441,7 @@ Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试�
       "title": "新增工具函数并补充单测",
       "description": "在 src/domain/canonical-json.ts 新增导出函数 canonicalShortDigest(value, length=12)，并在 test/schema-invariants.test.ts 补单测。仅修改这两个文件。",
       "acceptanceKind": "evidence-review",
+      "split": "development",
       "paths": [
         "src/domain/canonical-json.ts",
         "test/schema-invariants.test.ts"
@@ -410,6 +463,8 @@ Eval Bench 用于把日常踩过的坑沉淀成**可重复回放的回归测试�
   ]
 }
 ```
+
+> **关于 `development` / `validation` Holdout 隔离**：每条 Case 可标记 `"split": "development"`（默认）或 `"validation"`（也可在 UI 或 `PATCH /api/v1/evals/cases/:id/split` 切换）。内核在代码层禁止 `PolicyCompiler` 读取 `validation` 拆分集产生的 Run 轨迹来起草规则，防止对留出集过拟合。
 
 通过 CLI 建集、回放并等待评分报告（或在 Workbench **评估基准** 页面点选操作）：
 
@@ -601,7 +656,7 @@ run patch <runId> [--out <file>]
 run apply-branch <runId> [--branch <name>] [--auto-accept]
 run verify <runId>
 
-# 多 Agent 目标团队与 Reduce 合并（v1.1 + v1.2-a）
+# 多 Agent 目标团队与 Reduce 合并（v1.1–v2.0）
 goal list [--project <id>]
 goal create --project <id> --title <t> --desc <d> [--harness <plannerId>] [--file <blueprint.json|->] [--max-slots <n>]
 goal plan <goalId> [--harness <id>] [--feedback <text>]
@@ -638,17 +693,17 @@ feishu status
 feishu bind <receiveId> [--id-type chat_id|open_id] [--owner <openId>] [--test]
 ```
 
-### 9.1 多 Agent 目标团队与自动合并（`v1.1` + `v1.2-a`）快速工作流
+### 9.1 多 Agent 目标团队与自动合并（`v1.1–v2.0`）快速工作流
 
-1. **配置项目真值与预设**：在「项目与定时 → 真值策略」配置 `no_ignored_touched`、`command`（依赖 `node_modules` 时记得加 `"linkDirs": ["node_modules"]`）与 `notifyMode: 'exception_only' | 'all'`；在 Harness Studio 执行「在线实测探针」并按需填写付费模型 `inputUsdPer1M` / `outputUsdPer1M`。
-2. **创建与微调蓝图**：在 **目标团队（Goals）** 视图提交大目标（可选指定 Commander 与冲突解决器，留空则按 `local` → `free` → `paid` 自动优选），微调子目标、依赖边、`workspace`/`artifact` 与 `critical`/`optional` 后点击「批准并启动」（或在飞书待确认卡片一键启动）。
-3. **节点恢复（6 合 1）**：1 节点 = 1 持久 Task，支持与工作台双向同步；任一节点异常或触发 `ask` 建议性审计时，可直接点击「确认产物继续」「L1/L2 续跑」「检查点分叉」「对比实验」「干净重跑（追加指引不覆盖原目标）」或「跳过」。
-4. **自动 Reduce 合并与交付**：
-   - `artifact` 零改动节点跳过重型项目构建；未配专属 `nodeChecks` 的 `workspace` 子节点留到合并后**统一跑 1 次项目级总真值**。
+1. **配置项目真值与预设**：在「项目与定时 → 真值策略」配置 `no_ignored_touched`、`command`（依赖 `node_modules` 时记得加 `"linkDirs": ["node_modules"]`）、`protectedTestPaths`、`blindReview`（推荐 `sensitive_or_goal`）与 `notifyMode: 'exception_only' | 'all'`；在 Harness Studio 补全 `modelFamily`、执行「在线实测探针」并按需填写付费模型 `inputUsdPer1M` / `outputUsdPer1M`。
+2. **创建与微调蓝图**：在 **目标团队（Goals）** 视图提交大目标（可选指定 Commander 如 `antigravity-agy` 与冲突解决器，留空则按 `local` → `free` → `paid` 自动优选），微调子目标、依赖边、`workspace`/`artifact` 与 `critical`/`optional` 后点击「批准并启动」（或在飞书待确认卡片一键启动）。
+3. **节点恢复（6 合 1）**：1 节点 = 1 持久 Task，支持与工作台双向同步；任一节点异常、停机中断（附带确定性 `handoff` 交接单）或触发 `ask` 建议性审计时，可直接点击「确认产物继续」「L1/L2 续跑」「检查点分叉」「对比实验」「干净重跑（追加指引不覆盖原目标）」或「跳过」。
+4. **自动 Reduce 合并、盲审与不可变裁决交付**：
+   - `artifact` 零改动节点跳过重型项目构建，默认自动执行 `artifact_min_structure` / `artifact_paths_exist` / `artifact_quotes_match`；未配专属 `nodeChecks` 的 `workspace` 子节点留到合并后**统一跑 1 次项目级总真值**。
    - 按 `(layer, ordinal)` 拓扑序执行 `git merge-tree --write-tree` 确定性三方合并（**无冲突零 AI**；**二进制/删改等非文本冲突跳过 AI 直转人工选侧 `ours`/`theirs`**）。
    - 纯文本冲突默认优选 `free` + 有客户端围栏的 ACP 执行器（如 `codebuddy-hy4-flash`）限次解决，确定性校验 **仅改冲突文件清单** 且 **零冲突标记**；超轮（含支线节点）停在 `conflict_escalated`，可一键「排除节点并重合」，所有子节点原始 `result_tree_sha` 永久保留。
-   - 若合并零冲突但总真值 `red`（语义冲突），保留 `merged_tree_sha` 停在 `review_required (red)`，可手动点击「派整合 Agent 按报错修复」。
-   - 「推送整合分支（默认 `agentos/goal-<短ID>`）」与「验收完成（自动级联将旗下已完成子任务标为 `completed` 并释放 Worktree GC）」解耦执行。
+   - 若合并零冲突但总真值 `red`（语义冲突）或 **Tier 2 异构盲审**未通过，保留 `merged_tree_sha` 停在 `review_required`，可手动点击「派整合 Agent 按报错修复」（`fix-truth`）。
+   - 「推送整合分支（默认 `agentos/goal-<短ID>`）」与「验收完成（写入不可变 `run_adjudications` 并自动级联将旗下已完成子任务标为 `completed`、释放 Worktree GC）」解耦执行。
 
 ### 9.2 SQLite 在线快照备份与隔离恢复
 

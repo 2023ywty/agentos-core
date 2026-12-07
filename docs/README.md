@@ -17,6 +17,7 @@
 
 记录在 Windows 11 真实多 Harness + 飞书长连接 + 开源仓库环境下的实测剧本与缺陷闭环：
 
+- [**`v2.0.0` 现阶段全链路真机测试指南（推荐）**](field-tests/04-v2.0-dogfooding-playbook.md) — 8 关渐进式 Dogfooding 剧本（`T0`/`T1` Docker、异构盲审、`D9` 拦截、`agy` 规划 + Reduce、Eval `repeat`、`PolicyCompiler`、`backup v2` 与观察记录表）
 - [**第一次实测：2 分钟快速上手剧本**](field-tests/01-round1-quickstart.md)
 - [**第二次实测（进阶版）：7 关全功能实测剧本**](field-tests/02-round2-advanced-playbook.md)
 - [**实测发现的问题与修复追踪**](field-tests/03-round2-issues-and-fixes.md)（历史实测记录，已同步至 `98aaa49` 修复状态）
