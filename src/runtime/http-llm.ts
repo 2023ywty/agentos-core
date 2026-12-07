@@ -222,6 +222,7 @@ function executeSingleHttpLlm(
     let settled = false;
     let totalBytes = 0;
     const streamedText: string[] = [];
+    const streamedReasoning: string[] = [];
     let streamedUsage: HttpLlmUsage | null = null;
     let wallTimer: NodeJS.Timeout | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -288,10 +289,15 @@ function executeSingleHttpLlm(
             };
             const u = extractUsage(frame.usage);
             if (u) streamedUsage = u;
-            const deltaContent = frame.choices?.[0]?.delta?.content;
+            const delta = frame.choices?.[0]?.delta;
+            const deltaContent = delta?.content;
             if (typeof deltaContent === 'string' && deltaContent.length > 0) {
               streamedText.push(deltaContent);
               opts.onTextDelta?.(deltaContent);
+            }
+            const deltaReason = delta?.reasoning_content ?? delta?.reasoning;
+            if (typeof deltaReason === 'string' && deltaReason.length > 0) {
+              streamedReasoning.push(deltaReason);
             }
           } catch {
             // Ignore non-JSON heartbeat/comment SSE data lines
@@ -331,7 +337,11 @@ function executeSingleHttpLlm(
             if (sseBuffer.trim()) processSseLine(sseBuffer);
             const cleaned = stripThinkingBlocks(streamedText.join(''));
             if (!cleaned) {
-              fail(new CoreError(502, `${opts.label} SSE stream completed with empty text output`));
+              const reasoningLen = streamedReasoning.join('').length;
+              const detail = reasoningLen > 0
+                ? `${opts.label} SSE stream produced only reasoning tokens (${reasoningLen} chars) with empty content (try stream: false or higher max_tokens)`
+                : `${opts.label} SSE stream completed with empty text output`;
+              fail(new CoreError(502, detail));
               return;
             }
             succeed({

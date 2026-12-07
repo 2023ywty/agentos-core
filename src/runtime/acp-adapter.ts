@@ -56,7 +56,7 @@ interface ManagedTerminal {
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 3 * 60_000;
 const MAX_PARTIAL_SUMMARY_CHARS = 32_000;
-const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_CHARS = 256 * 1024;
 
 function toRelativeWorktreePath(worktreePath: string, rawPath: string, posixRoot?: string): string {

@@ -21,7 +21,8 @@ const KNOWN_FILE_EXTS = new Set([
 const KNOWN_ROOT_FILENAMES = new Set([
   'README', 'README.md', 'LICENSE', 'CHANGELOG.md', 'Makefile', 'Dockerfile',
   'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
-  'tsconfig.json', '.gitignore', '.gitattributes', '.env.example',
+  'tsconfig.json', 'vite.config.js', 'vite.config.ts', 'vitest.config.ts',
+  '.gitignore', '.gitattributes', '.env.example',
 ]);
 
 const COMMON_REPO_PREFIXES = [
@@ -202,13 +203,9 @@ export function parseRepoPathWithLine(rawToken: string): { path: string; lineHin
 
   if (segments.length === 1) {
     if (KNOWN_ROOT_FILENAMES.has(last)) return { path: clean, lineHint };
-    const dot = last.lastIndexOf('.');
-    if (dot <= 0 || dot === last.length - 1) return null;
-    const ext = last.slice(dot + 1).toLowerCase();
-    // Avoid mistaking versions (`v2.0`) or prose identifiers (`run.ts` vs `foo.bar`) — require known file ext.
-    if (!KNOWN_FILE_EXTS.has(ext)) return null;
-    return { path: clean, lineHint };
+    return null;
   }
+  if (/^(?:import\.meta|process\.env)/i.test(clean)) return null;
 
   const dot = last.lastIndexOf('.');
   const ext = dot > 0 && dot < last.length - 1 ? last.slice(dot + 1).toLowerCase() : '';
